@@ -324,6 +324,8 @@ A capture run without `--detach` is still at the mercy of Claude Code's limits. 
 
 **A submitted ticket is not integrated.** Ask Claude to inspect the submission and complete the review and integration step. Do not start the same ticket again while a submitted result is waiting.
 
+**Closing landed work keeps failing with `tip_mismatch`.** The board finds a submitted commit through a Git ref, `refs/sidequest/<ticket>` by default, and it looks that ref up in its own checkout, not in the executor's. Older submissions could record `HEAD` there, which in the board's checkout is a different commit, so every close attempt failed. Sidequest now stores the ticket ref instead and checks it in place of a recorded `HEAD`, so those tickets close normally. If the refusal still appears, its message names the ref, the commit that ref points to, the submitted commit and the repository it checked: the ref is pointing at a different commit. Changing the integration branch or abandoning the submission will not fix that, so ask Claude to find out which commit is the real candidate.
+
 **A wave left out submitted work.** Ask Claude to inspect the assembled wave and its declared participant set. Active or accepted pending candidates with overlapping scope belong in the wave. Review-rejected candidates stay visible for later supersession and do not block an accepted repair wave.
 
 **A submission sat so long it can no longer be integrated.** Ask Claude to check whether the requested behavior already reached the intended branch. If it did, Claude records that evidence; if it did not, the work needs a fresh ticket against current source.

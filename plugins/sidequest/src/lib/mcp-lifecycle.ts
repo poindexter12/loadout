@@ -1088,7 +1088,7 @@ const tools: ToolDefinition[] = [
         },
         base: { type: 'string', description: 'Optional prior submitted or integrated commit to exclude from this submission range. Set it equal to commit for a verified no-op submission.' },
         verify: { type: 'string' },
-        gitRef: { type: 'string' },
+        gitRef: { type: 'string', description: 'Usually omit: it defaults to refs/sidequest/<ref>, which the board commit tool pins to every commit it makes. The board resolves the stored ref later in its own checkout, so a worktree-relative name (HEAD, @, ORIG_HEAD and other *_HEAD, refs/worktree/*, refs/bisect/*, or any name outside refs/ except a full commit hash) is never stored: submit stores refs/sidequest/<ref> instead, creating it at commit when it is missing. An existing refs/sidequest/<ref> naming another commit is not moved and refuses tip_mismatch.' },
         worktree: { type: 'string', description: 'Absolute path to this executor’s git worktree root. Required for isolated worktrees.' },
         body: { type: 'string', description: 'Final report: paths, verification, and skips.' },
         session: { type: 'string' },
@@ -1151,11 +1151,23 @@ const tools: ToolDefinition[] = [
       if (!/^[0-9a-f]{7,64}$/i.test(commit)) {
         throw new Error(`invalid commit "${commit}" — pass the verified commit's hex hash (7-64 chars)`);
       }
-      const gitRef = args.gitRef || `refs/sidequest/${ticket.ref}`;
+      // SQ-468: the stored gitRef is resolved later in the board's checkout, not this worktree. A
+      // worktree-relative name (HEAD, @, ORIG_HEAD, refs/worktree/*, a short name) means another
+      // commit there, which left integrate and groomClose refusing tip_mismatch forever, so it
+      // is replaced by the ticket ref, created at the submitted commit when missing.
+      const requestedGitRef = String(args.gitRef || '').trim();
+      const gitRef = requestedGitRef && !commitScope.worktreeRelativeGitRef(requestedGitRef)
+        ? requestedGitRef
+        : `refs/sidequest/${ticket.ref}`;
       const root = submissionRoot(meta, args.worktree, commit, gitRef);
       if (verifyEmbedsWorktreeRoot(args.verify, root)) {
         throw new Error(`submit: refused ${ticket.ref}; verify embeds this worktree path. Run verification from the repo root and use repo-relative paths.`);
       }
+      // Range validation below resolves the ticket ref, so it is created before that; an existing
+      // one is left where it is.
+      const normalizedGitRef = requestedGitRef && requestedGitRef !== gitRef
+        ? commitScope.boardSubmissionGitRef(root, ticket.ref, requestedGitRef, commit)
+        : null;
       const verify = String(args.verify || '').trim();
       const collected = collectGitSubmissionFacts({ slug, ticket, root, commit, gitRef, base: args.base, by });
       const { target, range, scope } = collected;
@@ -1179,8 +1191,12 @@ const tools: ToolDefinition[] = [
       const repinned = collected.repin?.moved
         ? `The board repinned ${gitRef} from ${collected.repin.from} to the waived candidate ${collected.repin.to}.`
         : '';
-      return mutationAck(slug, repinned && res && typeof res === 'object'
-        ? Object.assign({}, res, { advisory: [res.advisory, repinned].filter(Boolean).join(' ') })
+      const normalized = normalizedGitRef && res?.ok
+        ? `gitRef ${requestedGitRef} names a commit only inside this worktree, so the board stored ${gitRef} instead${normalizedGitRef.pinned ? `, pinned to ${commit}` : ''}. Omit gitRef next time; submit defaults to ${gitRef}.`
+        : '';
+      const advisory = [repinned, normalized].filter(Boolean).join(' ');
+      return mutationAck(slug, advisory && res && typeof res === 'object'
+        ? Object.assign({}, res, { advisory: [res.advisory, advisory].filter(Boolean).join(' ') })
         : res);
     },
   },

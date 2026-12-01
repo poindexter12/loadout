@@ -3596,6 +3596,8 @@ function integrationTargetHint(target?: any) {
 }
 
 function pendingSubmissionDeliveryRefusal(ticket?: any, result?: any, target?: any) {
+  // SQ-468: as in the grooming route, a tip_mismatch is repaired at the ref, not by these moves.
+  if (result?.reason === 'tip_mismatch') return result;
   return Object.assign({}, result, {
     message: `${String(result?.message || `${ticket.ref} submission could not be recorded as delivered.`)}${integrationTargetHint(target)} To discard this pending candidate instead, once no landing on the target carries its work, use groomClose with \`abandonSubmission: true\`; the board records it as abandoned.`,
   });
@@ -3786,6 +3788,10 @@ function completeTicketAsControlPlane(slug?: any, idOrRef?: any, opts?: any) {
       // hint has to key on reachability rather than the refusal code: a stranded candidate is
       // refused for divergence long before the reachability check runs, and a candidate that did
       // land can be refused for reasons abandonment would not fix, like a pending candidate review.
+      // SQ-468: a tip_mismatch is the pinned ref naming another commit in the board checkout.
+      // Neither retargeting the integration branch nor the abandonment route repairs a ref, so
+      // the refusal carries only the ref facts validateIntegrationSubmission already names.
+      if (!deliveredSubmission.ok && deliveredSubmission.reason === 'tip_mismatch') return deliveredSubmission;
       if (!deliveredSubmission.ok) {
         const landed = commitScope.submissionCommitReachedIntegrationBranch(readMeta(slug)?.path || '', ticket.submission || {}, target?.branch);
         return landed ? deliveredSubmission : Object.assign({}, deliveredSubmission, {
