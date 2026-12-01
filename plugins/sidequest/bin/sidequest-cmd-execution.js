@@ -363,11 +363,16 @@ async function cmdCommit(opts, positional) {
     const comment = store.addComment(slug, ticket.ref, { by, body: outOfScopeComment(result.unscopedPaths), kind: "comment", source: "cli" });
     if (!comment.ok) warnings.push(`out-of-scope paths weren't recorded: ${comment.reason}`);
   }
+  const pinned = commitScope.pinTicketCommitRef(process.cwd(), ticket.ref, result.commit);
+  if (!pinned.ok) {
+    fail(`commit: created ${result.commit} for ${ticket.ref}, but the board could not pin ${pinned.gitRef} to it: ${pinned.message || pinned.reason}. The commit is safe at HEAD; do not recommit it. Keep the claim, comment this hash on the ticket, and report the pin failure to the orchestrator; submit needs ${pinned.gitRef} to name ${result.commit}.`);
+  }
   if (opts.json) {
     process.stdout.write(JSON.stringify({
       project: slug,
       ref: ticket.ref,
       commit: result.commit,
+      gitRef: pinned.gitRef,
       paths: result.paths,
       missingScopes: result.missingScopes,
       unscopedPaths: result.unscopedPaths,

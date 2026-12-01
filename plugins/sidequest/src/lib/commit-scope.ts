@@ -549,6 +549,21 @@ export function preserveCommitRef(cwd: string, commit: unknown, gitRef: unknown,
   }
 }
 
+// SQ-465: the board commit path pins the ticket's candidate ref itself, so a plain
+// submit (which defaults gitRef to refs/sidequest/<ticket>) finds the commit the board
+// just made instead of refusing missing_git_ref. Each new board commit is the ticket's
+// current tip, so the ref follows it, with a reflog entry naming the move.
+export function ticketCommitRef(ticketRef: unknown): string {
+  return `refs/sidequest/${String(ticketRef || '').trim()}`;
+}
+
+export function pinTicketCommitRef(cwd: string, ticketRef: unknown, commit: unknown) {
+  if (!String(ticketRef || '').trim()) return { ok: false as const, reason: 'missing_git_ref', gitRef: '' };
+  const gitRef = ticketCommitRef(ticketRef);
+  const pinned = preserveCommitRef(cwd, commit, gitRef);
+  return pinned.ok ? pinned : { ...pinned, gitRef };
+}
+
 // What a done-time caller needs before it may claim a run wrote nothing: the
 // declared scope's uncommitted paths, plus the scoped paths this checkout has
 // already committed past `base`. Either one means the ticket owes a submission
