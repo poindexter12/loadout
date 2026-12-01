@@ -20,6 +20,8 @@ var landed_authority_exports = {};
 __export(landed_authority_exports, {
   landedRemoteFromTarget: () => landedRemoteFromTarget,
   landedRemoteUnavailableMessage: () => landedRemoteUnavailableMessage,
+  liveRemoteBranch: () => liveRemoteBranch,
+  liveRemoteDefaultBranch: () => liveRemoteDefaultBranch,
   proveLandedOnRemote: () => proveLandedOnRemote
 });
 module.exports = __toCommonJS(landed_authority_exports);
@@ -52,6 +54,30 @@ function landedRemoteFromTarget(target) {
 }
 function landedRemoteUnavailableMessage(ref, remote, branch, detail) {
   return `${ref} reconciliation refused: remote ${remote} could not be contacted to read the live refs/heads/${branch} tip (${detail}). Landedness is decided only by the remote's live advertisement; there is no local fallback, so refs/remotes/${remote}/${branch}, the checkout's HEAD, and local branches are never consulted. Restore network access to ${remote} and record the delivery again.`;
+}
+function liveRemoteBranch(repo, remote, branch) {
+  let advertisement;
+  try {
+    advertisement = git(repo, ["ls-remote", "--heads", "--", remote, `refs/heads/${branch}`]);
+  } catch (error) {
+    return { ok: false, detail: errorDetail(error) };
+  }
+  const line = advertisement.split(/\r?\n/).find((entry) => entry.split(/\s+/)[1] === `refs/heads/${branch}`);
+  const tip = line ? String(line.split(/\s+/)[0] || "").toLowerCase() : null;
+  return tip && SHA_RE.test(tip) ? { ok: true, advertised: true, tip } : { ok: true, advertised: false, tip: null };
+}
+function liveRemoteDefaultBranch(repo, remote) {
+  let advertisement;
+  try {
+    advertisement = git(repo, ["ls-remote", "--symref", "--", remote, "HEAD"]);
+  } catch (error) {
+    return { ok: false, detail: errorDetail(error) };
+  }
+  for (const entry of advertisement.split(/\r?\n/)) {
+    const match = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/.exec(entry.trim());
+    if (match) return { ok: true, branch: match[1] };
+  }
+  return { ok: true, branch: null };
 }
 function proveLandedOnRemote(input) {
   const { repo, remote, branch } = input;
@@ -90,5 +116,7 @@ function proveLandedOnRemote(input) {
 0 && (module.exports = {
   landedRemoteFromTarget,
   landedRemoteUnavailableMessage,
+  liveRemoteBranch,
+  liveRemoteDefaultBranch,
   proveLandedOnRemote
 });
