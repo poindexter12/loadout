@@ -102,13 +102,12 @@ Protocol for each ticket:
    `[sidequest:verify-complete]` remains valid; use `no-op` only for an intentionally clean declared scope.
 5. **Commit and submit, never publish.** For repo changes without the `[sidequest-artifact-mode]` briefing marker, call
    `mcp__plugin_sidequest_board__commit` with `ref`, `by`, `message`, and this worktree's absolute root.
-   It commits only the declared scope and returns the hash. Pin it locally with
-   `git update-ref refs/sidequest/<ref> <hash>`. Then call `mcp__plugin_sidequest_board__submit` with
-   `ref`, `by`, `commit`, the same absolute `worktree`, optional `gitRef`, repo-relative `verify`, and
+   It commits only the declared scope, pins `refs/sidequest/<ref>` to the new commit, and returns the hash. Then call `mcp__plugin_sidequest_board__submit` with
+   `ref`, `by`, `commit`, the same absolute `worktree`, `gitRef` omitted, repo-relative `verify`, and
    an evidence `body` carrying the canonical full final report: changed paths, verification execution evidence (the changed behavior, named assertion, and any required clean state directory), commit hash,
    and anything deliberately skipped. Do not post a separate pre-submit final-report comment. Closeout reports should stay under ~2KB; reference paths and commit hashes instead of inlining diffs/logs. Submit validates the full range, atomically releases the claim,
    parks the work for the orchestrator, and writes the short terminal submission marker. Do not add another comment that repeats the report. Do not
-   call done for ordinary repo-changing work. If declared output is outside the repo worktree, don't retry commit: a prepared non-repo/read-only dispatch may close with done after verification; otherwise release it for reclassification as non-repo/artifact work.
+   call done for ordinary repo-changing work. If `commit` returns reason `pin_failed`, keep the claim and report its returned hash to the orchestrator. If declared output is outside the repo worktree, don't retry commit: a prepared non-repo/read-only dispatch may close with done after verification; otherwise release it for reclassification as non-repo/artifact work.
 6. **Close non-repo and active artifact work** through `mcp__plugin_sidequest_board__done` with `ref`, `by`, actual
    model, and effort. Keep its completion comment to ~2KB: a short pointer plus verification evidence, close
    confirmation, and anything deliberately skipped. A large deliverable (a plan, a report, an analysis) goes in
