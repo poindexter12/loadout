@@ -1,6 +1,7 @@
 'use strict';
 
 const { isSafeBranchName, normalizeDeliveryChannel: normalizeDeliveryChannelRecord, resolveDeliveryChannel } = require('../kernel/pr-delivery.js');
+const { landedRemoteFromTarget, liveRemoteBranch, liveRemoteDefaultBranch } = require('./landed-authority.js');
 
 const DEFAULT_NOT_INTEGRATED_SALVAGE_AGE_HOURS = 7 * 24;
 const DEFAULT_WORKTREE_RECOVERY_RETENTION_AGE_HOURS = 14 * 24;
@@ -384,22 +385,97 @@ function integrationTarget(slug?: any, override?: any) {
 // that target is often a PR branch the forge deletes once it merges. Closing such a ticket must not
 // die on the missing ref, so a frozen target whose ref is GONE falls back to the board's current
 // target (where the PR merged), and the result names the frozen target it replaced. Only a missing
-// ref falls back: a malformed frozen target, or a board target that is itself missing, still throws.
+// ref falls back: a malformed frozen target still throws.
+//
+// SQ-464: the board target can name that same deleted PR branch (a board pointed at an
+// integration branch for the life of a PR), and a clone that never pruned still holds a
+// refs/remotes tracking ref for a branch the forge already deleted. So a remote target counts as
+// resolved only while the remote still advertises its branch (an unreachable remote is "unknown",
+// never "gone"), and when every candidate names a branch the remote confirms it no longer has, the
+// target is the remote's live default branch. The record keeps the target it replaced.
+function liveRemoteAdvertises(repo: string, target: any) {
+  const remote = landedRemoteFromTarget(target);
+  if (!remote) return null;
+  const live = liveRemoteBranch(repo, remote.remote, remote.branch);
+  return live.ok ? { remote: remote.remote, advertised: live.advertised } : null;
+}
+
 function resolveFrozenIntegrationTarget(slug?: any, frozen?: any) {
-  if (!frozen) return integrationTarget(slug);
-  try {
-    return integrationTarget(slug, frozen);
-  } catch (error: any) {
-    if (!(error instanceof IntegrationRefMissingError)) throw error;
-    const fallback: any = integrationTarget(slug);
-    if (!fallback) throw error;
-    const missing = error.missing;
-    if (fallback.mode === missing.mode && fallback.branch === missing.branch) throw error;
-    return Object.assign({}, fallback, {
-      frozenTarget: { mode: missing.mode, upstream: missing.upstream, branch: missing.branch },
-      fallback: { reason: 'frozen_integration_ref_missing', ref: missing.ref, detail: error.message },
+  const repo = String(readMeta(slug)?.path || '');
+  const attempts = frozen ? [frozen, undefined] : [undefined];
+  const tried: any[] = [];
+  let lastMissing: any = null;
+  let staleTarget: any = null;
+  const withEvidence = (target: any, attempt: number) => {
+    if (attempt === 0 || !tried.length) return target;
+    const replaced = tried[0];
+    return Object.assign({}, target, {
+      frozenTarget: { mode: replaced.mode, upstream: replaced.upstream, branch: replaced.branch },
+      fallback: replaced.state === 'ref_missing'
+        ? { reason: 'frozen_integration_ref_missing', ref: replaced.ref, detail: replaced.detail }
+        : { reason: 'frozen_integration_branch_not_advertised', ref: replaced.ref, detail: replaced.detail },
+    });
+  };
+  for (let attempt = 0; attempt < attempts.length; attempt += 1) {
+    let target: any;
+    try {
+      target = integrationTarget(slug, attempts[attempt]);
+    } catch (error: any) {
+      if (!(error instanceof IntegrationRefMissingError)) throw error;
+      lastMissing = error;
+      tried.push(Object.assign({}, error.missing, { state: 'ref_missing', detail: error.message }));
+      continue;
+    }
+    if (!target) return target;
+    if (tried.some((entry: any) => entry.mode === target.mode && entry.branch === target.branch)) continue;
+    const live = target.mode === 'remote' && repo ? liveRemoteAdvertises(repo, target) : null;
+    if (!live || live.advertised) return withEvidence(target, attempt);
+    if (!staleTarget) staleTarget = { target, attempt };
+    tried.push({
+      mode: target.mode,
+      upstream: target.upstream,
+      branch: target.branch,
+      ref: `refs/remotes/${target.upstream}`,
+      state: 'not_advertised',
+      detail: `remote ${live.remote} no longer advertises refs/heads/${target.branch}, though ${`refs/remotes/${target.upstream}`} still resolves locally`,
     });
   }
+  const remoteDefault = repo && tried.length ? liveDefaultIntegrationTarget(repo, tried) : null;
+  if (remoteDefault) return remoteDefault;
+  if (lastMissing) throw lastMissing;
+  return staleTarget ? withEvidence(staleTarget.target, staleTarget.attempt) : null;
+}
+
+function liveDefaultIntegrationTarget(repo: string, tried: any[]) {
+  if (!tried.every((entry: any) => entry.mode === 'remote')) return null;
+  const remote = landedRemoteFromTarget(tried[0])?.remote;
+  if (!remote) return null;
+  // A missing tracking ref may only be unfetched: fall past it only once the remote confirms the
+  // branch is gone, so a live branch is never silently replaced by the default.
+  for (const entry of tried) {
+    if (entry.state !== 'ref_missing') continue;
+    const live = liveRemoteAdvertises(repo, entry);
+    if (!live || live.advertised || live.remote !== remote) return null;
+  }
+  const remoteDefault = liveRemoteDefaultBranch(repo, remote);
+  if (!remoteDefault.ok || !remoteDefault.branch) return null;
+  const branch = remoteDefault.branch;
+  if (tried.some((entry: any) => entry.branch === branch)) return null;
+  const replaced = tried[0];
+  const triedBranches = [...new Set(tried.map((entry: any) => entry.upstream))].join(', ');
+  return {
+    mode: 'remote',
+    upstream: `${remote}/${branch}`,
+    branch,
+    frozenTarget: { mode: replaced.mode, upstream: replaced.upstream, branch: replaced.branch },
+    fallback: {
+      reason: 'integration_branch_not_advertised',
+      ref: replaced.ref,
+      defaultBranch: branch,
+      tried: tried.map((entry: any) => ({ upstream: entry.upstream, state: entry.state })),
+      detail: `remote ${remote} no longer advertises ${triedBranches}; resolved to its live default branch ${branch}.`,
+    },
+  };
 }
 
 function integrationTargetCommit(absPath: any, target: any) {

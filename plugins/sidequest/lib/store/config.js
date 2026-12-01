@@ -1,5 +1,6 @@
 "use strict";
 const { isSafeBranchName, normalizeDeliveryChannel: normalizeDeliveryChannelRecord, resolveDeliveryChannel } = require("../kernel/pr-delivery.js");
+const { landedRemoteFromTarget, liveRemoteBranch, liveRemoteDefaultBranch } = require("./landed-authority.js");
 const DEFAULT_NOT_INTEGRATED_SALVAGE_AGE_HOURS = 7 * 24;
 const DEFAULT_WORKTREE_RECOVERY_RETENTION_AGE_HOURS = 14 * 24;
 const DEFAULT_WORKTREE_RECOVERY_RETENTION_MAX_PER_AGENT = 3;
@@ -335,21 +336,83 @@ function createConfig({ DEFAULT_INTEGRATION_VERIFY_TIMEOUT_MS, DELIVERY_MODES, e
     if (!integrationBranchExists(meta.path, ref)) throw new IntegrationRefMissingError({ mode, upstream, branch, ref });
     return { mode, upstream, branch };
   }
+  function liveRemoteAdvertises(repo, target) {
+    const remote = landedRemoteFromTarget(target);
+    if (!remote) return null;
+    const live = liveRemoteBranch(repo, remote.remote, remote.branch);
+    return live.ok ? { remote: remote.remote, advertised: live.advertised } : null;
+  }
   function resolveFrozenIntegrationTarget(slug, frozen) {
-    if (!frozen) return integrationTarget(slug);
-    try {
-      return integrationTarget(slug, frozen);
-    } catch (error) {
-      if (!(error instanceof IntegrationRefMissingError)) throw error;
-      const fallback = integrationTarget(slug);
-      if (!fallback) throw error;
-      const missing = error.missing;
-      if (fallback.mode === missing.mode && fallback.branch === missing.branch) throw error;
-      return Object.assign({}, fallback, {
-        frozenTarget: { mode: missing.mode, upstream: missing.upstream, branch: missing.branch },
-        fallback: { reason: "frozen_integration_ref_missing", ref: missing.ref, detail: error.message }
+    const repo = String(readMeta(slug)?.path || "");
+    const attempts = frozen ? [frozen, void 0] : [void 0];
+    const tried = [];
+    let lastMissing = null;
+    let staleTarget = null;
+    const withEvidence = (target, attempt) => {
+      if (attempt === 0 || !tried.length) return target;
+      const replaced = tried[0];
+      return Object.assign({}, target, {
+        frozenTarget: { mode: replaced.mode, upstream: replaced.upstream, branch: replaced.branch },
+        fallback: replaced.state === "ref_missing" ? { reason: "frozen_integration_ref_missing", ref: replaced.ref, detail: replaced.detail } : { reason: "frozen_integration_branch_not_advertised", ref: replaced.ref, detail: replaced.detail }
+      });
+    };
+    for (let attempt = 0; attempt < attempts.length; attempt += 1) {
+      let target;
+      try {
+        target = integrationTarget(slug, attempts[attempt]);
+      } catch (error) {
+        if (!(error instanceof IntegrationRefMissingError)) throw error;
+        lastMissing = error;
+        tried.push(Object.assign({}, error.missing, { state: "ref_missing", detail: error.message }));
+        continue;
+      }
+      if (!target) return target;
+      if (tried.some((entry) => entry.mode === target.mode && entry.branch === target.branch)) continue;
+      const live = target.mode === "remote" && repo ? liveRemoteAdvertises(repo, target) : null;
+      if (!live || live.advertised) return withEvidence(target, attempt);
+      if (!staleTarget) staleTarget = { target, attempt };
+      tried.push({
+        mode: target.mode,
+        upstream: target.upstream,
+        branch: target.branch,
+        ref: `refs/remotes/${target.upstream}`,
+        state: "not_advertised",
+        detail: `remote ${live.remote} no longer advertises refs/heads/${target.branch}, though ${`refs/remotes/${target.upstream}`} still resolves locally`
       });
     }
+    const remoteDefault = repo && tried.length ? liveDefaultIntegrationTarget(repo, tried) : null;
+    if (remoteDefault) return remoteDefault;
+    if (lastMissing) throw lastMissing;
+    return staleTarget ? withEvidence(staleTarget.target, staleTarget.attempt) : null;
+  }
+  function liveDefaultIntegrationTarget(repo, tried) {
+    if (!tried.every((entry) => entry.mode === "remote")) return null;
+    const remote = landedRemoteFromTarget(tried[0])?.remote;
+    if (!remote) return null;
+    for (const entry of tried) {
+      if (entry.state !== "ref_missing") continue;
+      const live = liveRemoteAdvertises(repo, entry);
+      if (!live || live.advertised || live.remote !== remote) return null;
+    }
+    const remoteDefault = liveRemoteDefaultBranch(repo, remote);
+    if (!remoteDefault.ok || !remoteDefault.branch) return null;
+    const branch = remoteDefault.branch;
+    if (tried.some((entry) => entry.branch === branch)) return null;
+    const replaced = tried[0];
+    const triedBranches = [...new Set(tried.map((entry) => entry.upstream))].join(", ");
+    return {
+      mode: "remote",
+      upstream: `${remote}/${branch}`,
+      branch,
+      frozenTarget: { mode: replaced.mode, upstream: replaced.upstream, branch: replaced.branch },
+      fallback: {
+        reason: "integration_branch_not_advertised",
+        ref: replaced.ref,
+        defaultBranch: branch,
+        tried: tried.map((entry) => ({ upstream: entry.upstream, state: entry.state })),
+        detail: `remote ${remote} no longer advertises ${triedBranches}; resolved to its live default branch ${branch}.`
+      }
+    };
   }
   function integrationTargetCommit(absPath, target) {
     return execFileSync("git", ["rev-parse", "--verify", `${target.upstream}^{commit}`], {
