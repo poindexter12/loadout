@@ -75,7 +75,7 @@ function liveRemoteDefaultBranch(repo, remote) {
   }
   for (const entry of advertisement.split(/\r?\n/)) {
     const match = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/.exec(entry.trim());
-    if (match) return { ok: true, branch: match[1] };
+    if (match) return { ok: true, branch: match[1] || null };
   }
   return { ok: true, branch: null };
 }
