@@ -108,6 +108,31 @@ test('SQ-1339: submit records and integrates an explicit no-op range', async () 
   assert.equal(delivered.integration.resultingHead, commit);
 });
 
+test('SQ-468: submit stores refs/sidequest/<ref> in place of a worktree-relative gitRef HEAD and pins it at the commit', async () => {
+  const fixture = isolatedDispatch('sq-mcp-submit-head-', 'a468head', ['src/engine.js']);
+  const commit = gitAt(fixture.worktree, ['rev-parse', 'HEAD']);
+  const ticketRef = `refs/sidequest/${fixture.ref}`;
+  const unpinned = spawnSync('git', ['rev-parse', '--verify', '--quiet', ticketRef], { cwd: fixture.worktree, encoding: 'utf8' });
+  assert.notEqual(unpinned.status, 0, 'fixture: nothing pinned the ticket ref before submit');
+  recordNoOpVerification(fixture);
+
+  const submitted = await callTool('submit', {
+    project: fixture.project,
+    ref: fixture.ref,
+    by: fixture.by,
+    commit,
+    base: commit,
+    gitRef: 'HEAD',
+    verify: 'npm run test:full',
+    worktree: fixture.worktree,
+    body: 'No repository change. Verification completed against the declared clean scope.',
+  });
+  assert.equal(submitted.ok, true, `submit was refused: ${submitted.message}`);
+  assert.equal(store.getTicket(fixture.project, fixture.ref).submission.gitRef, ticketRef, 'HEAD is never stored');
+  assert.equal(gitAt(fixture.worktree, ['rev-parse', ticketRef]), commit, 'the ticket ref names the submitted commit in the shared repository');
+  assert.ok(String(submitted.advisory || '').includes(`gitRef HEAD names a commit only inside this worktree, so the board stored ${ticketRef} instead, pinned to ${commit}`), JSON.stringify(submitted));
+});
+
 test('SQ-923: done still refuses a write-routed dispatch that has work in its scope', async () => {
   const dirty = isolatedDispatch('sq-mcp-dirty-', 'a923dirty', ['src'], undefined, { externalDeliverable: true });
   fs.mkdirSync(path.join(dirty.worktree, 'src'), { recursive: true });

@@ -577,6 +577,16 @@ Expires: ${checkpoint.expiresAt}`;
   function submissionGitRef(ticket) {
     return `refs/sidequest/${ticket.ref}`;
   }
+  function storedSubmissionGitRef(ticket) {
+    const stored = String(ticket?.submission?.gitRef || "").trim();
+    return stored && !commitScope.worktreeRelativeGitRef(stored) ? stored : submissionGitRef(ticket);
+  }
+  function tipMismatchFailure(ticket, range, projectPath) {
+    const repo = String(range?.repo || projectPath || "the board repository");
+    const gitRef = String(range?.gitRef || storedSubmissionGitRef(ticket));
+    const checked = range?.storedGitRef ? `stored gitRef ${range.storedGitRef} names a commit only inside the executor's worktree, so the board checked ${gitRef} in its place, and ${gitRef}` : `gitRef ${gitRef}`;
+    return `${ticket.ref} integration refused; tip_mismatch: ${checked} resolves to ${range?.refTip || "another commit"} in ${repo}, not the submitted commit ${range?.tip || ticket?.submission?.commit}. The board resolves that ref in its own checkout, so retargeting the integration branch does not change it.`;
+  }
   const INTEGRATION_GIT_TIMEOUT_MS = 12e4;
   const INTEGRATION_WORKTREE_ADD_TIMEOUT_MS = 6e5;
   function integrationWorktreeAddTimeoutMs() {
@@ -924,7 +934,7 @@ ${verify.outputTail}` : null
           message: `${ticket.ref} integration refused; base_not_reachable: local ${localBranch} is behind ${behindRemote.join(", ")}, which already holds submission base ${scopeValidation.base}. Fast-forward local ${localBranch} to ${behindRemote[0]} (from the worktree that has it checked out when a fetch into it refuses), then call integrate again with the same refs. Do not rework or recreate the candidate.`
         };
       }
-      const scopeFailure = scopeValidation.message || (scopeValidation.reason === "missing_scope_snapshot" ? `${ticket.ref} submission has no admitted scope snapshot.` : outside.length ? `${ticket.ref} integration refused; submitted range changes paths outside its admitted scope: ${outside.join(", ")}.` : `${ticket.ref} integration refused; submitted range validation failed: ${scopeValidation.reason || "unknown"}.`);
+      const scopeFailure = scopeValidation.message || (scopeValidation.reason === "missing_scope_snapshot" ? `${ticket.ref} submission has no admitted scope snapshot.` : scopeValidation.reason === "tip_mismatch" ? tipMismatchFailure(ticket, scopeValidation, project?.path) : outside.length ? `${ticket.ref} integration refused; submitted range changes paths outside its admitted scope: ${outside.join(", ")}.` : `${ticket.ref} integration refused; submitted range validation failed: ${scopeValidation.reason || "unknown"}.`);
       return {
         ok: false,
         reason: scopeValidation.reason,
@@ -2275,7 +2285,7 @@ ${verify.outputTail}` : null
       const candidates = [];
       for (const ticket of assembled.tickets) {
         const submission = ticket.submission;
-        const gitRef = String(submission.gitRef || submissionGitRef(ticket));
+        const gitRef = storedSubmissionGitRef(ticket);
         const pinnedCommit = integrationGit(repo, ["rev-parse", "--verify", `${gitRef}^{commit}`]).toLowerCase();
         if (pinnedCommit !== String(submission.commit).toLowerCase()) {
           return { ok: false, reason: "pinned_ref_mismatch", ticket, tickets: assembled.tickets, message: `${gitRef} points to ${pinnedCommit}, not submitted ${submission.commit}.` };
@@ -2631,7 +2641,7 @@ ${verify.outputTail}` : null
       outcome: singleton ? "delivered" : "verified",
       targetBranch: target,
       targetUpstream: upstream,
-      pinnedRef: String(ticket.submission.gitRef || submissionGitRef(ticket)),
+      pinnedRef: storedSubmissionGitRef(ticket),
       pinnedCommit: String(ticket.submission.commit || "").toLowerCase(),
       ...Array.isArray(ticket.submission.changedPaths) ? { changedPaths: ticket.submission.changedPaths.slice() } : {},
       deliveredAt: observedAt,
@@ -2841,7 +2851,7 @@ ${verify.outputTail}` : null
       const candidates = [];
       for (const ticket of tickets) {
         const submission = ticket.submission;
-        const gitRef = String(submission.gitRef || submissionGitRef(ticket));
+        const gitRef = storedSubmissionGitRef(ticket);
         let pinnedCommit;
         try {
           pinnedCommit = integrationGit(repo, ["rev-parse", "--verify", `${gitRef}^{commit}`]).toLowerCase();
@@ -3015,7 +3025,7 @@ ${verify.outputTail}` : null
     if (!admitted.ok) return admitted;
     ticket = admitted.ticket;
     const submission = ticket.submission;
-    const gitRef = String(submission.gitRef || submissionGitRef(ticket));
+    const gitRef = storedSubmissionGitRef(ticket);
     let pinnedCommit;
     let changedPaths;
     let delivered = null;
