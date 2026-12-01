@@ -853,10 +853,10 @@ const tools = [
       properties: {
         ref: { type: "string" },
         project: PROJECT_PROP,
-        by: { type: "string" },
-        review: { type: "string" },
+        by: { type: "string", description: "The submission owner (submission.by), not the reviewer." },
+        review: { type: "string", maxLength: store.REJECTION_REVIEW_MAX, description: "Longer evidence goes in a comment." },
         reviewRef: { type: "string", description: "Accepted for compatibility and ignored; it grants no authority over a bound candidate." },
-        reason: { type: "string" }
+        reason: { type: "string", maxLength: store.REJECTION_REASON_MAX }
       },
       required: ["ref", "by", "review", "reason"]
     },

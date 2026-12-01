@@ -506,7 +506,9 @@ test('SQ-2413: MCP groomClose records terminal recovery evidence and accepts a r
       reason: 'Reject only from the candidate owner.',
     });
     assert.strictEqual(rework.ok, false);
-    assert.match(rework.message, /no claim to release/);
+    assert.match(rework.message, /only the candidate owner may reject an unbound candidate/);
+    assert.match(rework.message, /Retry rework with by:"terminal-submitted-source"/);
+    assert.doesNotMatch(rework.message, /no claim to release/);
     git(['reset', '--hard', 'origin/main']);
     fs.writeFileSync(path.join(PROJECT_DIR, 'unrelated-delivery.js'), 'reachable but unrelated\n');
     git(['add', 'unrelated-delivery.js']);
