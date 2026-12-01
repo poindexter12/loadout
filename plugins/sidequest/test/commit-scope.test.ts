@@ -73,6 +73,7 @@ const commitScope = require('../lib/commit-scope.js') as {
   unscopedWorkingPaths(cwd: string, files: unknown): string[];
   preserveCommitRef(cwd: string, commit: string, gitRef: string): { ok: boolean; reason?: string; commit?: string; gitRef?: string };
   repinSubmissionRef(cwd: string, gitRef: unknown, commit: unknown, approve: (tip: string) => unknown): { ok: boolean; moved?: boolean; reason?: string; from?: string; to?: string; gitRef?: string };
+  worktreeRelativeGitRef(gitRef: unknown): boolean;
 };
 
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -1517,4 +1518,12 @@ test('SQ-452: working-tree inspection reads git status output larger than the 1 
   assert.ok(paths.includes('README.md'), 'the tracked modification is reported');
   assert.ok(paths.includes(`untracked-${'d'.repeat(180)}/${'f'.repeat(60)}-04999.txt`), 'individual untracked files are reported');
   assert.deepEqual(commitScope.unscopedWorkingPaths(root, ['README.md', `untracked-${'d'.repeat(180)}/`]), [], 'scope inspection over the large tree does not throw');
+});
+
+test('SQ-468: worktreeRelativeGitRef flags every name that resolves differently in the board checkout', () => {
+  const relative = ['HEAD', '@', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD', 'HEAD~1', 'main', 'abc1234',
+    'refs/worktree/candidate', 'refs/bisect/bad', 'refs/rewritten/onto'];
+  for (const ref of relative) assert.equal(commitScope.worktreeRelativeGitRef(ref), true, ref);
+  const shared = ['refs/sidequest/SQ-468', 'refs/heads/main', 'refs/tags/v1.0.0', 'a'.repeat(40), 'b'.repeat(64), '', '  '];
+  for (const ref of shared) assert.equal(commitScope.worktreeRelativeGitRef(ref), false, JSON.stringify(ref));
 });

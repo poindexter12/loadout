@@ -3180,6 +3180,7 @@ function integrationTargetHint(target) {
   return ` The board checked ${checked}${replaced}. If the work landed on another branch (the remote default branch after a PR branch was merged and deleted, for example), point the board at it with \`sidequest board-config --integration-branch <branch>\` (MCP board_config \`integrationBranch\`) and close again.`;
 }
 function pendingSubmissionDeliveryRefusal(ticket, result, target) {
+  if (result?.reason === "tip_mismatch") return result;
   return Object.assign({}, result, {
     message: `${String(result?.message || `${ticket.ref} submission could not be recorded as delivered.`)}${integrationTargetHint(target)} To discard this pending candidate instead, once no landing on the target carries its work, use groomClose with \`abandonSubmission: true\`; the board records it as abandoned.`
   });
@@ -3337,6 +3338,7 @@ function completeTicketAsControlPlane(slug, idOrRef, opts) {
         ...String(opts.deliveryMethod || "").trim() === "attested" ? { deliveryMethod: "attested" } : {},
         reason
       });
+      if (!deliveredSubmission.ok && deliveredSubmission.reason === "tip_mismatch") return deliveredSubmission;
       if (!deliveredSubmission.ok) {
         const landed = commitScope.submissionCommitReachedIntegrationBranch(readMeta(slug)?.path || "", ticket.submission || {}, target?.branch);
         return landed ? deliveredSubmission : Object.assign({}, deliveredSubmission, {

@@ -29,7 +29,10 @@ const {
   nodeVerify,
   makeLandedFixture,
   patchTicket,
+  landDelivery,
+  pushDelivery,
   originTip,
+  SHARED_FILE,
 } = require('./_landed-delivery-fixture.js');
 
 // Verifies only where the candidate content exists, so a delivery verified anywhere that lacks
@@ -302,6 +305,105 @@ test('SQ-407: an attested delivery through MCP groomClose accepts landingCommits
   });
   assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
   assert.strictEqual(ticketOf(fixture).submission.integration.outcome, 'attested');
+});
+
+// SQ-468: the spec-graph SQ-156 shape. The executor was dispatched from a PR-branch commit rather
+// than main and submitted gitRef "HEAD", which named the candidate only inside its own worktree.
+// The board re-resolves the stored gitRef in its own checkout, where HEAD is the landing, so every
+// groomClose refused tip_mismatch before the attested landing was ever considered.
+function storedHeadFixture(label: string) {
+  const fixture = makeLandedFixture(label, CONTENT_VERIFY, { sharedFile: true });
+  patchTicket(fixture, (ticket: any) => {
+    ticket.submission.base = ticket.submission.commits[0];
+    ticket.submission.commits = [fixture.candidate];
+    ticket.submission.changedPaths = [SHARED_FILE];
+    ticket.submission.gitRef = 'HEAD';
+  });
+  return fixture;
+}
+
+test('SQ-468: a submission that stored gitRef HEAD closes at its squash landing under an attested groomClose, pinning the ticket ref', () => {
+  const fixture = storedHeadFixture('stored-head');
+  const ticketRef = `refs/sidequest/${fixture.ticketRef}`;
+  // Nothing outside the executor's worktree ever pinned the ticket ref.
+  git(fixture.repo, ['update-ref', '-d', ticketRef]);
+  const landing = landDelivery(fixture);
+  pushDelivery(fixture, landing);
+  assert.notStrictEqual(git(fixture.repo, ['rev-parse', 'HEAD']), fixture.candidate, 'HEAD in the board checkout is not the candidate');
+
+  const closed = groom(fixture, {
+    deliveryMethod: 'attested',
+    landingCommits: [landing],
+    reason: 'Squash-landed from the PR branch; attested by the orchestrator.',
+  });
+  assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message, scope: closed.scopeValidation }));
+  const ticket = ticketOf(fixture);
+  assert.strictEqual(ticket.status, 'done');
+  const integration = ticket.submission.integration;
+  // The squash carries the candidate's exact patch, so the board proves it and that proof
+  // outranks the attestation (SQ-407): the close is recorded verified, never abandoned.
+  assert.strictEqual(integration.outcome, 'verified');
+  assert.deepStrictEqual(integration.landingCommits, [landing]);
+  assert.strictEqual(integration.pinnedRef, ticketRef, 'the recorded pin is the ticket ref, not the worktree-relative HEAD');
+  assert.strictEqual(git(fixture.repo, ['rev-parse', ticketRef]), fixture.candidate,
+    'the board pinned the ticket ref to the submitted commit it validated against');
+});
+
+test('SQ-468: a stored gitRef HEAD with a reworded landing closes through the attested route', () => {
+  const fixture = storedHeadFixture('stored-head-attested');
+  const ticketRef = `refs/sidequest/${fixture.ticketRef}`;
+  git(fixture.repo, ['update-ref', '-d', ticketRef]);
+  git(fixture.repo, ['checkout', '-f', 'main']);
+  const reworded = commitFiles(fixture.repo, {
+    'feature.txt': 'candidate content, reworded on landing\n',
+    [SHARED_FILE]: 'reworded on landing\n',
+  }, 'reworded squash landing');
+  pushMain(fixture);
+
+  const reason = 'Squash-landed from the PR branch with review edits; attested by the orchestrator.';
+  const closed = groom(fixture, { deliveryMethod: 'attested', landingCommits: [reworded], reason });
+  assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
+  const integration = ticketOf(fixture).submission.integration;
+  assert.strictEqual(integration.outcome, 'attested');
+  assert.strictEqual(integration.attestation, reason);
+  assert.deepStrictEqual(integration.landingCommits, [reworded]);
+  assert.strictEqual(integration.pinnedRef, ticketRef);
+  assert.strictEqual(git(fixture.repo, ['rev-parse', ticketRef]), fixture.candidate);
+});
+
+test('SQ-468 guardrail: a stored HEAD never moves a ticket ref that names another commit', () => {
+  const fixture = storedHeadFixture('stored-head-collision');
+  const ticketRef = `refs/sidequest/${fixture.ticketRef}`;
+  const earlier = ticketOf(fixture).submission.base;
+  git(fixture.repo, ['update-ref', ticketRef, earlier]);
+  const landing = landDelivery(fixture);
+  pushDelivery(fixture, landing);
+
+  const refused = groom(fixture, { deliveryMethod: 'attested', landingCommits: [landing], reason: 'attested' });
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.reason, 'tip_mismatch');
+  assert.strictEqual(git(fixture.repo, ['rev-parse', ticketRef]), earlier, 'only the board commit tool or a capture waiver moves a ticket ref');
+  assert.match(String(refused.message), /gitRef HEAD/, 'the refusal names the stored gitRef');
+  assert.match(String(refused.message), new RegExp(`checked ${ticketRef}`), 'and the ref the board resolved in its place');
+  assertStillPending(fixture);
+});
+
+test('SQ-468: a genuine tip_mismatch names gitRef, tip, refTip and the checked repository, without hints that cannot fix it', () => {
+  const fixture = makeLandedFixture('tip-mismatch-message', CONTENT_VERIFY);
+  const ticketRef = `refs/sidequest/${fixture.ticketRef}`;
+  git(fixture.repo, ['update-ref', ticketRef, fixture.base]);
+
+  const refused = groom(fixture, { reason: 'the work landed on main outside the board' });
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.reason, 'tip_mismatch');
+  const message = String(refused.message);
+  assert.ok(message.includes(`gitRef ${ticketRef}`), message);
+  assert.ok(message.includes(`resolves to ${fixture.base}`), `names refTip: ${message}`);
+  assert.ok(message.includes(`submitted commit ${fixture.candidate}`), `names tip: ${message}`);
+  assert.ok(message.includes(fs.realpathSync(fixture.repo)) || message.includes(fixture.repo), `names the repository checked: ${message}`);
+  assert.doesNotMatch(message, /board-config|integration-branch|abandon-submission|abandonSubmission/,
+    'retargeting the board or abandoning the candidate does not repair a ref that names another commit');
+  assertStillPending(fixture);
 });
 
 test('SQ-407: CLI groom-close passes --landing-commit (comma-split) and --delivery-method attested to the store', () => {

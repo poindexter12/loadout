@@ -557,11 +557,50 @@ export function ticketCommitRef(ticketRef: unknown): string {
   return `refs/sidequest/${String(ticketRef || '').trim()}`;
 }
 
-export function pinTicketCommitRef(cwd: string, ticketRef: unknown, commit: unknown) {
+export function pinTicketCommitRef(cwd: string, ticketRef: unknown, commit: unknown, options?: { noOverwrite?: boolean }) {
   if (!String(ticketRef || '').trim()) return { ok: false as const, reason: 'missing_git_ref', gitRef: '' };
   const gitRef = ticketCommitRef(ticketRef);
-  const pinned = preserveCommitRef(cwd, commit, gitRef);
+  const pinned = preserveCommitRef(cwd, commit, gitRef, options);
   return pinned.ok ? pinned : { ...pinned, gitRef };
+}
+
+// SQ-468: a submission is re-resolved long after submit, in the BOARD's checkout, so a
+// gitRef that only names the candidate inside the executor's worktree names something else
+// there. `HEAD` is the board checkout's tip, and every later integrate or groomClose refused
+// tip_mismatch forever. Git keeps HEAD, the other pseudo-refs (ORIG_HEAD, FETCH_HEAD,
+// MERGE_HEAD, ...), refs/worktree/*, refs/bisect/* and refs/rewritten/* per worktree, and any
+// name outside refs/ (`@`, a short name, an expression such as HEAD~1) resolves through that
+// worktree's HEAD or DWIM rules. A full object id is the one name outside refs/ that means
+// the same commit in every checkout, so it is not worktree-relative.
+const PER_WORKTREE_REF_PREFIXES = ['refs/worktree/', 'refs/bisect/', 'refs/rewritten/'];
+
+export function worktreeRelativeGitRef(gitRef: unknown): boolean {
+  const ref = String(gitRef || '').trim();
+  if (!ref) return false;
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref)) return false;
+  if (!ref.startsWith('refs/')) return true;
+  return PER_WORKTREE_REF_PREFIXES.some((prefix) => ref.startsWith(prefix));
+}
+
+// SQ-468: the ref the board records and resolves for a candidate. A worktree-relative name is
+// replaced by the ticket's own ref, created at the candidate commit when it is missing. An
+// existing ticket ref is never moved here: only the board commit tool and an orchestrator
+// capture waiver (SQ-456) move it, so one naming another commit is left for submissionRange to
+// refuse tip_mismatch exactly as when gitRef is omitted. `cwd` is wherever the commit is
+// readable: the executor's worktree at submit, the board checkout for a stored submission.
+export function boardSubmissionGitRef(cwd: string, ticketRef: unknown, requested: unknown, commit: unknown) {
+  const requestedRef = String(requested || '').trim();
+  if (requestedRef && !worktreeRelativeGitRef(requestedRef)) return { gitRef: requestedRef };
+  if (!String(ticketRef || '').trim()) return { gitRef: requestedRef };
+  const gitRef = ticketCommitRef(ticketRef);
+  if (!requestedRef) return { gitRef };
+  const pinned = pinTicketCommitRef(cwd, ticketRef, commit, { noOverwrite: true });
+  return {
+    gitRef,
+    replacedGitRef: requestedRef,
+    pinned: pinned.ok,
+    ...(pinned.ok ? {} : { pinFailure: String(('message' in pinned && pinned.message) || pinned.reason) }),
+  };
 }
 
 // What a done-time caller needs before it may claim a run wrote nothing: the
@@ -805,17 +844,37 @@ export function submissionRange(cwd: string, options: unknown) {
   }
 }
 
+// SQ-468: a stored range refusal names the repository it resolved refs in and, when the stored
+// gitRef was worktree-relative, both that ref and the ticket ref checked in its place, so a
+// tip_mismatch reads as the ref problem it is.
+function withStoredGitRef<T extends { ok: boolean }>(range: T, cwd: string, boardRef: { gitRef: string; replacedGitRef?: string; pinFailure?: string }): T {
+  if (range.ok) return range;
+  return Object.assign({}, range, {
+    repo: cwd,
+    ...(boardRef.replacedGitRef
+      ? { gitRef: boardRef.gitRef, storedGitRef: boardRef.replacedGitRef, ...(boardRef.pinFailure ? { pinFailure: boardRef.pinFailure } : {}) }
+      : {}),
+  });
+}
+
 export function validateStoredSubmissionRange(cwd: string, submissionValue: unknown, ticketRef?: unknown, integrationBranchOverride?: unknown) {
   const submission = isRecord(submissionValue) ? submissionValue : {};
   const candidateReachedIntegration = submissionCommitReachedIntegrationBranch(cwd, submission, integrationBranchOverride);
-  const range = submissionRange(cwd, {
+  // SQ-468: a submission stored before submit normalized worktree-relative refs still carries
+  // one (spec-graph SQ-156 stored HEAD). Validate against the ticket's own ref instead, pinned
+  // here to the submitted commit when the board repository has the object and the ref is unset.
+  const storedGitRef = String(submission.gitRef || '').trim();
+  const boardRef = worktreeRelativeGitRef(storedGitRef)
+    ? boardSubmissionGitRef(cwd, ticketRef, storedGitRef, submission.commit)
+    : { gitRef: storedGitRef };
+  const range = withStoredGitRef(submissionRange(cwd, {
     commit: submission.commit,
-    gitRef: submission.gitRef,
+    gitRef: boardRef.gitRef,
     upstream: submission.upstream,
     upstreamCommit: submission.upstreamCommit,
     integrationBranch: submission.integrationBranch,
     base: submission.base,
-  });
+  }), cwd, boardRef);
   const reconciliation = candidateReachedIntegration
     ? { reconciled: true }
     : !range.ok && range.reason === 'expected_upstream_diverged'

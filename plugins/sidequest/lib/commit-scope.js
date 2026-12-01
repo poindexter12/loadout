@@ -28,6 +28,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 var commit_scope_exports = {};
 __export(commit_scope_exports, {
+  boardSubmissionGitRef: () => boardSubmissionGitRef,
   commitPaths: () => commitPaths,
   commitScoped: () => commitScoped,
   commitScopedExclusions: () => commitScopedExclusions,
@@ -58,7 +59,8 @@ __export(commit_scope_exports, {
   validateRelativeScopes: () => validateRelativeScopes,
   validateScopeResolution: () => validateScopeResolution,
   validateStoredSubmissionRange: () => validateStoredSubmissionRange,
-  workingPaths: () => workingPaths
+  workingPaths: () => workingPaths,
+  worktreeRelativeGitRef: () => worktreeRelativeGitRef
 });
 module.exports = __toCommonJS(commit_scope_exports);
 var import_node_child_process = require("node:child_process");
@@ -484,11 +486,33 @@ function preserveCommitRef(cwd, commit, gitRef, options) {
 function ticketCommitRef(ticketRef) {
   return `refs/sidequest/${String(ticketRef || "").trim()}`;
 }
-function pinTicketCommitRef(cwd, ticketRef, commit) {
+function pinTicketCommitRef(cwd, ticketRef, commit, options) {
   if (!String(ticketRef || "").trim()) return { ok: false, reason: "missing_git_ref", gitRef: "" };
   const gitRef = ticketCommitRef(ticketRef);
-  const pinned = preserveCommitRef(cwd, commit, gitRef);
+  const pinned = preserveCommitRef(cwd, commit, gitRef, options);
   return pinned.ok ? pinned : { ...pinned, gitRef };
+}
+const PER_WORKTREE_REF_PREFIXES = ["refs/worktree/", "refs/bisect/", "refs/rewritten/"];
+function worktreeRelativeGitRef(gitRef) {
+  const ref = String(gitRef || "").trim();
+  if (!ref) return false;
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(ref)) return false;
+  if (!ref.startsWith("refs/")) return true;
+  return PER_WORKTREE_REF_PREFIXES.some((prefix) => ref.startsWith(prefix));
+}
+function boardSubmissionGitRef(cwd, ticketRef, requested, commit) {
+  const requestedRef = String(requested || "").trim();
+  if (requestedRef && !worktreeRelativeGitRef(requestedRef)) return { gitRef: requestedRef };
+  if (!String(ticketRef || "").trim()) return { gitRef: requestedRef };
+  const gitRef = ticketCommitRef(ticketRef);
+  if (!requestedRef) return { gitRef };
+  const pinned = pinTicketCommitRef(cwd, ticketRef, commit, { noOverwrite: true });
+  return {
+    gitRef,
+    replacedGitRef: requestedRef,
+    pinned: pinned.ok,
+    ...pinned.ok ? {} : { pinFailure: String("message" in pinned && pinned.message || pinned.reason) }
+  };
 }
 function scopedWorkPending(cwd, files, options) {
   const opts = isRecord(options) ? options : {};
@@ -666,17 +690,26 @@ function submissionRange(cwd, options) {
     return { ok: false, reason: "git_error", message: errorMessage(error) };
   }
 }
+function withStoredGitRef(range, cwd, boardRef) {
+  if (range.ok) return range;
+  return Object.assign({}, range, {
+    repo: cwd,
+    ...boardRef.replacedGitRef ? { gitRef: boardRef.gitRef, storedGitRef: boardRef.replacedGitRef, ...boardRef.pinFailure ? { pinFailure: boardRef.pinFailure } : {} } : {}
+  });
+}
 function validateStoredSubmissionRange(cwd, submissionValue, ticketRef, integrationBranchOverride) {
   const submission = isRecord(submissionValue) ? submissionValue : {};
   const candidateReachedIntegration = submissionCommitReachedIntegrationBranch(cwd, submission, integrationBranchOverride);
-  const range = submissionRange(cwd, {
+  const storedGitRef = String(submission.gitRef || "").trim();
+  const boardRef = worktreeRelativeGitRef(storedGitRef) ? boardSubmissionGitRef(cwd, ticketRef, storedGitRef, submission.commit) : { gitRef: storedGitRef };
+  const range = withStoredGitRef(submissionRange(cwd, {
     commit: submission.commit,
-    gitRef: submission.gitRef,
+    gitRef: boardRef.gitRef,
     upstream: submission.upstream,
     upstreamCommit: submission.upstreamCommit,
     integrationBranch: submission.integrationBranch,
     base: submission.base
-  });
+  }), cwd, boardRef);
   const reconciliation = candidateReachedIntegration ? { reconciled: true } : !range.ok && range.reason === "expected_upstream_diverged" ? submissionAlreadyOnIntegrationBranch(cwd, submission) : { reconciled: false };
   if (!range.ok && !reconciliation.reconciled) {
     if (reconciliation.divergedPath) {
@@ -767,6 +800,7 @@ function commitScoped(cwd, message, files, options) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  boardSubmissionGitRef,
   commitPaths,
   commitScoped,
   commitScopedExclusions,
@@ -797,5 +831,6 @@ function commitScoped(cwd, message, files, options) {
   validateRelativeScopes,
   validateScopeResolution,
   validateStoredSubmissionRange,
-  workingPaths
+  workingPaths,
+  worktreeRelativeGitRef
 });
