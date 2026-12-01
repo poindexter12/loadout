@@ -592,6 +592,9 @@ function dispatchLaunches(prompt) {
 function toolInputOf(input) {
   return isRecord(input.tool_input) ? input.tool_input : null;
 }
+function isBoardTool(toolName, tool) {
+  return toolName === `mcp__plugin_sidequest_board__${tool}` || toolName === `mcp__sidequest__${tool}`;
+}
 var CLOSEOUT_UPDATE_FIELDS = /* @__PURE__ */ new Set([
   "files",
   "status",
@@ -610,11 +613,11 @@ function executorLiveClaimMutationRefusal(input) {
   if (!isSubagentCaller(input)) return false;
   const toolName = stringField(input, "tool_name");
   const toolInput = toolInputOf(input);
-  if (toolName === "mcp__plugin_sidequest_board__update" && toolInput && Array.from(CLOSEOUT_UPDATE_FIELDS).some((field) => Object.hasOwn(toolInput, field))) {
+  if (isBoardTool(toolName, "update") && toolInput && Array.from(CLOSEOUT_UPDATE_FIELDS).some((field) => Object.hasOwn(toolInput, field))) {
     writeDeny("PreToolUse", "sidequest: subagents cannot update closeout fields through MCP. Use scopeRequest for files, or ask the orchestrator to set other closeout flags from the main thread.");
     return true;
   }
-  if (toolName === "mcp__plugin_sidequest_board__remove" && toolInput && toolInput.force === true) {
+  if (isBoardTool(toolName, "remove") && toolInput && toolInput.force === true) {
     writeDeny("PreToolUse", "sidequest: subagents cannot force-remove a ticket. Release your claim, or ask the orchestrator to remove it from the main thread.");
     return true;
   }
@@ -792,7 +795,7 @@ function dispatchIdentityMatches(ticket, agentId, type) {
 function dispatchAttemptRef(input) {
   const toolName = stringField(input, "tool_name");
   const toolInput = toolInputOf(input);
-  if (toolName === "mcp__plugin_sidequest_board__dispatch") {
+  if (isBoardTool(toolName, "dispatch")) {
     const ref = stringField(toolInput || {}, "ref").toUpperCase();
     return /^SQ-\d+$/.test(ref) ? ref : null;
   }
