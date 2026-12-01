@@ -263,7 +263,9 @@ function submissionRangeRemedy(ticket, range, gitRef) {
   const approvedBoundary = Array.isArray(range.approvedBoundaries) ? range.approvedBoundaries.find((boundary) => Array.isArray(range.approvedBases) && range.approvedBases.includes(boundary.commit)) : null;
   const unrecognizedBaseRemedy = approvedBoundary ? `omit base to select ${approvedBoundary.ref}'s approved boundary ${approvedBoundary.commit} automatically, or pass \`--base ${approvedBoundary.commit}\` to use it explicitly.` : range.dispatchBaseResubmittable ? `use the recorded ${pinnedBase}; no approved submitted-ticket boundary reaches this candidate.` : `the dispatch base is no longer reachable from the current integration target; rebase this worktree onto the current integration target, re-run verify-capture, and resubmit with no base override.`;
   const remedies = {
-    missing_git_ref: `${gitRef} is missing or does not point to the submitted commit. Run \`git update-ref ${gitRef} <commit>\`, then resubmit.`,
+    // SQ-465: the board commit tool pins refs/sidequest/<ticket>, so the remedy is to commit
+    // through the board, not to hand-write the ref.
+    missing_git_ref: `${gitRef} is missing or does not point to the submitted commit. The board \`commit\` tool pins refs/sidequest/<ticket> to every commit it creates; commit the work through it and submit the hash it returns, omitting gitRef so submit reads that ticket ref. If commit reported reason pin_failed, keep the claim and report that hash to the orchestrator rather than hand-writing the ref.`,
     missing_upstream: `fetch or recreate the recorded integration ref, then resubmit the preserved commit without changing its base.`,
     missing_commit: `preserve the work commit, restore it in this worktree, update ${gitRef}, and resubmit.`,
     // SQ-456: executors are guarded from writing refs/sidequest, so this remedy must not
@@ -820,8 +822,24 @@ const tools = [
         if (!comment.ok) warnings.push(`out-of-scope paths weren't recorded: ${comment.reason}`);
       }
       if (result.excludedPaths?.length) warnings.push(`left out of this commit; they are inside its scope but not its work: ${store.foreignCommitPathsMessage(foreign)}`);
+      const pinned = commitScope.pinTicketCommitRef(root, ticket.ref, result.commit);
+      if (!pinned.ok) {
+        return {
+          ...mutationAck(slug, {
+            ok: false,
+            ticket,
+            reason: "pin_failed",
+            message: `commit: created ${result.commit} for ${ticket.ref}, but the board could not pin ${pinned.gitRef} to it: ${pinned.message || pinned.reason}. The commit is safe at HEAD in ${root}; do not recommit it. Keep the claim, comment this hash on the ticket, and report the pin failure to the orchestrator; submit needs ${pinned.gitRef} to name ${result.commit}.`
+          }),
+          commit: result.commit,
+          gitRef: pinned.gitRef,
+          ...result.excludedPaths?.length ? { excludedPaths: result.excludedPaths } : {},
+          ...warnings.length ? { warnings } : {}
+        };
+      }
       return mutationAck(slug, { ok: true, ticket }, {
         commit: result.commit,
+        gitRef: pinned.gitRef,
         ...result.excludedPaths?.length ? { excludedPaths: result.excludedPaths } : {},
         ...warnings.length ? { warnings } : {}
       });
