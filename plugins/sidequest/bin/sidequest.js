@@ -386,7 +386,7 @@ Working the board safely (multi-agent):
   sidequest verdict <id|SQ-n> --text "verbatim user words" --outcome accepted|rejected|inconclusive [--why "orchestrator reading"] [--constraint "rule bought"] records an oracle verdict; accepting a readonly review released with kind oracle closes it as done
   sidequest scope-request <id|SQ-n> --file path [--file path...] [--by who] request scope and receive an immediate ruling
   sidequest commit <id|SQ-n> --by who --message "message"  commit only the ticket's declared scope; staged foreign paths stay staged
-  sidequest rework <id|SQ-n> --by reviewer --review <review-ticket-or-evidence> --reason "what needs repair"  reject an UNBOUND ready submission for repair, retain its candidate and review evidence, then dispatch the same ticket for a normal replacement claim
+  sidequest rework <id|SQ-n> --by <candidate-owner> --review <review-ticket-or-evidence> --reason "what needs repair"  reject an UNBOUND ready submission for repair, retain its candidate and review evidence, then dispatch the same ticket for a normal replacement claim
     a candidate bound to a review-audit ticket is locked: this refuses without writing, and --review-ref is accepted only for compatibility. Record the failed review's evidence on the review ticket, release that review with --kind oracle, and repair through a fresh ticket, dispatch, commit, review, and candidate
   sidequest submit <id|SQ-n> --by who --commit <hash> [--base <hash>] [--gitref refs/sidequest/SQ-n] [--verify "<cmd>"] [--worktree path] [--body-file path] [--force]
     executor terminal for repo-changing tickets: park the verified LOCAL commit as READY_FOR_INTEGRATION

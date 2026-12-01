@@ -1122,16 +1122,19 @@
           "type": "string"
         },
         "by": {
-          "type": "string"
+          "type": "string",
+          "description": "Submission owner (submission.by), not the reviewer."
         },
         "review": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 1000
         },
         "reviewRef": {
           "type": "string"
         },
         "reason": {
-          "type": "string"
+          "type": "string",
+          "maxLength": 4000
         }
       },
       "required": [
