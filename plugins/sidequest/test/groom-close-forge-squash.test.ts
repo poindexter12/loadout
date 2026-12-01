@@ -10,6 +10,9 @@ import './_temp-cleanup.js';
  *   2. A manual delivery whose squash exists only on origin/main closes while the canonical
  *      checkout sits on an unrelated branch: landedness comes from the remote, and the checkout
  *      plays no part in a delivery it does not carry.
+ *      SQ-464 extends 1 and 2: when the board target names the same deleted PR branch, closure
+ *      resolves to the remote's live default branch; and a hand delivery present on origin/main
+ *      closes while local main is stale or absent.
  *   3. A forge squash of a candidate whose shared file was concurrently edited on main is
  *      accepted as a forge-squash delivery, because the squash is exactly the 3-way merge of the
  *      candidate onto its first parent, while a squash carrying anything else is still refused.
@@ -130,6 +133,149 @@ test('SQ-383: a delivery against a frozen target whose branch was deleted falls 
   assert.strictEqual(integration.deliveryCommit, squash);
   assert.strictEqual(integration.targetBranch, 'main');
   assert.strictEqual(integration.frozenTarget?.branch, 'pr/407');
+});
+
+// SQ-464 (Defect A): the board's own target can name the same PR branch the dispatch froze, the
+// way a board pointed at an integration branch for the life of a PR is left once the forge merges
+// and deletes it. Neither target resolves, so closure must fall to the remote's live default branch.
+function bothTargetsOnDeletedPrBranch(label: string, branch: string) {
+  const fixture = makeLandedFixture(label, CONTENT_VERIFY);
+  freezeOnDeletedPrBranch(fixture, branch);
+  store.setBoardConfig(fixture.slug, { integrationMode: 'remote', integrationBranch: branch });
+  const squash = landDelivery(fixture);
+  pushDelivery(fixture, squash);
+  assert.strictEqual(originTip(fixture), squash);
+  return { fixture, squash };
+}
+
+test('SQ-464: with board and frozen targets both naming the deleted PR branch, a delivery of the squash on origin/main closes against the remote default branch', () => {
+  const { fixture, squash } = bothTargetsOnDeletedPrBranch('both-deleted-deliver', 'pr/464');
+
+  const closed = deliverClose(fixture, { deliveryCommit: squash, deliveryMethod: 'attested', landingCommits: [squash] });
+  assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
+  const ticket = store.getTicket(fixture.slug, fixture.ticketRef);
+  assert.strictEqual(ticket.status, 'done');
+  const integration = ticket.submission.integration;
+  assert.strictEqual(integration.targetBranch, 'main', 'the remote default branch stood in for the deleted PR branch');
+  assert.strictEqual(integration.targetUpstream, 'origin/main');
+  assert.strictEqual(integration.frozenTarget?.branch, 'pr/464', 'the frozen PR branch is kept as evidence');
+  assert.strictEqual(integration.targetFallback?.reason, 'integration_branch_not_advertised');
+  assert.strictEqual(integration.deliveryRevision.source, 'git:origin/main');
+  assert.strictEqual(integration.resultingHead, squash);
+});
+
+test('SQ-464: with board and frozen targets both naming the deleted PR branch, an attested groomClose naming the landing closes', () => {
+  const { fixture, squash } = bothTargetsOnDeletedPrBranch('both-deleted-attested', 'pr/465');
+
+  const closed = store.completeTicketAsControlPlane(fixture.slug, fixture.ticketRef, {
+    purpose: 'grooming',
+    by: 'groomer',
+    reason: 'PR #465 squash-merged to main and its branch was deleted; reviewed against the candidate.',
+    deliveryMethod: 'attested',
+    landingCommits: [squash],
+  });
+  assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
+  const integration = store.getTicket(fixture.slug, fixture.ticketRef).submission.integration;
+  assert.notStrictEqual(integration.outcome, 'abandoned');
+  assert.strictEqual(integration.targetBranch, 'main');
+  assert.strictEqual(integration.frozenTarget?.branch, 'pr/465');
+  assert.deepStrictEqual(integration.landingCommits, [squash]);
+});
+
+test('SQ-464: a frozen PR branch the remote deleted but the clone never pruned falls back instead of refusing on the dead remote branch', () => {
+  const fixture = makeLandedFixture('frozen-unpruned', CONTENT_VERIFY);
+  git(fixture.repo, ['push', 'origin', `${fixture.base}:refs/heads/pr/466`]);
+  git(fixture.repo, ['fetch', 'origin']);
+  // Deleted on the forge side only (a push --delete from this clone would also drop its tracking
+  // ref): refs/remotes/origin/pr/466 still resolves locally, but the remote no longer has it.
+  git(fixture.origin, ['branch', '-D', 'pr/466']);
+  git(fixture.repo, ['rev-parse', '--verify', 'refs/remotes/origin/pr/466']);
+  patchTicket(fixture, (ticket: any) => {
+    ticket.dispatch = Object.assign({}, ticket.dispatch || {}, {
+      integrationTarget: { mode: 'remote', branch: 'pr/466', upstream: 'origin/pr/466' },
+      terminalAt: new Date().toISOString(),
+    });
+  });
+  const squash = landDelivery(fixture);
+  pushDelivery(fixture, squash);
+
+  const closed = deliverClose(fixture, { deliveryCommit: squash });
+  assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
+  const integration = store.getTicket(fixture.slug, fixture.ticketRef).submission.integration;
+  assert.strictEqual(integration.targetBranch, 'main');
+  assert.strictEqual(integration.frozenTarget?.branch, 'pr/466');
+});
+
+test('SQ-464: a refused delivery of pending work names the target the board tried and how to point it at the default branch', () => {
+  const fixture = makeLandedFixture('refusal-names-target', CONTENT_VERIFY);
+  // The candidate never reached origin/main, so the delivery is refused.
+  const refused = deliverClose(fixture, { deliveryCommit: fixture.candidate });
+  assert.strictEqual(refused.ok, false);
+  const message = String(refused.message);
+  assert.match(message, /origin\/main/, 'the refusal names the target the board checked');
+  assert.match(message, /--integration-branch/, 'the refusal says how to point the board at another branch');
+  const repoint = message.indexOf('--integration-branch');
+  const abandon = message.indexOf('abandonSubmission');
+  assert.ok(abandon === -1 || repoint < abandon, 'abandonment is not offered as the first or only route');
+});
+
+// SQ-464 (Defect B): a hand-delivered ticket (no pending submission) is recorded through the
+// recorded-delivery path, which used to measure reachability only against local refs/heads/main.
+function handDeliveredOnOriginOnly(label: string, localMain: 'stale' | 'absent') {
+  const fixture = makeLandedFixture(label, CONTENT_VERIFY);
+  const ticket = store.createTicket(fixture.slug, {
+    title: `${label} hand delivery`,
+    complexity: 2,
+    complexityWhy: 'hand-delivered fixture ticket for the SQ-464 recorded-delivery regression',
+    files: ['hand.txt'],
+    source: 'cli',
+    labels: ['direct-ok'],
+  });
+  git(fixture.repo, ['checkout', '-b', 'deliver/hand', fixture.base]);
+  const delivered = commitFile(fixture.repo, 'hand.txt', 'hand delivered\n', `${ticket.ref} hand delivery`);
+  git(fixture.repo, ['push', 'origin', `${delivered}:refs/heads/main`]);
+  git(fixture.repo, ['checkout', '--detach', fixture.base]);
+  git(fixture.repo, ['branch', '-D', 'deliver/hand']);
+  if (localMain === 'absent') git(fixture.repo, ['branch', '-D', 'main']);
+  else assert.strictEqual(git(fixture.repo, ['rev-parse', 'refs/heads/main']), fixture.base, 'fixture: local main is stale');
+  assert.strictEqual(originTip(fixture), delivered);
+  return { fixture, ref: ticket.ref, delivered };
+}
+
+for (const localMain of ['stale', 'absent'] as const) {
+  test(`SQ-464: a hand delivery present on origin/main closes while local main is ${localMain}`, () => {
+    const { fixture, ref, delivered } = handDeliveredOnOriginOnly(`hand-${localMain}-main`, localMain);
+
+    const closed = store.completeTicketAsControlPlane(fixture.slug, ref, {
+      purpose: 'delivery',
+      by: 'groomer',
+      reason: 'squash-merged on the forge; local main was never pulled',
+      deliveryCommit: delivered,
+    });
+    assert.strictEqual(closed.ok, true, JSON.stringify({ reason: closed.reason, message: closed.message }));
+    const completed = store.getTicket(fixture.slug, ref);
+    assert.strictEqual(completed.status, 'done');
+    assert.strictEqual(completed.completion.delivery.commit, delivered);
+    assert.strictEqual(completed.completion.delivery.integrationRevision.source, 'git:origin/main', 'the live remote decided landedness');
+    assert.strictEqual(completed.completion.delivery.integrationRevision.value, delivered);
+    assert.strictEqual(completed.completion.delivery.upstream?.reachable, true);
+  });
+}
+
+test('SQ-464: a hand delivery on neither local main nor origin/main is still refused', () => {
+  const { fixture, ref } = handDeliveredOnOriginOnly('hand-nowhere', 'stale');
+  git(fixture.repo, ['checkout', '-b', 'stray', fixture.base]);
+  const stray = commitFile(fixture.repo, 'stray.txt', 'never delivered\n', 'stray commit');
+
+  const refused = store.completeTicketAsControlPlane(fixture.slug, ref, {
+    purpose: 'delivery',
+    by: 'groomer',
+    reason: 'claimed delivered',
+    deliveryCommit: stray,
+  });
+  assert.strictEqual(refused.ok, false);
+  assert.strictEqual(refused.reason, 'delivery_not_reachable');
+  assert.notStrictEqual(store.getTicket(fixture.slug, ref).status, 'done');
 });
 
 // Squash on origin/main only; the canonical checkout on a chore branch that contains neither the

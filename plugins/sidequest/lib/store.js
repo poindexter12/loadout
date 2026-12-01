@@ -27,6 +27,7 @@ const { forcedClaimReleaseGuidance, negativeControlRecoveryGuidance, routingDisa
 const { canonicalPreparedDispatchExecutor, normalizePreparedDispatch } = require("./prepared-dispatch.js");
 const { assertSidequestInstall, checkSidequestInstall, assertDispatchTransport, ensurePythonIoEncoding, localAheadOfUpstreamWarning } = require("./dispatch-preflight.js");
 const { prepareAttempt, prepareDirectAttempt, transitionAttempt, attemptDiagnostic, VERIFICATION_KINDS } = require("./kernel/index.js");
+const { landedRemoteFromTarget, proveLandedOnRemote } = require("./store/landed-authority.js");
 const { createAssets } = require("./store/assets.js");
 const { createNotifications } = require("./store/notifications.js");
 const { createWorkers } = require("./store/workers.js");
@@ -3120,23 +3121,47 @@ function recordedDelivery(slug, ticket, commit, evidence) {
       stdio: "pipe"
     }).trim();
     const localBranchRef = `refs/heads/${target.branch}`;
-    const localBranchCommit = execFileSync("git", ["rev-parse", "--verify", `${localBranchRef}^{commit}`], {
-      cwd: repo,
-      encoding: "utf8",
-      windowsHide: true,
-      stdio: "pipe"
-    }).trim();
-    const integrationRevision = sourceRevision({
+    let localBranchCommit = "";
+    try {
+      localBranchCommit = execFileSync("git", ["rev-parse", "--verify", `${localBranchRef}^{commit}`], {
+        cwd: repo,
+        encoding: "utf8",
+        windowsHide: true,
+        stdio: "pipe"
+      }).trim();
+    } catch (_) {
+      localBranchCommit = "";
+    }
+    const localRevision = localBranchCommit ? sourceRevision({
       source: `git:${target.branch}`,
       value: localBranchCommit,
       observedAt: (/* @__PURE__ */ new Date()).toISOString()
-    });
-    if (!integrationRevision) throw new Error("could not record the current local integration revision");
-    if (!commitReachedRef(repo, deliveredCommit, integrationRevision.value)) {
-      throw new Error(`${deliveredCommit} is not reachable from ${localBranchRef}`);
+    }) : null;
+    if (localRevision && commitReachedRef(repo, deliveredCommit, localRevision.value)) {
+      const upstream = target.mode === "remote" ? { ref: target.upstream, reachable: commitReachedRef(repo, deliveredCommit, target.upstream) } : null;
+      return { ok: true, commit: deliveredCommit, target, integrationRevision: localRevision, upstream, evidence: recordedEvidence };
     }
-    const upstream = target.mode === "remote" ? { ref: target.upstream, reachable: commitReachedRef(repo, deliveredCommit, target.upstream) } : null;
-    return { ok: true, commit: deliveredCommit, target, integrationRevision, upstream, evidence: recordedEvidence };
+    const localMiss = localRevision ? `${deliveredCommit} is not reachable from ${localBranchRef}` : `${localBranchRef} does not exist in this checkout`;
+    const landedRemote = landedRemoteFromTarget(target);
+    if (!landedRemote) throw new Error(localMiss);
+    const proof = proveLandedOnRemote({ repo, remote: landedRemote.remote, branch: landedRemote.branch, commit: deliveredCommit });
+    if (!proof.ok) {
+      throw new Error(`${localMiss}, and remote ${proof.remote} could not be contacted to read the live refs/heads/${proof.branch} tip (${proof.detail})`);
+    }
+    if (!proof.landed || !proof.tip) {
+      const where = proof.tip ? `the live ${proof.remote}/${proof.branch} tip ${proof.tip}` : `remote ${proof.remote}, which advertises no refs/heads/${proof.branch}`;
+      throw new Error(`${localMiss}, nor from ${where}`);
+    }
+    const integrationRevision = sourceRevision({ source: proof.source, value: proof.tip, observedAt: proof.observedAt });
+    if (!integrationRevision) throw new Error("could not record the live remote integration revision");
+    return {
+      ok: true,
+      commit: deliveredCommit,
+      target,
+      integrationRevision,
+      upstream: { ref: target.upstream, reachable: true },
+      evidence: recordedEvidence
+    };
   } catch (error) {
     return {
       ok: false,
@@ -3145,9 +3170,16 @@ function recordedDelivery(slug, ticket, commit, evidence) {
     };
   }
 }
-function pendingSubmissionDeliveryRefusal(ticket, result) {
+function integrationTargetHint(target) {
+  const checked = String(target?.upstream || target?.branch || "").trim();
+  if (!checked) return "";
+  const frozen = target?.frozenTarget?.upstream || target?.frozenTarget?.branch;
+  const replaced = frozen && frozen !== checked ? ` in place of the frozen target ${frozen}` : "";
+  return ` The board checked ${checked}${replaced}. If the work landed on another branch (the remote default branch after a PR branch was merged and deleted, for example), point the board at it with \`sidequest board-config --integration-branch <branch>\` (MCP board_config \`integrationBranch\`) and close again.`;
+}
+function pendingSubmissionDeliveryRefusal(ticket, result, target) {
   return Object.assign({}, result, {
-    message: `${String(result?.message || `${ticket.ref} submission could not be recorded as delivered.`)} To discard this pending candidate instead, once no landing on the target carries its work, use groomClose with \`abandonSubmission: true\`; the board records it as abandoned.`
+    message: `${String(result?.message || `${ticket.ref} submission could not be recorded as delivered.`)}${integrationTargetHint(target)} To discard this pending candidate instead, once no landing on the target carries its work, use groomClose with \`abandonSubmission: true\`; the board records it as abandoned.`
   });
 }
 function clearUnclaimedDispatch(slug, idOrRef, opts) {
@@ -3306,7 +3338,7 @@ function completeTicketAsControlPlane(slug, idOrRef, opts) {
       if (!deliveredSubmission.ok) {
         const landed = commitScope.submissionCommitReachedIntegrationBranch(readMeta(slug)?.path || "", ticket.submission || {}, target?.branch);
         return landed ? deliveredSubmission : Object.assign({}, deliveredSubmission, {
-          message: `${String(deliveredSubmission.message || `${ticket.ref} submission could not be recorded as delivered.`)} Its candidate is not reachable from ${target?.branch || "the integration branch"}, so if it never landed (no rebase, cherry-pick, fold, or attested landing carries it) and no longer merges, close it as an abandoned submission instead: \`sidequest groom-close ${ticket.ref} --abandon-submission --reason "<evidence it never landed>"\` (MCP \`abandonSubmission: true\`).`
+          message: `${String(deliveredSubmission.message || `${ticket.ref} submission could not be recorded as delivered.`)}${integrationTargetHint(target)} Its candidate is not reachable from ${target?.branch || "the integration branch"}, so if it never landed (no rebase, cherry-pick, fold, or attested landing carries it) and no longer merges, close it as an abandoned submission instead: \`sidequest groom-close ${ticket.ref} --abandon-submission --reason "<evidence it never landed>"\` (MCP \`abandonSubmission: true\`).`
         });
       }
     }
@@ -3329,7 +3361,7 @@ function completeTicketAsControlPlane(slug, idOrRef, opts) {
       landingCommits: opts.landingCommits,
       reason
     });
-    if (!recordedSubmission.ok) return pendingSubmissionDeliveryRefusal(ticket, recordedSubmission);
+    if (!recordedSubmission.ok) return pendingSubmissionDeliveryRefusal(ticket, recordedSubmission, target);
     const integration = recordedSubmission.integration;
     reconciledDelivery = {
       ok: true,

@@ -67,6 +67,46 @@ export function landedRemoteUnavailableMessage(ref: string, remote: string, bran
   return `${ref} reconciliation refused: remote ${remote} could not be contacted to read the live refs/heads/${branch} tip (${detail}). Landedness is decided only by the remote's live advertisement; there is no local fallback, so refs/remotes/${remote}/${branch}, the checkout's HEAD, and local branches are never consulted. Restore network access to ${remote} and record the delivery again.`;
 }
 
+// SQ-464: whether the remote still advertises a branch right now. A target's local
+// refs/remotes tracking ref outlives a forge-deleted branch until the clone prunes, and a pruned
+// one may simply be unfetched, so only the live advertisement can say a branch is gone. An
+// unreachable remote answers ok:false; callers must not read that as "gone".
+export type LiveRemoteBranch =
+  | { ok: true; advertised: boolean; tip: string | null }
+  | { ok: false; detail: string };
+
+export function liveRemoteBranch(repo: string, remote: string, branch: string): LiveRemoteBranch {
+  let advertisement: string;
+  try {
+    advertisement = git(repo, ['ls-remote', '--heads', '--', remote, `refs/heads/${branch}`]);
+  } catch (error) {
+    return { ok: false, detail: errorDetail(error) };
+  }
+  const line = advertisement.split(/\r?\n/).find((entry) => entry.split(/\s+/)[1] === `refs/heads/${branch}`);
+  const tip = line ? String(line.split(/\s+/)[0] || '').toLowerCase() : null;
+  return tip && SHA_RE.test(tip) ? { ok: true, advertised: true, tip } : { ok: true, advertised: false, tip: null };
+}
+
+// SQ-464: the branch the remote's HEAD names right now (its default branch), read from the live
+// symref advertisement, never from a local refs/remotes/<remote>/HEAD that may be absent or stale.
+export type LiveRemoteDefault =
+  | { ok: true; branch: string | null }
+  | { ok: false; detail: string };
+
+export function liveRemoteDefaultBranch(repo: string, remote: string): LiveRemoteDefault {
+  let advertisement: string;
+  try {
+    advertisement = git(repo, ['ls-remote', '--symref', '--', remote, 'HEAD']);
+  } catch (error) {
+    return { ok: false, detail: errorDetail(error) };
+  }
+  for (const entry of advertisement.split(/\r?\n/)) {
+    const match = /^ref:\s+refs\/heads\/(\S+)\s+HEAD$/.exec(entry.trim());
+    if (match) return { ok: true, branch: match[1] || null };
+  }
+  return { ok: true, branch: null };
+}
+
 export function proveLandedOnRemote(input: LandedProofInput): LandedProof {
   const { repo, remote, branch } = input;
   const commit = String(input.commit || '').toLowerCase();
