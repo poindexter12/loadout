@@ -1446,6 +1446,8 @@ const {
 const {
   DEFAULT_CHECKPOINT_TTL_MIN,
   MAX_CHECKPOINT_TTL_MIN,
+  REJECTION_REVIEW_MAX,
+  REJECTION_REASON_MAX,
   checkpointTtlMs,
   checkpointProjection,
   oracleProjection,
@@ -2398,7 +2400,7 @@ function releaseTicket(slug, idOrRef, by, opts) {
             reason: "pending_submission",
             ticket: t,
             submission: t.submission,
-            message: `${heldOwner ? "" : `${t.ref} has no claim to release. `}${t.ref} has a pending submission (commit ${String(t.submission.commit).slice(0, 12)}) parked READY_FOR_INTEGRATION. release cannot move it to "${reopenStatus}" and leave the submission in place. For a review rejection, use \`sidequest rework ${t.ref} --by <reviewer> --review <evidence> --reason "what needs repair"\`, then dispatch the ticket for repair. When a reviewed candidate already landed through an external conflict resolution, use the integrate route with deliveryCommit and reason. It verifies the named reachable delivery against the submitted content and merged tree before closing. Candidate-owner \`--force\` and \`submit --clear\` intentionally drop the candidate and are only for an integration bounce.`
+            message: `${heldOwner ? "" : `${t.ref} has no claim to release. `}${t.ref} has a pending submission (commit ${String(t.submission.commit).slice(0, 12)}) parked READY_FOR_INTEGRATION. release cannot move it to "${reopenStatus}" and leave the submission in place. For a review rejection, use \`sidequest rework ${t.ref} --by ${t.submission.by ? t.submission.by : "<candidate-owner>"} --review <evidence> --reason "what needs repair"\` (by is the candidate owner, never the reviewer), then dispatch the ticket for repair. When a reviewed candidate already landed through an external conflict resolution, use the integrate route with deliveryCommit and reason. It verifies the named reachable delivery against the submitted content and merged tree before closing. Candidate-owner \`--force\` and \`submit --clear\` intentionally drop the candidate and are only for an integration bounce.`
           };
         }
         reopenedSubmission = t.submission;
@@ -4026,6 +4028,8 @@ module.exports = {
   checkpointTtlMs,
   DEFAULT_CHECKPOINT_TTL_MIN,
   MAX_CHECKPOINT_TTL_MIN,
+  REJECTION_REVIEW_MAX,
+  REJECTION_REASON_MAX,
   submissionOwnershipFailure,
   submitTicket,
   recordVerificationCapture,

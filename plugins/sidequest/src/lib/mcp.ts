@@ -86,7 +86,10 @@ const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 // Raised from 27414 for issue on add and the add/issue_link pointers (SQ-438: 256 bytes) while
 // preserving the 2.5KB reserve. Issue-driven work that is filed without the link never closes its
 // issue at release, so the field has to be discoverable from the schema alone.
-const MCP_TOOLS_LIST_MAX_BYTES = 27670;
+// Raised from 27670 for the rework review/reason maxLength and the served rework.by description
+// (SQ-463: 102 bytes) while preserving the 2.5KB reserve. Orchestrators passed the reviewer's id as
+// by and overran an unadvertised 1000-char review limit; both facts now live in the schema.
+const MCP_TOOLS_LIST_MAX_BYTES = 27772;
 const MCP_TOOLS_LIST_HEADROOM_BYTES = 2500;
 
 function serverVersion() {
@@ -377,6 +380,7 @@ const MCP_SCHEMA_PROPERTY_DESCRIPTIONS: Record<string, Record<string, string>> =
     worktree: 'Checkout.',
   },
   integrate: { deliveryInteractionCommit: 'Reviewed descendant, submitted paths only.' },
+  rework: { by: 'Submission owner (submission.by), not the reviewer.' },
   groomClose: {
     deliveryCommit: 'Prepared integration target.',
     deliveryInteractionCommit: 'Reviewed descendant, submitted paths only.',

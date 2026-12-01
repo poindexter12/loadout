@@ -3155,6 +3155,10 @@ function dispatchIsolationExpectation(identity?: any) {
         projectPath: readMeta(project.slug)?.path || null,
         sharedTree: state.sharedTree !== false,
         terminal: terminalWithoutClaim,
+        // Which terminal outcome ended the attempt, and whose candidate is pending, so the write guard can
+        // tell a submitted executor (ticket still doing, repair through rework) from a released one (SQ-463).
+        terminalOutcome: state.terminalAt && state.outcome ? String(state.outcome) : null,
+        submissionOwner: ticket.submission?.by ? String(ticket.submission.by) : null,
         agentId: state.agentId ? String(state.agentId) : null,
         worktree: state.worktree ? String(state.worktree) : null,
         worktreeGitDirectory: state.worktreeGitDirectory ? String(state.worktreeGitDirectory) : null,
@@ -3187,6 +3191,8 @@ function dispatchIsolationExpectation(identity?: any) {
     projectPath: expectation.projectPath,
     sharedTree: matched.some((candidate) => candidate.sharedTree),
     terminal: matched.some((candidate) => candidate.terminal),
+    terminalOutcome: expectation.terminalOutcome,
+    submissionOwner: expectation.submissionOwner,
     matchedBy: matchedByAgentIdentity ? 'agent' : 'session',
     identityBound: Boolean(agentId && expectation.agentId === agentId),
     dispatchBaseline: expectation.baseCommit,

@@ -247,7 +247,11 @@ is recorded against the already-done ticket; it must not be described as remotel
 - For an **unbound** candidate that a review rejects or otherwise needs its original work redone,
   use `sidequest rework <ref> --by <candidate-owner> --review "<evidence>" --reason "<repair>"`.
   It preserves the candidate and rejection evidence while returning the ticket to `todo` for a
-  normal repair claim.
+  normal repair claim. `--by` is the submission owner (`submission.by`), not the reviewer; any
+  other id refuses `not_owner` and the refusal names the owner to retry with. `--review` holds at
+  most 1000 characters and `--reason` at most 4000, so post long evidence as a comment and cite its
+  id. Then dispatch a fresh repair executor; never resume the executor that submitted, because its
+  write lease ended at submit.
 - Use `sidequest submit <ref> --clear -s todo` only for an actual integration bounce: delivery
   returned an unbound candidate to its producer without a review rejection, and the candidate must
   be dropped before the ticket can restart. Record the delivery refusal. A review-bound candidate
