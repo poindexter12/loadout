@@ -222,8 +222,9 @@ function bindObservedRuntimeIdentity(input, agentId, executor, worktree) {
 }
 
 // src/hooks/bind-runtime-identity.ts
+var CLAIM_TOOL = /^mcp__(?:plugin_sidequest_board|sidequest)__claim$/;
 function bindClaimRuntimeIdentity(input, agentId, executor) {
-  if (stringField(input, "tool_name") !== "mcp__plugin_sidequest_board__claim" || !isRecord(input.tool_input)) return false;
+  if (!CLAIM_TOOL.test(stringField(input, "tool_name")) || !isRecord(input.tool_input)) return false;
   const toolInput = input.tool_input;
   const ref = String(toolInput.ref || "").trim();
   const cwd = stringField(input, "cwd");

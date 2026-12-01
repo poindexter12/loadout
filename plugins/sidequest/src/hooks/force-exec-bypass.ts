@@ -402,6 +402,15 @@ function toolInputOf(input: HookInput): Record<string, unknown> | null {
   return isRecord(input.tool_input) ? input.tool_input : null;
 }
 
+// SQ-441: the board server answers under two names. Installed as the plugin's
+// `board` server it is `mcp__plugin_sidequest_board__*`; registered directly
+// under its own SERVER_NAME (src/lib/mcp.ts) it is `mcp__sidequest__*`. A guard
+// that names only the plugin namespace lets the direct registration through, so
+// every board-tool comparison here accepts both (hooks.json routes both too).
+function isBoardTool(toolName: string, tool: string): boolean {
+  return toolName === `mcp__plugin_sidequest_board__${tool}` || toolName === `mcp__sidequest__${tool}`;
+}
+
 const CLOSEOUT_UPDATE_FIELDS = new Set([
   'files', 'status', 'readonly', 'readonlyOverride', 'workingTreeDelivery',
   'externalDeliverable', 'verify', 'verifyKind', 'attestationArtifact',
@@ -412,7 +421,7 @@ function executorLiveClaimMutationRefusal(input: HookInput): boolean {
   if (!isSubagentCaller(input)) return false;
   const toolName = stringField(input, 'tool_name');
   const toolInput = toolInputOf(input);
-  if (toolName === 'mcp__plugin_sidequest_board__update'
+  if (isBoardTool(toolName, 'update')
     && toolInput
     && Array.from(CLOSEOUT_UPDATE_FIELDS).some((field) => Object.hasOwn(toolInput, field))) {
     writeDeny('PreToolUse', 'sidequest: subagents cannot update closeout fields through MCP. Use scopeRequest for files, or ask the orchestrator to set other closeout flags from the main thread.');
@@ -422,7 +431,7 @@ function executorLiveClaimMutationRefusal(input: HookInput): boolean {
   // executor's escape hatch (delete the ticket to shed the claim). The store
   // refuses ungranted live-claim deletion, but deny it here too so a subagent
   // can never mint the main-thread grant by riding the MCP remove handler.
-  if (toolName === 'mcp__plugin_sidequest_board__remove'
+  if (isBoardTool(toolName, 'remove')
     && toolInput
     && toolInput.force === true) {
     writeDeny('PreToolUse', 'sidequest: subagents cannot force-remove a ticket. Release your claim, or ask the orchestrator to remove it from the main thread.');
@@ -638,7 +647,7 @@ function dispatchIdentityMatches(ticket: Ticket, agentId: string, type: string):
 function dispatchAttemptRef(input: HookInput): string | null {
   const toolName = stringField(input, 'tool_name');
   const toolInput = toolInputOf(input);
-  if (toolName === 'mcp__plugin_sidequest_board__dispatch') {
+  if (isBoardTool(toolName, 'dispatch')) {
     const ref = stringField(toolInput || {}, 'ref').toUpperCase();
     return /^SQ-\d+$/.test(ref) ? ref : null;
   }

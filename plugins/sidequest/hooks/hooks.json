@@ -90,6 +90,16 @@
         ]
       },
       {
+        "matcher": "mcp__plugin_sidequest_board__remove|mcp__sidequest__remove|mcp__sidequest__dispatch|mcp__sidequest__update",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/force-exec-bypass.js\"",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "mcp__plugin_sidequest_board__answer|mcp__sidequest__answer",
         "hooks": [
           {
@@ -100,7 +110,7 @@
         ]
       },
       {
-        "matcher": "mcp__plugin_sidequest_board__.*",
+        "matcher": "mcp__plugin_sidequest_board__.*|mcp__sidequest__.*",
         "hooks": [
           {
             "type": "command",
