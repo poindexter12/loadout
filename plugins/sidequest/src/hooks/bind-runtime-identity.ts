@@ -17,8 +17,13 @@ import {
 // necessarily makes while the binding can still be repaired. Nothing here can
 // deny or rewrite the call: it only re-offers the checkout the harness put this
 // agent in, and the store decides whether that is the exact reserved target.
+// SQ-441: claim arrives as `mcp__plugin_sidequest_board__claim` from the plugin's
+// `board` server and as `mcp__sidequest__claim` from a server registered directly
+// under its SERVER_NAME (src/lib/mcp.ts). hooks.json routes both namespaces here.
+const CLAIM_TOOL = /^mcp__(?:plugin_sidequest_board|sidequest)__claim$/;
+
 function bindClaimRuntimeIdentity(input: HookInput, agentId: string, executor: string): boolean {
-  if (stringField(input, 'tool_name') !== 'mcp__plugin_sidequest_board__claim' || !isRecord(input.tool_input)) return false;
+  if (!CLAIM_TOOL.test(stringField(input, 'tool_name')) || !isRecord(input.tool_input)) return false;
   const toolInput = input.tool_input;
   const ref = String(toolInput.ref || '').trim();
   const cwd = stringField(input, 'cwd');

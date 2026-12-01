@@ -588,6 +588,7 @@ test('pre-tool inline-work nudge ignores subagent identity variants and routing-
 const questionLog = require('../lib/store/question-log.js');
 const GUARD_ANSWER = path.join(HOOKS, 'guard-answer-caller.js');
 const STAMP_SENT = path.join(HOOKS, 'stamp-sent-message.js');
+const BIND_RUNTIME_IDENTITY_HOOK = path.join(HOOKS, 'bind-runtime-identity.js');
 
 function guardQuestionFixture(label: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `sq-q6-guard-${label}-`));
@@ -669,6 +670,124 @@ test('SQ-440: every tool name the answer guard denies is routed to it by its hoo
   }
   for (const toolName of candidates.filter((name) => !handled.includes(name))) {
     assert.ok(!hookMatcherMatches(matcher, toolName), `hooks.json matcher "${matcher}" does not spawn the guard for ${toolName}`);
+  }
+});
+
+// SQ-441: the SQ-440 agreement check, generalised to a script wired under several PreToolUse entries.
+// Returns how many entries would spawn `script` for `toolName`; 0 means the guard never sees the call.
+function preToolUseRoutes(script: string, toolName: string): number {
+  const config = JSON.parse(fs.readFileSync(path.join(HOOKS, 'hooks.json'), 'utf8'));
+  return config.hooks.PreToolUse.filter((entry: any) =>
+    entry.hooks.some((hook: any) => String(hook.command).includes(`/hooks/${script}`))
+    && hookMatcherMatches(String(entry.matcher), toolName)).length;
+}
+
+const BOARD_NAMESPACES = ['plugin_sidequest_board', 'sidequest'];
+
+test('SQ-441: force-exec-bypass denies subagent closeout update and force remove under both board registrations, and hooks.json routes each one to it exactly once', () => {
+  const subagent = { agent_id: 'sq-441-closeout-child', agent_type: 'general-purpose' };
+  const probe = { ref: 'SQ-1', project: 'p', force: true, status: 'todo' };
+  const candidates = [...BOARD_NAMESPACES, 'other_server'].flatMap((ns) =>
+    ['update', 'remove', 'claim', 'comment'].map((tool) => `mcp__${ns}__${tool}`));
+  const handled = candidates.filter((toolName) => denyReason(runHookOutput(FORCE_BYPASS, {
+    ...subagent, tool_name: toolName, tool_input: probe,
+  })));
+  assert.deepStrictEqual(handled, [
+    'mcp__plugin_sidequest_board__update', 'mcp__plugin_sidequest_board__remove',
+    'mcp__sidequest__update', 'mcp__sidequest__remove',
+  ], 'the guard denies update and force remove under both registrations and nothing else');
+
+  for (const ns of BOARD_NAMESPACES) {
+    const removed = denyReason(runHookOutput(FORCE_BYPASS, {
+      ...subagent, tool_name: `mcp__${ns}__remove`, tool_input: { ref: 'SQ-1', force: true },
+    }));
+    assert.match(String(removed), /subagents cannot force-remove/, `${ns} force remove is the remove branch`);
+    assert.equal(runHookOutput(FORCE_BYPASS, {
+      ...subagent, tool_name: `mcp__${ns}__remove`, tool_input: { ref: 'SQ-1' },
+    }), null, `${ns} remove without force reaches the handler`);
+    assert.equal(runHookOutput(FORCE_BYPASS, {
+      tool_name: `mcp__${ns}__remove`, tool_input: { ref: 'SQ-1', force: true },
+    }), null, `${ns} force remove from the main thread reaches the handler`);
+    const updated = denyReason(runHookOutput(FORCE_BYPASS, {
+      ...subagent, tool_name: `mcp__${ns}__update`, tool_input: { ref: 'SQ-1', files: ['x'] },
+    }));
+    assert.match(String(updated), /subagents cannot update closeout fields/, `${ns} closeout update is the update branch`);
+  }
+
+  // A deny branch is dead unless hooks.json spawns the guard for that tool. SQ-441 found remove unrouted.
+  for (const toolName of [...handled, 'mcp__plugin_sidequest_board__dispatch', 'mcp__sidequest__dispatch']) {
+    assert.equal(preToolUseRoutes('force-exec-bypass.js', toolName), 1,
+      `hooks.json routes ${toolName} to force-exec-bypass exactly once`);
+  }
+  for (const toolName of candidates.filter((name) => !handled.includes(name))) {
+    assert.equal(preToolUseRoutes('force-exec-bypass.js', toolName), 0, `hooks.json does not spawn force-exec-bypass for ${toolName}`);
+  }
+});
+
+function sq441DispatchedProject(label: string) {
+  const projectPath = fs.mkdtempSync(path.join(os.tmpdir(), `sq-441-${label}-`));
+  fs.writeFileSync(path.join(projectPath, 'README.md'), 'fixture\n');
+  gitFixture(['init', '-b', 'main', '--quiet'], projectPath);
+  gitFixture(['config', 'user.email', 'sidequest@example.invalid'], projectPath);
+  gitFixture(['config', 'user.name', 'Sidequest Tests'], projectPath);
+  gitFixture(['add', 'README.md'], projectPath);
+  gitFixture(['commit', '--quiet', '-m', 'fixture'], projectPath);
+  const project = store.ensureProject(projectPath).slug;
+  const ticket = store.createTicket(project, { title: `SQ-441 ${label} fixture`, category: 'debugging', files: ['README.md'], source: 'cli' });
+  const sessionId = `sq-441-${label}-${++fixtureState.sqSeq}`;
+  const prepared = store.prepareDispatch(project, ticket.ref, { allowUnscoped: true, sessionId, sharedTree: true });
+  const executor = prepared.ticket.dispatchExecutor;
+  const agentName = `sq-441-${label}-worker`;
+  assert.equal(store.recordDispatchLaunch(project, ticket.ref, { sessionId, token: prepared.token, executor, agentName }).ok, true);
+  return { projectPath, project, ticket, sessionId, prepared, executor, agentName };
+}
+
+test('SQ-441: the own-ticket dispatch guard refuses an executor dispatching its own ticket under both board registrations', () => {
+  const fx = sq441DispatchedProject('dispatch');
+  const agentId = `${fx.agentName}-id`;
+  assert.equal(store.bindDispatchAgent(fx.sessionId, fx.executor, agentId, fx.agentName).ok, true);
+  for (const ns of BOARD_NAMESPACES) {
+    const refused = denyReason(runHookOutput(FORCE_BYPASS, {
+      session_id: fx.sessionId,
+      agent_id: agentId,
+      agent_type: fx.executor,
+      cwd: fx.projectPath,
+      tool_name: `mcp__${ns}__dispatch`,
+      tool_input: { ref: fx.ticket.ref, project: fx.projectPath },
+    }));
+    assert.match(String(refused), new RegExp(`refusing to dispatch ${fx.ticket.ref} from its active executor`),
+      `mcp__${ns}__dispatch of the executor's own ticket is refused`);
+  }
+});
+
+test('SQ-441: the claim hook binds runtime identity for a directly registered board server, and hooks.json routes every board tool to it', () => {
+  const fx = sq441DispatchedProject('claim');
+  const agentId = 'sq-441-claim-direct-agent';
+  assert.equal(runHook(BIND_RUNTIME_IDENTITY_HOOK, {
+    session_id: fx.sessionId,
+    agent_id: agentId,
+    agent_type: fx.executor,
+    cwd: fx.projectPath,
+    tool_name: 'mcp__sidequest__claim',
+    tool_input: {
+      ref: fx.ticket.ref,
+      project: fx.projectPath,
+      by: fx.agentName,
+      executor: fx.executor,
+      tokenFile: fx.prepared.ticket.dispatch.tokenFile,
+    },
+  }), '');
+  assert.equal(store.getTicket(fx.project, fx.ticket.ref).dispatch.agentId, agentId,
+    'mcp__sidequest__claim binds the observed agent exactly as the plugin-namespace claim does');
+
+  for (const ns of BOARD_NAMESPACES) {
+    for (const tool of ['claim', 'comment', 'submit', 'done']) {
+      assert.equal(preToolUseRoutes('bind-runtime-identity.js', `mcp__${ns}__${tool}`), 1,
+        `hooks.json routes mcp__${ns}__${tool} to bind-runtime-identity exactly once`);
+    }
+  }
+  for (const toolName of ['mcp__other_server__claim', 'mcp__sidequest_other__claim', 'Bash']) {
+    assert.equal(preToolUseRoutes('bind-runtime-identity.js', toolName), 0, `hooks.json does not spawn bind-runtime-identity for ${toolName}`);
   }
 });
 
