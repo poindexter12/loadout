@@ -1968,7 +1968,20 @@ test('a terminal dispatch keeps its isolation record and refuses a resumed write
     assert.equal(expectation && expectation.terminal, true);
     const out = runHook(GUARD_ISOLATION, writePayload(agentId, executor, sessionId, path.join(PROJECT, 'README.md'), PROJECT));
     assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
-    assert.match(out.hookSpecificOutput.permissionDecisionReason, /terminal board state/);
+    const reason = out.hookSpecificOutput.permissionDecisionReason;
+    if (terminal === 'release') {
+      assert.match(reason, /terminal board state/);
+    } else {
+      // SQ-463: a submitted ticket is still doing and cannot be redispatched while the
+      // candidate is pending, so the refusal names the real repair route instead.
+      assert.equal(expectation.terminalOutcome, 'submitted');
+      assert.equal(expectation.submissionOwner, by);
+      assert.match(reason, /submitted/);
+      assert.match(reason, /pending integration/);
+      assert.match(reason, new RegExp(`rework\\(by:"${by}"\\)`));
+      assert.doesNotMatch(reason, /Redispatch the ticket/);
+      assert.doesNotMatch(reason, /terminal board state/);
+    }
   }
 });
 

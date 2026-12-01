@@ -1232,6 +1232,16 @@ test('review rejection preserves the candidate through a normal repair dispatch 
     '--force',
   ]);
   assert.strictEqual(unauthorizedCliRejection.status, 1);
+  // SQ-463: without the unsupported --force flag the CLI reaches the owner check, and its
+  // refusal names the retry instead of reusing release wording.
+  const reviewerCliRejection = runCli([
+    'rework', t.ref,
+    '--by', 'review-audit',
+    '--review', 'SQ-1640 rejected: missing lifecycle coverage',
+    '--reason', 'Repair the rejected submission without dropping the candidate.',
+  ]);
+  assert.strictEqual(reviewerCliRejection.status, 1);
+  assert.match(reviewerCliRejection.stdout + reviewerCliRejection.stderr, /Retry rework with by:"original-worker"/);
   assert.strictEqual(store.getTicket(slug, t.ref).submission.commit, originalCommit);
   assert.strictEqual(store.getTicket(slug, t.ref).rejectedSubmissions, undefined);
 
@@ -1244,8 +1254,33 @@ test('review rejection preserves the candidate through a normal repair dispatch 
     force: true,
   });
   assert.strictEqual(unauthorizedRejection.reason, 'not_owner');
+  // SQ-463: a not_owner rework names the candidate owner as the by to retry with,
+  // and never reads like a release refusal.
+  assert.match(unauthorizedRejection.message, /rework on SQ-\d+ refused/);
+  assert.match(unauthorizedRejection.message, /Retry rework with by:"original-worker"/);
+  assert.doesNotMatch(unauthorizedRejection.message, /no claim to release/);
+  const storeRefusal = store.reworkSubmission(slug, t.ref, {
+    by: 'review-audit',
+    review: 'SQ-1640 rejected: missing lifecycle coverage',
+    reason: 'Repair the rejected submission without dropping the candidate.',
+  });
+  assert.strictEqual(storeRefusal.reason, 'not_owner');
+  assert.strictEqual(storeRefusal.candidateOwner, 'original-worker');
   assert.strictEqual(store.getTicket(slug, t.ref).submission.commit, originalCommit);
   assert.strictEqual(store.getTicket(slug, t.ref).rejectedSubmissions, undefined);
+
+  // SQ-463: the length refusal names the field, its actual length, and the limit.
+  assert.throws(() => store.reworkSubmission(slug, t.ref, {
+    by: 'original-worker',
+    review: 'x'.repeat(1001),
+    reason: 'Repair the rejected submission without dropping the candidate.',
+  }), (error: any) => /review.*1000/.test(error.message) && /1001/.test(error.message) && /comment/.test(error.message));
+  assert.throws(() => store.reworkSubmission(slug, t.ref, {
+    by: 'original-worker',
+    review: 'short review',
+    reason: 'y'.repeat(4001),
+  }), /reason.*4000/);
+  assert.strictEqual(store.getTicket(slug, t.ref).submission.commit, originalCommit);
 
   const rejected = await callMcp('rework', {
     project: PROJECT_DIR,
@@ -1296,6 +1331,22 @@ test('review rejection preserves the candidate through a normal repair dispatch 
   assert.strictEqual(afterReplacement.submission.integratedAt, null, 'repair submission is still queued, never integrated early');
   assert.strictEqual(afterReplacement.submission.supersedesRejectedSubmission, originalCommit);
   assert.strictEqual(afterReplacement.rejectedSubmissions[0].supersededBy.commit, replacementCommit);
+});
+
+test('rework schema states its length limits and that by is the submission owner (SQ-463)', () => {
+  const rework = mcp.TOOLS.find((candidate: any) => candidate.name === 'rework');
+  const props = rework.inputSchema.properties;
+  assert.strictEqual(props.review.maxLength, 1000);
+  assert.strictEqual(props.reason.maxLength, 4000);
+  assert.strictEqual(props.review.maxLength, store.REJECTION_REVIEW_MAX);
+  assert.strictEqual(props.reason.maxLength, store.REJECTION_REASON_MAX);
+  assert.match(props.by.description, /submission owner \(submission\.by\), not the reviewer/);
+  assert.match(props.review.description, /comment/);
+  // The served tools/list compacts schemas, so the limits and the owner hint must survive it.
+  const served = mcp.toolDescriptors().find((candidate: any) => candidate.name === 'rework').inputSchema.properties;
+  assert.strictEqual(served.review.maxLength, 1000);
+  assert.strictEqual(served.reason.maxLength, 4000);
+  assert.match(served.by.description, /submission\.by\), not the reviewer/);
 });
 
 test('rework preserves every rejected commit and avoids quarantine ref collisions (SQ-1642)', async () => {

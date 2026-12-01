@@ -4431,8 +4431,41 @@ function closeSubmissionAsSuperseded(slug?: any, idOrRef?: any, opts?: any) {
   });
 }
 
+// The limits live here and the MCP rework schema reads them through the store, so the
+// advertised maxLength and the enforced one cannot drift. The refusal names the field,
+// its actual length, and the limit: "exceeds its maximum length" alone sent SQ-39's
+// orchestrator guessing which of two fields was over and by how much (SQ-463).
+function rejectionLengthFailure(operation: string, review: string, reason: string): string | null {
+  const over = review.length > REJECTION_REVIEW_MAX
+    ? { field: 'review', length: review.length, max: REJECTION_REVIEW_MAX }
+    : reason.length > REJECTION_REASON_MAX
+      ? { field: 'reason', length: reason.length, max: REJECTION_REASON_MAX }
+      : null;
+  if (!over) return null;
+  return `${operation}: ${over.field} is ${over.length} characters, over its ${over.max}-character limit `
+    + `(review max ${REJECTION_REVIEW_MAX}, reason max ${REJECTION_REASON_MAX}). `
+    + `Post the long evidence as a ticket comment and pass a short ${over.field} that names that comment's id.`;
+}
+
+// Rework and clear are owner-only against an unbound candidate whose claim already ended, so the
+// one useful thing a refusal can say is which by would have worked. Reusing the release wording here
+// ("has no claim to release") hid that, and the CLI help pointed at the reviewer, which is exactly
+// the id that refuses (SQ-463). The owner check itself is unchanged.
+const CANDIDATE_OWNER_OPERATIONS: Record<string, { verb: string; next: string }> = {
+  rework: { verb: 'reject an unbound candidate', next: 'Retry rework with by:"{owner}", then dispatch the repair.' },
+  clear: { verb: 'clear a pending submission', next: 'Retry the clear with by:"{owner}", or use rework with by:"{owner}" to bounce an unbound candidate for repair.' },
+  reject: { verb: 'reject an unbound candidate', next: 'Retry the rejection with by:"{owner}", then dispatch the repair.' },
+};
+
+function candidateOwnerRefusal(ref: string, operation: string, owner: string): string | null {
+  const shape = CANDIDATE_OWNER_OPERATIONS[operation];
+  if (!shape) return null;
+  return `${operation} on ${ref} refused: only the candidate owner may ${shape.verb}; its submission belongs to "${owner}". ${shape.next.split('{owner}').join(owner)}`;
+}
+
 function submissionOwnershipFailure(ticket: any, by: string, opts?: any) {
   opts = opts || {};
+  const operation = String(opts.operation || '');
   if (ticket.status === 'done') return { ok: false, reason: 'done', ticket };
   const held = ticket.claim;
   const claimOwner = String(held?.by || '').trim();
@@ -4447,12 +4480,16 @@ function submissionOwnershipFailure(ticket: any, by: string, opts?: any) {
     };
   }
   if (owner !== by) {
+    const ownerRefusal = !claimOwner ? candidateOwnerRefusal(ticket.ref, operation, submissionOwner) : null;
     return {
       ok: false,
       reason: 'not_owner',
       ticket,
       ...(held ? { claim: held } : {}),
-      ...(!claimOwner ? { message: `${ticket.ref} has no claim to release. Its pending submission belongs to "${submissionOwner}".` } : {}),
+      ...(submissionOwner ? { candidateOwner: submissionOwner } : {}),
+      ...(!claimOwner
+        ? { message: ownerRefusal || `${ticket.ref} has no claim to release. Its pending submission belongs to "${submissionOwner}".` }
+        : {}),
     };
   }
   if (!claimOwner && opts.allowSubmittedOwner !== true) {
@@ -4476,9 +4513,8 @@ function recordSubmissionRejection(slug?: any, idOrRef?: any, opts?: any) {
   if (!by || !review || !reason || !SUBMISSION_COMMIT_RE.test(commit) || !root) {
     throw new Error('rejected submission requires by, review, reason, commit, and worktree root');
   }
-  if (review.length > REJECTION_REVIEW_MAX || reason.length > REJECTION_REASON_MAX) {
-    throw new Error('rejected submission review evidence or reason exceeds its maximum length');
-  }
+  const lengthFailure = rejectionLengthFailure('rejected submission', review, reason);
+  if (lengthFailure) throw new Error(lengthFailure);
   const found = getTicket(slug, idOrRef);
   if (!found) return { ok: false, reason: 'not_found' };
   return withTicketLock(slug, found.id, () => {
@@ -4490,7 +4526,7 @@ function recordSubmissionRejection(slug?: any, idOrRef?: any, opts?: any) {
     const reviewLock = candidateReviewLocked(slug, ticket, 'reject submission');
     if (reviewLock) return reviewLock;
     if (ticket.status === 'done') return { ok: false, reason: 'done', ticket };
-    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true });
+    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true, operation: 'reject' });
     if (ownershipFailure) return ownershipFailure;
     const history = rejectionHistory(ticket);
     const existing = history.find((entry: any) => entry.validation === true && entry.commit === commit && entry.reason === reason && entry.review === review);
@@ -4535,10 +4571,11 @@ function reworkSubmission(slug?: any, idOrRef?: any, opts?: any) {
   const by = String(opts.by || '').trim();
   const review = String(opts.review || '').trim();
   const reason = String(opts.reason || '').trim();
-  if (!by) throw new Error('rework requires the reviewer or orchestrator identity in by');
+  if (!by) throw new Error('rework requires by: the candidate owner (submission.by), not the reviewer');
   if (!review) throw new Error('rework: "review" is required.');
   if (!reason) throw new Error('rework requires the review rejection reason');
-  if (review.length > REJECTION_REVIEW_MAX || reason.length > REJECTION_REASON_MAX) throw new Error('rework review evidence or reason exceeds its maximum length');
+  const lengthFailure = rejectionLengthFailure('rework', review, reason);
+  if (lengthFailure) throw new Error(lengthFailure);
   const found = getTicket(slug, idOrRef);
   if (!found) return { ok: false, reason: 'not_found' };
   return withTicketLock(slug, found.id, () => {
@@ -4552,7 +4589,7 @@ function reworkSubmission(slug?: any, idOrRef?: any, opts?: any) {
     if (!pendingSubmission(ticket) && !retryCheckpoint) {
       return { ok: false, reason: 'submission_required', ticket, message: `${ticket.ref} has no pending submission or retry candidate to reject for rework.` };
     }
-    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true });
+    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true, operation: 'rework' });
     if (ownershipFailure) return ownershipFailure;
     const history = rejectionHistory(ticket);
     const source = opts.source || 'cli';
@@ -4649,7 +4686,7 @@ function clearSubmission(slug?: any, idOrRef?: any, opts?: any) {
     if (!ticket.submission) return { ok: false, reason: 'no_submission', ticket };
     const reviewLock = candidateReviewLocked(slug, ticket, 'clear submission');
     if (reviewLock) return reviewLock;
-    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true });
+    const ownershipFailure = submissionOwnershipFailure(ticket, by, { allowSubmittedOwner: true, operation: 'clear' });
     if (ownershipFailure) return ownershipFailure;
     const cleared = ticket.submission;
     const previousStatus = ticket.status;
@@ -5354,7 +5391,7 @@ function submissionsPayload(slug?: any) {
 }
 
 
-  return { DEFAULT_CHECKPOINT_TTL_MIN, MAX_CHECKPOINT_TTL_MIN, checkpointTtlMs, checkpointProjection, oracleProjection, checkpointTicket, submissionReadiness, submissionProjection, pendingSubmission, submissionUsesGit, workingTreeVerification, verifyIntegration, validateIntegrationSubmission, recordDeliveredSubmission, recordAbandonedSubmission, integrateSubmission, integrateSubmissionWave, closeSubmissionAsSuperseded, submissionOwnershipFailure, submitTicket, recordVerificationCapture, recordSubmissionRejection, reconcileSubmissionRejections, reworkSubmission, clearSubmission, assembleSubmissionWave, recordSubmissionWaveDelivery, markWaveAwaitingMerge, findAwaitingMergeWaves, readWavePr, setGitHubPrPort, submissionsPayload };
+  return { DEFAULT_CHECKPOINT_TTL_MIN, MAX_CHECKPOINT_TTL_MIN, REJECTION_REVIEW_MAX, REJECTION_REASON_MAX, checkpointTtlMs, checkpointProjection, oracleProjection, checkpointTicket, submissionReadiness, submissionProjection, pendingSubmission, submissionUsesGit, workingTreeVerification, verifyIntegration, validateIntegrationSubmission, recordDeliveredSubmission, recordAbandonedSubmission, integrateSubmission, integrateSubmissionWave, closeSubmissionAsSuperseded, submissionOwnershipFailure, submitTicket, recordVerificationCapture, recordSubmissionRejection, reconcileSubmissionRejections, reworkSubmission, clearSubmission, assembleSubmissionWave, recordSubmissionWaveDelivery, markWaveAwaitingMerge, findAwaitingMergeWaves, readWavePr, setGitHubPrPort, submissionsPayload };
 }
 
 // githubText and wavePullRequestText are exported for the PR-text sanitizer
