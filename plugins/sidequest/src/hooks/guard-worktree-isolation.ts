@@ -171,6 +171,17 @@ function refusal(found: IsolationExpectation, target: string, repoRoot: string, 
 }
 
 function terminalRefusal(found: IsolationExpectation, target: string): string {
+  // A submitted ticket stays doing with its candidate parked, so "terminal board state" is false and
+  // "Redispatch the ticket" is impossible until integrate, rework, or abandon. Name the route that works
+  // (SQ-463).
+  if (found.terminalOutcome === 'submitted') {
+    const owner = found.submissionOwner || '<candidate-owner>';
+    return boundedRefusal(
+      `${found.ref}: this executor's attempt ended when it submitted; the candidate is pending integration and the write lease ended with the claim.`,
+      [['writing to', target]],
+      `Do not work around this, resume this executor, or re-arm any Monitor. Stop owned background tasks and end this executor. If the candidate needs repair before integration, the orchestrator runs rework(by:"${owner}") and dispatches a fresh repair executor; a review-bound candidate follows the review's oracle and repair flow instead.`,
+    );
+  }
   return boundedRefusal(
     `${found.ref} already reached a terminal board state, so this executor has no legal write target.`,
     [['writing to', target]],

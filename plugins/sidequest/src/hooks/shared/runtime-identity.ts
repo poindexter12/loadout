@@ -25,6 +25,10 @@ export interface IsolationExpectation {
   phase: DispatchPhase;
   sharedTree: boolean;
   terminal: boolean;
+  // SQ-463: the dispatch outcome that ended the attempt (e.g. 'submitted', 'released') and the
+  // pending candidate's owner, so a terminal refusal can name the real repair route.
+  terminalOutcome?: string | null;
+  submissionOwner?: string | null;
   // SQ-258: orchestrator-granted roots of approved checkouts in other repositories.
   externalWorktrees?: readonly string[];
 }
