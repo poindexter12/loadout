@@ -91,9 +91,48 @@ test('CLI commit truncates out-of-scope comments', async () => {
   const comment = store.getTicket(project, ticket.ref).comments.at(-1);
   assert.ok(committed.commit, 'CLI commit succeeds with long unscoped path lists');
   assert.equal(committed.warnings, undefined, 'a recorded warning does not add a failure warning');
+  assert.equal(committed.gitRef, `refs/sidequest/${ticket.ref}`, 'CLI commit reports the ticket ref it pinned');
+  assert.equal(gitAt(worktree, ['rev-parse', `refs/sidequest/${ticket.ref}`]), committed.commit, 'CLI commit pins refs/sidequest/<ticket> to the commit it created');
   assert.ok(comment.body.length <= 16000, `comment is ${comment.body.length} characters`);
   assert.match(comment.body, /^out-of-scope changes present: foreign\/000-/);
   assert.match(comment.body, /… \+\d+ more \(run git status in the worktree for the full list\)$/);
+});
+
+// SQ-465: the pin is part of the commit contract, so a commit whose ticket ref cannot be written
+// must not read as success, and the hash Git already created must reach the caller.
+test('MCP and CLI commit fail loudly with the created hash when the ticket ref cannot be pinned', async () => {
+  for (const surface of ['mcp', 'cli'] as const) {
+    const worktree = createGitWorktree();
+    const project = store.ensureProject(worktree).slug;
+    const ticket = store.createTicket(project, {
+      title: `${surface} pin failure`, files: ['lib/allowed.js'], complexity: 3,
+      labels: ['direct-ok'], complexityWhy: 'a failed ticket-ref pin must report the commit it leaves behind',
+    });
+    const by = `${surface}-pin-failure-worker`;
+    assert.equal((await callTool('claim', { project, ref: ticket.ref, by, direct: true, reason: 'The pin failure fixture requires a local direct claim.' })).ok, true);
+    // A ref nested under refs/sidequest/<ticket>/ makes refs/sidequest/<ticket> unwritable (a D/F conflict).
+    gitAt(worktree, ['update-ref', `refs/sidequest/${ticket.ref}/blocker`, 'HEAD']);
+    fs.mkdirSync(path.join(worktree, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(worktree, 'lib', 'allowed.js'), `${surface} pinned work\n`);
+    if (surface === 'mcp') {
+      const committed = await callTool('commit', { project, ref: ticket.ref, by, message: 'MCP pin failure', worktree });
+      const head = gitAt(worktree, ['rev-parse', 'HEAD']);
+      assert.equal(committed.ok, false, 'an unpinned commit is not a success');
+      assert.equal(committed.reason, 'pin_failed');
+      assert.equal(committed.commit, head, 'the refusal carries the commit Git created');
+      assert.match(committed.message, new RegExp(head));
+      assert.match(committed.message, new RegExp(`refs/sidequest/${ticket.ref}`));
+    } else {
+      const result = spawnSync(process.execPath, [
+        path.join(__dirname, '..', 'bin', 'sidequest.js'), 'commit', ticket.ref, '--project', project, '--by', by, '--message', 'CLI pin failure', '--json',
+      ], { cwd: worktree, encoding: 'utf8', env: { ...process.env, SIDEQUEST_HOME, CLAUDE_PROJECT_DIR: PROJ } });
+      const head = gitAt(worktree, ['rev-parse', 'HEAD']);
+      assert.notEqual(result.status, 0, 'an unpinned CLI commit exits non-zero');
+      assert.match(result.stderr, new RegExp(head), 'the CLI failure names the commit Git created');
+      assert.match(result.stderr, new RegExp(`refs/sidequest/${ticket.ref}`));
+    }
+    assert.equal(gitAt(worktree, ['log', '-1', '--format=%s']), surface === 'mcp' ? 'MCP pin failure' : 'CLI pin failure', 'the created commit stays at HEAD');
+  }
 });
 
 test('MCP submit refuses out-of-scope committed ranges', async () => {
@@ -157,7 +196,8 @@ test('MCP scopeRequest and submit agree on declared descendant globs', async () 
     worktree,
   });
   assert.ok(committed.commit, 'commit accepts the path scopeRequest covered');
-  gitAt(worktree, ['update-ref', `refs/sidequest/${ticket.ref}`, committed.commit]);
+  // SQ-465: the board commit pins the ticket ref itself; nothing between commit and submit writes it.
+  assert.equal(gitAt(worktree, ['rev-parse', `refs/sidequest/${ticket.ref}`]), committed.commit, 'board commit pins refs/sidequest/<ticket> to the commit it created');
   const submitted = await callTool('submit', {
     project,
     ref: ticket.ref,

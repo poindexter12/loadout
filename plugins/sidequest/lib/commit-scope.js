@@ -38,6 +38,7 @@ __export(commit_scope_exports, {
   headCommit: () => headCommit,
   isInScope: () => import_scope_match2.isInScope,
   linkedWorktree: () => linkedWorktree,
+  pinTicketCommitRef: () => pinTicketCommitRef,
   preserveCommitRef: () => preserveCommitRef,
   rangePaths: () => rangePaths,
   releaseFragmentOwner: () => releaseFragmentOwner,
@@ -48,6 +49,7 @@ __export(commit_scope_exports, {
   scopedWorkPending: () => scopedWorkPending,
   submissionCommitReachedIntegrationBranch: () => submissionCommitReachedIntegrationBranch,
   submissionRange: () => submissionRange,
+  ticketCommitRef: () => ticketCommitRef,
   ticketCommitScope: () => ticketCommitScope,
   ticketReleaseFragment: () => ticketReleaseFragment,
   unscopedWorkingPaths: () => unscopedWorkingPaths,
@@ -479,6 +481,15 @@ function preserveCommitRef(cwd, commit, gitRef, options) {
     return { ok: false, reason: "git_error", message: errorMessage(error) };
   }
 }
+function ticketCommitRef(ticketRef) {
+  return `refs/sidequest/${String(ticketRef || "").trim()}`;
+}
+function pinTicketCommitRef(cwd, ticketRef, commit) {
+  if (!String(ticketRef || "").trim()) return { ok: false, reason: "missing_git_ref", gitRef: "" };
+  const gitRef = ticketCommitRef(ticketRef);
+  const pinned = preserveCommitRef(cwd, commit, gitRef);
+  return pinned.ok ? pinned : { ...pinned, gitRef };
+}
 function scopedWorkPending(cwd, files, options) {
   const opts = isRecord(options) ? options : {};
   const scopes = (0, import_scope_match.scopedPaths)(files);
@@ -766,6 +777,7 @@ function commitScoped(cwd, message, files, options) {
   headCommit,
   isInScope,
   linkedWorktree,
+  pinTicketCommitRef,
   preserveCommitRef,
   rangePaths,
   releaseFragmentOwner,
@@ -776,6 +788,7 @@ function commitScoped(cwd, message, files, options) {
   scopedWorkPending,
   submissionCommitReachedIntegrationBranch,
   submissionRange,
+  ticketCommitRef,
   ticketCommitScope,
   ticketReleaseFragment,
   unscopedWorkingPaths,
