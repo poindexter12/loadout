@@ -289,4 +289,122 @@ test('integrate refuses loudly when the checkout is not ready', async () => {
   assert.equal(head(fixture.repo, 'refs/heads/main'), git(['rev-parse', 'main'], fixture.repo));
 });
 
+// SQ-474: local delivery belongs to the checkout that has the target branch checked out. The documented
+// flow integrates from a clean linked worktree on main while the registered (shared) tree sits on another
+// branch with work in progress; integrate must guard and advance the linked checkout and leave the shared
+// tree alone.
+function sharedTreeElsewhere(label: string) {
+  const fixture = makeRepo(label);
+  git(['checkout', '-b', 'shared-session'], fixture.repo);
+  fs.writeFileSync(path.join(fixture.repo, 'scratch.txt'), 'shared tree work in progress\n');
+  const linked = fs.mkdtempSync(path.join(os.tmpdir(), `sq-advance-${label}-target-`));
+  fs.rmdirSync(linked);
+  git(['worktree', 'add', linked, 'main'], fixture.repo);
+  return { fixture, linked, mainBefore: head(fixture.repo, 'refs/heads/main') };
+}
+
+function assertSharedTreeUntouched(repo: string) {
+  assert.equal(git(['branch', '--show-current'], repo), 'shared-session');
+  assert.equal(fs.readFileSync(path.join(repo, 'scratch.txt'), 'utf8'), 'shared tree work in progress\n');
+  assert.equal(git(['status', '--porcelain', '--untracked-files=all'], repo), '?? scratch.txt');
+}
+
+function submitSecondCandidate(slug: string, fixture: any) {
+  const secondWorktree = path.join(fixture.repo, '.claude', 'worktrees', 'agent-second');
+  git(['worktree', 'add', '-b', 'worktree-agent-second', secondWorktree, 'main'], fixture.repo);
+  const secondCommit = commitFile(secondWorktree, 'second.txt', 'second executor work\n');
+  const second = store.createTicket(slug, {
+    title: 'second linked-target candidate',
+    category: 'codebase-exploration',
+    description: 'The second wave candidate delivered into the linked target checkout.',
+    files: ['second.txt'],
+  });
+  submitFixture(slug, second, { executor: secondWorktree, submitted: secondCommit });
+  return second;
+}
+
+test('integrate delivers into the linked worktree holding the target branch, not the registered tree', async () => {
+  const { fixture, linked, mainBefore } = sharedTreeElsewhere('linked-single');
+  const { slug } = store.ensureProject(fixture.repo);
+  const ticket = store.createTicket(slug, {
+    title: 'linked target fixture',
+    category: 'codebase-exploration',
+    description: 'A fixture ticket delivered from a clean linked worktree on main.',
+    files: ['feature.txt'],
+  });
+  submitFixture(slug, ticket, fixture);
+
+  const { runCli } = makeCliRunner(BIN, { SIDEQUEST_HOME, CLAUDE_PROJECT_DIR: fixture.repo }, { cwd: fixture.repo });
+  const result = runCli(['integrate', ticket.ref, '--by', 'orchestrator', '--json']);
+
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ok, true, result.stdout);
+  const mainAfter = head(fixture.repo, 'refs/heads/main');
+  assert.notEqual(mainAfter, mainBefore);
+  assert.equal(payload.delivery.resultingHead, mainAfter);
+  assert.equal(head(linked), mainAfter);
+  assert.equal(fs.readFileSync(path.join(linked, 'feature.txt'), 'utf8'), 'executor work\n');
+  assert.equal(git(['status', '--porcelain', '--untracked-files=all'], linked), '');
+  assertSharedTreeUntouched(fixture.repo);
+  assert.equal(store.getTicket(slug, ticket.ref).status, 'done');
+});
+
+test('a wave integrate delivers into the linked worktree holding the target branch, not the registered tree', async () => {
+  const { fixture, linked, mainBefore } = sharedTreeElsewhere('linked-wave');
+  const { slug } = store.ensureProject(fixture.repo);
+  const first = store.createTicket(slug, {
+    title: 'first linked-target candidate',
+    category: 'codebase-exploration',
+    description: 'The first wave candidate delivered into the linked target checkout.',
+    files: ['feature.txt'],
+  });
+  submitFixture(slug, first, fixture);
+  const second = submitSecondCandidate(slug, fixture);
+  const wave = store.assembleSubmissionWave(slug, [first.ref, second.ref], {
+    verification: store.getTicket(slug, first.ref).submission.verificationResult,
+  });
+  assert.equal(wave.ok, true, JSON.stringify(wave));
+
+  const { runCli } = makeCliRunner(BIN, { SIDEQUEST_HOME, CLAUDE_PROJECT_DIR: fixture.repo }, { cwd: fixture.repo });
+  const result = runCli(['integrate', first.ref, second.ref, '--by', 'orchestrator', '--mode', 'merge', '--json']);
+
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ok, true, result.stdout);
+  const mainAfter = head(fixture.repo, 'refs/heads/main');
+  assert.notEqual(mainAfter, mainBefore);
+  assert.equal(payload.delivery.resultingHead, mainAfter);
+  assert.equal(head(linked), mainAfter);
+  assert.equal(fs.readFileSync(path.join(linked, 'feature.txt'), 'utf8'), 'executor work\n');
+  assert.equal(fs.readFileSync(path.join(linked, 'second.txt'), 'utf8'), 'second executor work\n');
+  assertSharedTreeUntouched(fixture.repo);
+  for (const ref of [first.ref, second.ref]) assert.equal(store.getTicket(slug, ref).status, 'done');
+});
+
+test('a dirty linked target still refuses integration_target_dirty, naming its own pending path', async () => {
+  const { fixture, linked, mainBefore } = sharedTreeElsewhere('linked-dirty');
+  fs.writeFileSync(path.join(linked, 'pending.txt'), 'uncommitted work in the integration checkout\n');
+  const { slug } = store.ensureProject(fixture.repo);
+  const ticket = store.createTicket(slug, {
+    title: 'dirty linked target fixture',
+    category: 'codebase-exploration',
+    description: 'A fixture ticket whose linked integration checkout is dirty.',
+    files: ['feature.txt'],
+  });
+  submitFixture(slug, ticket, fixture);
+
+  const { runCli } = makeCliRunner(BIN, { SIDEQUEST_HOME, CLAUDE_PROJECT_DIR: fixture.repo }, { cwd: fixture.repo });
+  const result = runCli(['integrate', ticket.ref, '--by', 'orchestrator', '--json']);
+
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.ok, false);
+  assert.equal(payload.reason, 'integration_target_dirty');
+  assert.match(payload.message, /pending\.txt/);
+  assert.doesNotMatch(payload.message, /scratch\.txt/);
+  assert.equal(head(fixture.repo, 'refs/heads/main'), mainBefore);
+  assertSharedTreeUntouched(fixture.repo);
+});
+
 export {};
