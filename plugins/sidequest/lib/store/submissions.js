@@ -1088,6 +1088,29 @@ ${verify.outputTail}` : null
     }
     return { strategy: "hard-reset-delivery-head", before, deliveryHead, targetBranch };
   }
+  function resolveDeliveryCheckout(projectPath, branch) {
+    const wanted = `refs/heads/${branch}`;
+    let listing;
+    try {
+      listing = integrationGit(projectPath, ["worktree", "list", "--porcelain"]);
+    } catch (_) {
+      return projectPath;
+    }
+    for (const block of listing.split(/\r?\n\r?\n/)) {
+      const lines = block.split(/\r?\n/);
+      const worktree = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
+      const checkedOut = lines.find((line) => line.startsWith("branch "))?.slice("branch ".length);
+      if (!worktree || checkedOut !== wanted || lines.includes("bare")) continue;
+      if (lines.some((line) => line === "prunable" || line.startsWith("prunable ")) || !fs.existsSync(worktree)) continue;
+      try {
+        if (fs.realpathSync(worktree) === fs.realpathSync(projectPath)) return projectPath;
+      } catch (_) {
+        continue;
+      }
+      return worktree;
+    }
+    return projectPath;
+  }
   function deliveryLockPath(repo) {
     return path.resolve(repo, integrationGit(repo, ["rev-parse", "--git-common-dir"]), "sidequest-delivery.lock");
   }
@@ -2254,9 +2277,9 @@ ${verify.outputTail}` : null
     const channel = deliveryChannelFor(slug);
     if (channel.mode === "pr") return integrateSubmissionPr(slug, assembled.participantRefs, channel, opts);
     const project = readMeta(slug);
-    const repo = project?.path;
     const target = opts.target;
-    if (!repo || !target?.branch) return { ok: false, reason: "integration_target_unavailable", tickets: assembled.tickets };
+    if (!project?.path || !target?.branch) return { ok: false, reason: "integration_target_unavailable", tickets: assembled.tickets };
+    const repo = resolveDeliveryCheckout(project.path, target.branch);
     let lock;
     try {
       lock = deliveryLockPath(repo);
@@ -2314,7 +2337,7 @@ ${verify.outputTail}` : null
         return { ok: false, reason: "wave_delivery_failed", tickets: assembled.tickets, before, conflictedPaths, message };
       }
       const resultingHead = integrationGit(repo, ["rev-parse", "HEAD"]);
-      const verification = verifyDeliveredWave(slug, assembled.tickets, opts);
+      const verification = verifyDeliveredWave(slug, assembled.tickets, { ...opts, cwd: opts.cwd || repo });
       if (!verificationAccepted(verification)) {
         try {
           restoreCleanIntegrationCheckout(repo, before);
@@ -3000,10 +3023,11 @@ ${verify.outputTail}` : null
     if (!preflight.ok) return preflight;
     let ticket = preflight.ticket;
     const project = readMeta(slug);
-    const repo = project?.path;
     const mode = normalizeDeliveryMode(opts.mode);
     const target = opts.target;
-    if (!repo || !target || !target.branch) return { ok: false, reason: "integration_target_unavailable", ticket };
+    if (!project?.path || !target || !target.branch) return { ok: false, reason: "integration_target_unavailable", ticket };
+    const repo = resolveDeliveryCheckout(project.path, target.branch);
+    const verifyOpts = { ...opts, cwd: opts.cwd || repo };
     let checkoutState;
     try {
       checkoutState = integrationTargetCheckoutState(repo);
@@ -3056,7 +3080,7 @@ ${verify.outputTail}` : null
       }
       if ("scopeValidation" in admitted && admitted.scopeValidation?.reconciled) {
         const resultingHead2 = integrationGit(repo, ["rev-parse", "HEAD"]);
-        const verify2 = verifyDeliveredSubmission(slug, ticket, opts);
+        const verify2 = verifyDeliveredSubmission(slug, ticket, verifyOpts);
         const acceptedVerify2 = verificationAccepted(verify2);
         if (!acceptedVerify2) {
           return integrationFailure(slug, ticket, {
@@ -3132,7 +3156,7 @@ ${verify.outputTail}` : null
         ...integrationGit(repo, ["diff", "--name-only"]).split(/\r?\n/).filter(Boolean),
         ...integrationGit(repo, ["diff", "--cached", "--name-only"]).split(/\r?\n/).filter(Boolean)
       ])) : changedPaths;
-      const verify = verifyDeliveredSubmission(slug, ticket, opts);
+      const verify = verifyDeliveredSubmission(slug, ticket, verifyOpts);
       const acceptedVerify = verificationAccepted(verify);
       if (!acceptedVerify) return postMergeVerificationFailure(slug, ticket, verify, repo, mode, before, resultingHead, target.branch);
       delivered = { commit: pinnedCommit, targetBranch: target.branch, resultingHead };

@@ -141,8 +141,12 @@ of these, before dispatch:
 `origin` is absent. Integrate in a clean worktree from `main`, run the same reachability checks against
 `main`, then skip fetch and push. Local delivery uses the same assembled-wave gate: assemble the exact
 participant set, record a passing gate, and deliver it through `integrate` before any participant can
-be recorded as delivered or closed. The configured delivery mode runs only from a clean checkout on
-the target branch; any other checkout state refuses and names the condition. Remote mode keeps the
+be recorded as delivered or closed. The configured delivery mode runs only in a clean checkout on
+the target branch; any other checkout state refuses and names the condition. `integrate` finds that
+checkout itself: it uses whichever worktree of the repository has the target branch checked out (git
+allows only one), so the registered project tree may stay on another branch with work in progress.
+With no worktree on the target branch it checks the registered tree and refuses
+`branch_not_checked_out`. Remote mode keeps the
 transaction below unchanged; an existing but broken upstream still rejects the submission.
 
 ## The publish transaction
@@ -169,7 +173,9 @@ the ticket.
    checked out, for example `git worktree add <scratch>/sq-integrate <configured-target-branch>`.
    Do not pass `--detach`. Before running `sidequest integrate`, confirm that
    `git branch --show-current` reports the configured target branch; `integrate` refuses a detached
-   HEAD or any other branch. Install the touched plugin's dependencies before reverifying, for this
+   HEAD or any other branch. In `local` mode `integrate` guards, advances, and verifies this worktree
+   because it holds the target branch, whatever branch or dirty state the shared session tree is in;
+   `integration_target_dirty` names pending paths in this worktree. Install the touched plugin's dependencies before reverifying, for this
    repo: `cd <worktree>/plugins/<name> && npm ci`. Never integrate in the shared session tree —
    pre-staged or dirty files there are exactly the contamination this flow exists to prevent.
 5. **Reconstruct each admitted submission before assembly**. Resolve its durable ref and require it
