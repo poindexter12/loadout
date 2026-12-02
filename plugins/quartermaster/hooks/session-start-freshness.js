@@ -407,9 +407,25 @@ function currentProjectInstances(instances, currentProject) {
   return instances.filter((instance) => isCurrentProjectPath(instance.projectPath, currentProject));
 }
 
+// Each gateway check spawns `model-gateway.js doctor`, which makes live HTTP probes under a 3s timeout. When the
+// global and project scopes resolve to the same install, the second run would only repeat the first (SQ-472).
+function oncePerGatewayInstall(checkGateway) {
+  const results = new Map();
+  return (gateway) => {
+    const key = gateway?.installPath || gateway;
+    if (!results.has(key)) results.set(key, checkGateway(gateway));
+    return results.get(key);
+  };
+}
+
+// The global half (every install's freshness, the global gateway doctor, `claude --version`, every board's
+// mapping) exists for the loadout-doctor skill. The SessionStart hook reads only the current project's half, so
+// it passes projectOnly and never pays for work it would discard; computing both ran doctor twice and timed the
+// hook out on startup (SQ-472).
 function audit(options = {}) {
   const home = options.home || os.homedir();
   const env = options.env || process.env;
+  const projectOnly = Boolean(options.projectOnly);
   const registry = options.registry || readJson(path.join(pluginsDir(env), 'installed_plugins.json')) || {};
   const registeredMarketplaces = options.marketplaces || readJson(path.join(pluginsDir(env), 'known_marketplaces.json')) || {};
   const marketplaces = withDeclaredAutoUpdate(registeredMarketplaces, options.currentProject, home);
@@ -417,18 +433,17 @@ function audit(options = {}) {
   const instances = pluginInstances(registry);
   const manifestFor = options.manifestFor || ((_name, entry) => marketplaceManifest(entry));
   const gitFreshness = options.gitFreshness || sourceFreshness;
-  const checkGateway = options.checkGateway || localGatewayCheck;
-  const versions = options.versions || {
-    node: process.version,
-    claude: runVersion(options.claudeCommand || 'claude', ['--version']),
-  };
+  const checkGateway = oncePerGatewayInstall(options.checkGateway || localGatewayCheck);
   const boards = options.boards || sidequestBoards(home);
-  const mappings = boardMappings(boards, instances, home);
+  const mappings = projectOnly ? { mappings: [], problems: [] } : boardMappings(boards, instances, home);
   const updates = [];
-  const problems = [
+  const problems = projectOnly ? [] : [
     ...installedFreshness(instances, marketplaces, now, manifestFor, gitFreshness, updates),
     ...gatewayFreshness(instances, checkGateway),
-    ...requiredVersions(versions),
+    ...requiredVersions(options.versions || {
+      node: process.version,
+      claude: runVersion(options.claudeCommand || 'claude', ['--version']),
+    }),
     ...mappings.problems,
   ];
   const projectInstances = currentProjectInstances(instances, options.currentProject);
@@ -539,7 +554,7 @@ function main() {
     const input = sessionInput();
     const loadedVersion = loadedPluginVersion();
     reportLoadedPluginVersion(input, 'quartermaster@loadout', loadedVersion);
-    const result = audit({ currentProject: input.cwd });
+    const result = audit({ currentProject: input.cwd, projectOnly: true });
     const context = [
       projectWarning(result.projectProblems),
       ...result.staleProcesses.map((process) => `Stale worktree process: pid ${process.pid}, started ${process.startTime || 'unknown'}, path ${process.stalePath}`),
