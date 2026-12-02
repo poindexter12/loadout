@@ -1385,6 +1385,36 @@ function restorePostMergeVerificationCheckout(repo: string, before: string, deli
   return { strategy: 'hard-reset-delivery-head', before, deliveryHead, targetBranch };
 }
 
+// SQ-474: local delivery guards and advances the checkout that has the target branch checked out,
+// which the documented flow makes a clean linked integration worktree while the registered project
+// tree stays on its own branch with work in progress. Git lets only one worktree hold a branch, so
+// that checkout is unambiguous. A registered tree already on the branch is returned as given, and
+// with no live worktree on the branch the registered tree is returned so the branch check still
+// refuses branch_not_checked_out there. The publish lock is unaffected: it lives in the common dir.
+function resolveDeliveryCheckout(projectPath: string, branch: string) {
+  const wanted = `refs/heads/${branch}`;
+  let listing: string;
+  try {
+    listing = integrationGit(projectPath, ['worktree', 'list', '--porcelain']);
+  } catch (_: any) {
+    return projectPath;
+  }
+  for (const block of listing.split(/\r?\n\r?\n/)) {
+    const lines = block.split(/\r?\n/);
+    const worktree = lines.find((line) => line.startsWith('worktree '))?.slice('worktree '.length);
+    const checkedOut = lines.find((line) => line.startsWith('branch '))?.slice('branch '.length);
+    if (!worktree || checkedOut !== wanted || lines.includes('bare')) continue;
+    if (lines.some((line) => line === 'prunable' || line.startsWith('prunable ')) || !fs.existsSync(worktree)) continue;
+    try {
+      if (fs.realpathSync(worktree) === fs.realpathSync(projectPath)) return projectPath;
+    } catch (_: any) {
+      continue;
+    }
+    return worktree;
+  }
+  return projectPath;
+}
+
 function deliveryLockPath(repo: string) {
   return path.resolve(repo, integrationGit(repo, ['rev-parse', '--git-common-dir']), 'sidequest-delivery.lock');
 }
@@ -2813,9 +2843,9 @@ function integrateSubmissionWave(slug?: string, refs?: string | readonly string[
   const channel = deliveryChannelFor(slug);
   if (channel.mode === 'pr') return integrateSubmissionPr(slug, assembled.participantRefs, channel, opts);
   const project = readMeta(slug);
-  const repo = project?.path;
   const target = opts.target;
-  if (!repo || !target?.branch) return { ok: false, reason: 'integration_target_unavailable', tickets: assembled.tickets };
+  if (!project?.path || !target?.branch) return { ok: false, reason: 'integration_target_unavailable', tickets: assembled.tickets };
+  const repo = resolveDeliveryCheckout(project.path, target.branch);
   let lock: string;
   try {
     lock = deliveryLockPath(repo);
@@ -2873,7 +2903,7 @@ function integrateSubmissionWave(slug?: string, refs?: string | readonly string[
       return { ok: false, reason: 'wave_delivery_failed', tickets: assembled.tickets, before, conflictedPaths, message };
     }
     const resultingHead = integrationGit(repo, ['rev-parse', 'HEAD']);
-    const verification = verifyDeliveredWave(slug, assembled.tickets, opts);
+    const verification = verifyDeliveredWave(slug, assembled.tickets, { ...opts, cwd: opts.cwd || repo });
     if (!verificationAccepted(verification)) {
       try {
         restoreCleanIntegrationCheckout(repo, before);
@@ -3699,10 +3729,12 @@ function integrateSubmissionUnlocked(slug?: any, idOrRef?: any, opts?: any) {
   if (!preflight.ok) return preflight;
   let ticket = preflight.ticket;
   const project = readMeta(slug);
-  const repo = project?.path;
   const mode = normalizeDeliveryMode(opts.mode);
   const target = opts.target;
-  if (!repo || !target || !target.branch) return { ok: false, reason: 'integration_target_unavailable', ticket };
+  if (!project?.path || !target || !target.branch) return { ok: false, reason: 'integration_target_unavailable', ticket };
+  const repo = resolveDeliveryCheckout(project.path, target.branch);
+  // The merged-tree gate runs in the checkout that received the delivery.
+  const verifyOpts = { ...opts, cwd: opts.cwd || repo };
   let checkoutState: string[];
   try {
     checkoutState = integrationTargetCheckoutState(repo);
@@ -3755,7 +3787,7 @@ function integrateSubmissionUnlocked(slug?: any, idOrRef?: any, opts?: any) {
     }
     if ('scopeValidation' in admitted && admitted.scopeValidation?.reconciled) {
       const resultingHead = integrationGit(repo, ['rev-parse', 'HEAD']);
-      const verify = verifyDeliveredSubmission(slug, ticket, opts);
+      const verify = verifyDeliveredSubmission(slug, ticket, verifyOpts);
       const acceptedVerify = verificationAccepted(verify);
       if (!acceptedVerify) {
         return integrationFailure(slug, ticket, {
@@ -3833,7 +3865,7 @@ function integrateSubmissionUnlocked(slug?: any, idOrRef?: any, opts?: any) {
         ...integrationGit(repo, ['diff', '--cached', '--name-only']).split(/\r?\n/).filter(Boolean),
       ]))
       : changedPaths;
-    const verify = verifyDeliveredSubmission(slug, ticket, opts);
+    const verify = verifyDeliveredSubmission(slug, ticket, verifyOpts);
     const acceptedVerify = verificationAccepted(verify);
     if (!acceptedVerify) return postMergeVerificationFailure(slug, ticket, verify, repo, mode, before, resultingHead, target.branch);
     delivered = { commit: pinnedCommit, targetBranch: target.branch, resultingHead };
