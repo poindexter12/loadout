@@ -8,6 +8,14 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.26.0 (2026-12-02)
+
+### sidequest 5.17.2 → 5.17.3
+
+#### Fixes
+
+- Local-mode integrate guards, advances, and verifies the worktree that has the target branch checked out instead of the registered project tree (SQ-474)
+
 ## v4.25.0 (2026-12-02)
 
 ### quartermaster 0.12.2 → 0.12.3
