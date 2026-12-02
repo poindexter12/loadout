@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.3 (2026-12-02)
+
+Released in v4.25.0, up from 0.12.2.
+
+### Fixes
+
+- Quartermaster's SessionStart health check runs model-gateway doctor at most once and no longer times out on startup (SQ-472)
+  The SessionStart freshness hook computed the full Loadout audit and then read only the current project's half. That ran `model-gateway.js doctor` twice, once for the global gateway install and once for the project's, each with live HTTP probes under a 3s timeout, plus `claude --version`. With a project-scope gateway installed at `$HOME`, both runs hit the same install on every session start and the hook exceeded its 7s budget. The hook now asks the audit for the project half only, so it spawns doctor at most once and only when a gateway install covers the current project. The full audit used by `/loadout-doctor` is unchanged in output, and it now runs doctor once when the global and project scopes resolve to the same install.
+
 ## 0.12.2 (2026-11-21)
 
 Released in v4.19.0, up from 0.12.1.
