@@ -850,6 +850,147 @@ test('SQ-2449: archived Sidequest boards are excluded from audit findings', (t) 
   assert.doesNotMatch(problems, /archived/);
 });
 
+// SQ-472: every `model-gateway.js doctor` spawn costs 1-2s of live HTTP probes under a 3s timeout, and the
+// SessionStart hook ran it twice: once for the global half of audit(), which only the loadout-doctor skill reads,
+// and again for the current project's half. A project-scope gateway installed at projectPath=$HOME covers every
+// cwd, so both runs hit the same install and the hook blew its 7s budget. The fake doctor below appends one line
+// per spawn, naming which install it ran for, so the count is the real number of processes the hook started.
+const HEALTHY_DOCTOR = [
+  'version: 0.2.0',
+  'codex auth: authenticated',
+  'proxy (claude-code-proxy): answering /v1/models',
+  'shim (model router): running',
+].join('\n');
+
+function fakeGatewayInstall(root, label, log) {
+  const installPath = path.join(root, label);
+  fs.mkdirSync(path.join(installPath, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(installPath, 'bin', 'model-gateway.js'), [
+    "'use strict';",
+    `require('node:fs').appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(`${label}\n`)});`,
+    `process.stdout.write(${JSON.stringify(`${HEALTHY_DOCTOR}\n`)});`,
+  ].join('\n'));
+  return installPath;
+}
+
+function hookDoctorSpawns(t, installsFor) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'quartermaster-doctor-spawns-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const log = path.join(home, 'doctor-spawns.log');
+  const plugins = path.join(home, '.claude', 'plugins');
+  fs.mkdirSync(plugins, { recursive: true });
+  const installs = installsFor({ home, install: (label) => fakeGatewayInstall(home, label, log) });
+  fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'model-gateway@loadout': installs } }));
+  fs.writeFileSync(path.join(plugins, 'known_marketplaces.json'), '{}');
+  childProcess.execFileSync(process.execPath, [hookPath], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PLUGIN_ROOT: '' },
+    input: JSON.stringify({ cwd: home }),
+    timeout: 20_000,
+  });
+  return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+}
+
+test('SQ-472: the SessionStart hook spawns doctor once when the global and project gateway installs are the same', (t) => {
+  const spawns = hookDoctorSpawns(t, ({ home, install }) => [
+    { scope: 'project', projectPath: home, installPath: install('shared'), version: '1.0.0' },
+  ]);
+
+  assert.deepEqual(spawns, ['shared']);
+});
+
+test('SQ-472: the SessionStart hook spawns doctor only for the project gateway when a separate user install exists', (t) => {
+  const spawns = hookDoctorSpawns(t, ({ home, install }) => [
+    { scope: 'user', installPath: install('user'), version: '1.0.0' },
+    { scope: 'project', projectPath: home, installPath: install('project'), version: '1.0.0' },
+  ]);
+
+  assert.deepEqual(spawns, ['project']);
+});
+
+test('SQ-472: the SessionStart hook spawns no doctor when the gateway install does not cover the current project', (t) => {
+  const spawns = hookDoctorSpawns(t, ({ install }) => [
+    { scope: 'user', installPath: install('user'), version: '1.0.0' },
+  ]);
+
+  assert.deepEqual(spawns, []);
+});
+
+test('SQ-472: the full audit checks a gateway install shared by the global and project scopes once and reports it in both', () => {
+  const checked = [];
+  const result = audit(fixture({
+    currentProject: 'C:/work/one/sub',
+    registry: { plugins: { 'model-gateway@loadout': [{ scope: 'project', projectPath: 'C:/work/one', installPath: 'C:/gw', version: '1.0.0' }] } },
+    checkGateway: (gateway) => {
+      checked.push(gateway.installPath);
+      return { available: true, proxyVersion: '9.9.9', auth: false, proxy: true, shim: true };
+    },
+  }));
+
+  assert.deepEqual(checked, ['C:/gw']);
+  assert.ok(findingText(result.problems).includes('model-gateway is not authenticated'));
+  assert.ok(findingText(result.projectProblems).includes('model-gateway is not authenticated'));
+});
+
+test('SQ-472: the full audit still checks distinct global and project gateway installs separately', () => {
+  const checked = [];
+  const result = audit(fixture({
+    currentProject: 'C:/work/one',
+    registry: {
+      plugins: {
+        'model-gateway@loadout': [
+          { scope: 'user', installPath: 'C:/gw-user', version: '1.0.0' },
+          { scope: 'project', projectPath: 'C:/work/one', installPath: 'C:/gw-project', version: '1.0.0' },
+        ],
+      },
+    },
+    manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
+    checkGateway: (gateway) => {
+      checked.push(gateway.installPath);
+      return gateway.installPath === 'C:/gw-user'
+        ? { available: true, proxyVersion: '9.9.9', auth: false, proxy: true, shim: true }
+        : { available: true, proxyVersion: '9.9.9', auth: true, proxy: false, shim: true };
+    },
+  }));
+
+  assert.deepEqual(checked, ['C:/gw-user', 'C:/gw-project']);
+  assert.deepEqual(findingText(result.problems), ['model-gateway is not authenticated']);
+  assert.deepEqual(findingText(result.projectProblems), ['model-gateway proxy or router is down']);
+});
+
+test('SQ-472: hook-mode audit computes only the project half', () => {
+  let versionsRead = false;
+  const checked = [];
+  const options = fixture({
+    currentProject: 'C:/work/one',
+    projectOnly: true,
+    registry: {
+      plugins: {
+        'sidequest@loadout': [{ scope: 'user', version: '1.0.0' }],
+        'model-gateway@loadout': [
+          { scope: 'user', installPath: 'C:/gw-user', version: '1.0.0' },
+          { scope: 'project', projectPath: 'C:/work/one', installPath: 'C:/gw-project', version: '1.0.0' },
+        ],
+      },
+    },
+    manifestFor: () => ({ plugins: [{ name: 'sidequest', version: '1.1.0' }] }),
+    checkGateway: (gateway) => {
+      checked.push(gateway.installPath);
+      return { available: true, proxyVersion: '9.9.9', auth: true, proxy: true, shim: true };
+    },
+    boards: [{ name: 'Elsewhere', path: 'C:/work/two' }],
+  });
+  Object.defineProperty(options, 'versions', { get() { versionsRead = true; return { node: '22.5.0', claude: '2.1.0' }; } });
+  const result = audit(options);
+
+  assert.deepEqual(checked, ['C:/gw-project']);
+  assert.equal(versionsRead, false);
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(result.mappings, []);
+  assert.deepEqual(result.updates, []);
+  assert.equal(result.projectInstances.length, 1);
+});
+
 test('SQ-2209: a project without a codebase map is not asked to install a mapper', (t) => {
   const project = mappedProject(t, { withMap: false });
 
