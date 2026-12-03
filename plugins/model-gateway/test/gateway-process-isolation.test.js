@@ -1167,6 +1167,97 @@ test('two concurrent ensure OS processes never both decide the gateway needs rec
   );
 });
 
+// Both ports are held open together so they differ, then released for the
+// gateway to bind. The gap is milliseconds, and these come from the OS
+// ephemeral range, which the 20000-27999 derived pairs never enter.
+async function unusedPortPair() {
+  const servers = [http.createServer(), http.createServer()];
+  const ports = await Promise.all(servers.map(listen));
+  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
+  return ports;
+}
+
+function healthzStatus(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/healthz', timeout: 3000 }, (response) => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    req.once('timeout', () => req.destroy());
+    req.once('error', () => resolve(null));
+  });
+}
+
+function recordedPid(state, name) {
+  try { return Number(fs.readFileSync(path.join(state, `${name}.pid`), 'utf8').trim()) || null; } catch { return null; }
+}
+
+// SQ-476: two callers share one state dir (one CLAUDE_CONFIG_DIR) but derive
+// different ports, because the derivation used to read $HOME. Caller B saw
+// nothing on its own port, took the free-port branch, and reaped every live pid
+// the shared state dir recorded: caller A's healthy gateway went 503 and was
+// replaced on B's port. B must leave A's healthy gateway running and say why.
+test('an ensure that derives a different port leaves the healthy gateway recorded in its state dir running', async (t) => {
+  const root = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-port-owner-'))));
+  installNodeProxy(root);
+  fs.writeFileSync(
+    path.join(root, 'serve'),
+    "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n",
+  );
+  const homeB = path.join(root, 'home-b');
+  fs.mkdirSync(homeB);
+  const [shimPort, proxyPort] = await unusedPortPair();
+  // Caller A pins a free pair. Caller B shares A's CLAUDE_CONFIG_DIR
+  // (<root>/.claude) under a HOME with no .claude, and pins nothing, so it
+  // derives this config dir's hash pair instead.
+  const environmentA = gatewayTestEnvironment(null, { HOME: root, USERPROFILE: root }, {
+    CODEX_GATEWAY_PORT: String(shimPort),
+    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+  });
+  const environmentB = gatewayTestEnvironment(null, { HOME: root, USERPROFILE: root }, { HOME: homeB, USERPROFILE: homeB });
+  delete environmentB.CODEX_GATEWAY_PORT;
+  delete environmentB.CODEX_GATEWAY_PROXY_PORT;
+  assert.equal(environmentA.CLAUDE_CONFIG_DIR, environmentB.CLAUDE_CONFIG_DIR, 'both callers share one config dir');
+  let fixturePids = [];
+  t.after(async () => {
+    await stopGatewayFixture(root, environmentA, fixturePids);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const first = await runGatewayCli(CLI, 'ensure', environmentA, { cwd: root, arguments: ['--quiet'] });
+  assert.equal(first.status, 0, `caller A ensure: ${first.stderr}`);
+  const state = path.join(root, '.claude', 'model-gateway');
+  fixturePids = await waitForGatewayFixturePids(root);
+  const before = Object.fromEntries(['guardian', 'shim', 'proxy'].map((name) => [name, recordedPid(state, name)]));
+  assert.equal(await healthzStatus(shimPort), 200, 'caller A gateway is healthy before caller B runs');
+
+  const second = await runGatewayCli(CLI, 'ensure', environmentB, { cwd: root, arguments: ['--quiet'] });
+  fixturePids.push(...gatewayFixturePids(root));
+  assert.equal(second.status, 0, `caller B ensure: ${second.stderr}`);
+
+  for (const [name, pid] of Object.entries(before)) {
+    assert.equal(processIsRunning(pid), true, `caller A's ${name} (PID ${pid}) survived caller B's ensure`);
+    assert.equal(recordedPid(state, name), pid, `the ${name} pid file still names caller A's process`);
+  }
+  assert.equal(await healthzStatus(shimPort), 200, "caller A's /healthz still answers 200 after caller B's ensure");
+  const guardianRecord = JSON.parse(fs.readFileSync(path.join(state, 'guardian.pid.json'), 'utf8'));
+  assert.equal(guardianRecord.shimPort, shimPort, 'the guardian record names the shim port it serves on');
+  assert.equal(guardianRecord.proxyPort, proxyPort, 'the guardian record names the proxy port it serves on');
+  assert.match(second.stderr, /port mismatch/, `caller B warns about the mismatch: ${second.stderr}`);
+  assert.ok(second.stderr.includes(`:${shimPort}/${proxyPort}`), `the warning names the recorded ports: ${second.stderr}`);
+  assert.ok(second.stderr.includes(`HOME=${homeB}`), `the warning names the caller's HOME: ${second.stderr}`);
+  assert.ok(second.stderr.includes('CODEX_GATEWAY_PORT='), `the warning names the fix: ${second.stderr}`);
+
+  const lifecycle = fs.readFileSync(path.join(state, 'logs', 'lifecycle.jsonl'), 'utf8')
+    .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  const adopted = lifecycle.filter((record) => record.event === 'ensure-adopted-recorded-gateway');
+  assert.equal(adopted.length, 1, `caller B recorded one adoption: ${JSON.stringify(adopted)}`);
+  assert.equal(adopted[0].recorded.shimPort, shimPort);
+  assert.equal(adopted[0].provenance.home, homeB, 'the lifecycle record names the caller HOME');
+  assert.equal(adopted[0].provenance.configDir, environmentB.CLAUDE_CONFIG_DIR, 'the lifecycle record names the config dir');
+  assert.notEqual(adopted[0].provenance.ports.shim, shimPort, 'caller B derived a different shim port');
+});
+
 // SQ-23: the ensure lock must never deadlock on a lock file left behind by a process
 // that crashed (or was killed) before it could release it — that is exactly the shape
 // of failure the lock exists to survive, since the incident it fixes involved processes

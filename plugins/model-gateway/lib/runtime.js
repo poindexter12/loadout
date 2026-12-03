@@ -30,11 +30,18 @@ const PROXY_BIN = path.join(BIN_DIR, 'claude-code-proxy');
 // the same URL) silently used the first account's shim and ChatGPT credentials.
 // A shim never serves another account's sessions.
 //
-// The default tree (HOME/.claude, compared physically so a ~/.claude symlink
-// into an account tree counts as that tree) keeps the historic pair, so an
-// existing single-account install is never rewired. Any other tree gets a
-// deterministic even/odd pair derived from its physical path. The env
-// overrides still win, and remain the remedy for the rare hash collision.
+// The default tree (~/.claude, compared physically so a ~/.claude symlink into
+// an account tree counts as that tree) keeps the historic pair, so an existing
+// single-account install is never rewired. Any other tree gets a deterministic
+// even/odd pair derived from its physical path. The env overrides still win,
+// and remain the remedy for the rare hash collision.
+//
+// "~" is both $HOME and the passwd home (SQ-476). os.homedir() reads $HOME, so a
+// process that overrode HOME but inherited CLAUDE_CONFIG_DIR used to derive the
+// hash pair for the very tree every other caller served on 18764, and its
+// `ensure` replaced that healthy gateway on the other port. Matching either
+// home only widens the legacy match: nobody's port moves unless it was already
+// flipping between the two.
 const LEGACY_SHIM_PORT = 18764;
 const LEGACY_PROXY_PORT = 18765;
 const DERIVED_PORT_BASE = 20000;
@@ -45,14 +52,30 @@ function physicalConfigDir(dir) {
   try { return fs.realpathSync.native(resolved); } catch { return resolved; }
 }
 
-function defaultGatewayPorts(configDir = CLAUDE_CONFIG_DIR, home = os.homedir()) {
-  const physical = physicalConfigDir(configDir);
-  if (physical === physicalConfigDir(path.join(home, '.claude'))) {
-    return { shim: LEGACY_SHIM_PORT, proxy: LEGACY_PROXY_PORT };
-  }
-  const digest = crypto.createHash('sha256').update(physical).digest();
+// os.userInfo() throws when the uid has no passwd entry (some containers).
+function passwdHomeDir() {
+  try { return os.userInfo().homedir || null; } catch { return null; }
+}
+
+function legacyHomeDirs() {
+  return [os.homedir(), passwdHomeDir()].filter(Boolean);
+}
+
+// The hash pair for a tree, ignoring the legacy match. Exposed so a caller
+// holding a portless pid record can name both ports its tree may have used.
+function derivedGatewayPorts(configDir = CLAUDE_CONFIG_DIR) {
+  const digest = crypto.createHash('sha256').update(physicalConfigDir(configDir)).digest();
   const shim = DERIVED_PORT_BASE + 2 * (digest.readUInt32BE(0) % DERIVED_PORT_PAIRS);
   return { shim, proxy: shim + 1 };
+}
+
+function defaultGatewayPorts(configDir = CLAUDE_CONFIG_DIR, homes = legacyHomeDirs()) {
+  const physical = physicalConfigDir(configDir);
+  const homeList = (Array.isArray(homes) ? homes : [homes]).filter(Boolean);
+  if (homeList.some((home) => physical === physicalConfigDir(path.join(home, '.claude')))) {
+    return { shim: LEGACY_SHIM_PORT, proxy: LEGACY_PROXY_PORT };
+  }
+  return derivedGatewayPorts(physical);
 }
 
 const DEFAULT_GATEWAY_PORTS = defaultGatewayPorts();
@@ -369,7 +392,7 @@ module.exports = {
   ANTHROPIC_UPSTREAM, AUTH_HEADERS, BIN_DIR, CLAUDE_BIN, CODEX_CONTEXT_WINDOWS,
   CODEX_FAMILY_RE, CODEX_UNKNOWN_MODEL_WINDOW, CODEX_UPSTREAM_BLOCK_PATH, COMPAT_BASE_URL, COMPAT_HOST, COMPAT_PORT,
   DEFAULT_BASE_URL, DEFAULT_GATEWAY_PORTS, LEGACY_DEFAULT_BASE_URL, LEGACY_PROXY_PORT, LEGACY_SHIM_PORT, MODEL_WINDOW_POLICY,
-  defaultGatewayPorts, physicalConfigDir,
+  defaultGatewayPorts, derivedGatewayPorts, legacyHomeDirs, passwdHomeDir, physicalConfigDir,
   ANTIGRAVITY_ENDPOINT, DISPATCH_MODEL_ID, DISPATCH_ROUTE_CACHE_PATH, GATEWAY_MODELS_CACHE, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX,
   HOSTS_BLOCK_END, HOSTS_BLOCK_LINE, HOSTS_BLOCK_START, KNOWN_GOOD_PINS, LEGACY_CODEX_PREFIX,
   LEGACY_ENV_BLOCK, LIST_DISPATCH_MODEL, LOGS, MIN_PROXY_VERSION, PIN_ALIASES, PIN_CACHE_PATH,
