@@ -164,3 +164,110 @@ test('SQ-175: /healthz identity catches a foreign shim even when its version is 
   assert.match(result.refusal, /^refusing to stop PID 4242 on :18764; it belongs to a different install root \(\/x\/0\.99\.0\)/);
   assert.match(result.refusal, /CODEX_GATEWAY_PORT and CODEX_GATEWAY_PROXY_PORT/);
 });
+
+// SQ-476: two callers sharing one physical config dir derived different ports
+// because the legacy match compared it against $HOME/.claude only. Both cases
+// stub the passwd home (os.userInfo) in the child, so neither depends on the
+// real user's ~/.claude.
+function sharedTreeHomes(t) {
+  const root = fixtureHome(t);
+  const configDir = path.join(root, 'acct', 'claude');
+  const homeA = path.join(root, 'homeA');
+  const homeB = path.join(root, 'homeB');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(homeA);
+  fs.mkdirSync(homeB);
+  fs.symlinkSync(configDir, path.join(homeA, '.claude'));
+  return { configDir, homeA, homeB };
+}
+
+test('SQ-476: an overridden HOME derives the same ports for the config dir the passwd home reaches', (t) => {
+  const { configDir, homeA, homeB } = sharedTreeHomes(t);
+  const stubPasswdHome = `require('node:os').userInfo = () => ({ homedir: ${JSON.stringify(homeA)} });`;
+  const a = runIn({ home: homeA, configDir }, stubPasswdHome + PORTS);
+  const b = runIn({ home: homeB, configDir }, stubPasswdHome + PORTS);
+  assert.deepEqual(b, a, 'HOME must not move the port of a shared config dir');
+  // homeA/.claude is the config dir, so both callers keep the historic pair.
+  assert.equal(a.shim, 18764);
+  assert.equal(a.proxy, 18765);
+});
+
+test('SQ-476: a uid without a passwd entry falls back to $HOME alone', (t) => {
+  const { configDir, homeA, homeB } = sharedTreeHomes(t);
+  const noPasswdEntry = `require('node:os').userInfo = () => { throw Object.assign(new Error('no passwd entry'), { code: 'ENOENT' }); };`;
+  const a = runIn({ home: homeA, configDir }, noPasswdEntry + PORTS);
+  const b = runIn({ home: homeB, configDir }, noPasswdEntry + PORTS);
+  assert.equal(a.shim, 18764, 'the $HOME match still applies');
+  assert.notEqual(b.shim, 18764, 'without either home reaching the tree it gets the derived pair');
+  assert.equal(b.proxy, b.shim + 1);
+});
+
+test('SQ-476: pid records carry the gateway ports; portless records still parse as unknown', (t) => {
+  const home = fixtureHome(t);
+  const configDir = path.join(home, 'acct');
+  fs.mkdirSync(configDir, { recursive: true });
+  const result = runIn({ home, configDir, env: { CODEX_GATEWAY_PORT: '23456', CODEX_GATEWAY_PROXY_PORT: '23457' } }, `
+    const s = req('lib/process-supervision.js');
+    const r = req('lib/runtime.js');
+    return {
+      identity: s.gatewayRecordIdentity(),
+      state: r.STATE,
+      recorded: s.recordedGatewayPorts({ pid: 1, command: 'x', shimPort: 23456, proxyPort: 23457, stateDir: r.STATE }),
+      portless: s.recordedGatewayPorts({ pid: 1, command: 'x', startedAt: 'y' }),
+      garbage: s.recordedGatewayPorts({ pid: 1, shimPort: 'nope' }),
+    };
+  `);
+  assert.deepEqual(result.identity, { shimPort: 23456, proxyPort: 23457, stateDir: result.state });
+  assert.deepEqual(result.recorded, { shimPort: 23456, proxyPort: 23457, stateDir: result.state });
+  assert.equal(result.portless, null, 'a pre-SQ-476 record has an unknown port, not a broken one');
+  assert.equal(result.garbage, null);
+});
+
+test('SQ-476: only a healthy shim proven to be the recorded guardian\'s gateway is spared', (t) => {
+  const home = fixtureHome(t);
+  const configDir = path.join(home, 'acct');
+  const other = path.join(home, 'other');
+  fs.mkdirSync(configDir, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  const result = runIn({ home, configDir, env: { CODEX_GATEWAY_PORT: '23456', CODEX_GATEWAY_PROXY_PORT: '23457' } }, `
+    const s = req('lib/process-supervision.js');
+    const r = req('lib/runtime.js');
+    const guardianPid = 4242;
+    const record = { pid: guardianPid, command: 'x', shimPort: 18764, proxyPort: 18765, stateDir: r.STATE };
+    const probed = [];
+    const probeWith = (byPort) => async (port) => { probed.push(port); return byPort[port] ?? null; };
+    const own = { ok: true, stateDir: r.STATE, supervisorPid: guardianPid };
+    const find = (health, rec = record) => s.healthyRecordedGateway({ guardianPid, record: rec, probe: probeWith(health) });
+    const healthy = await find({ 18764: own });
+    const recordedPortOnly = probed.slice();
+    return {
+      healthy,
+      recordedPortOnly,
+      unhealthy: await find({}),
+      otherStateDir: await find({ 18764: { ok: true, stateDir: ${JSON.stringify(path.join(other, 'model-gateway'))}, supervisorPid: guardianPid } }),
+      otherSupervisor: await find({ 18764: { ok: true, stateDir: r.STATE, supervisorPid: 999 } }),
+      identitylessOnRecordedPort: await find({ 18764: {} }),
+      portlessIdentityless: await find({ 18764: {}, 23456: {} }, { pid: guardianPid, command: 'x' }),
+      portlessOwn: await find({ 18764: own }, { pid: guardianPid, command: 'x' }),
+      noGuardian: await s.healthyRecordedGateway({ guardianPid: null, record: null, probe: probeWith({ 18764: own }) }),
+      warning: s.recordedPortMismatchWarning({ guardianPid, shimPort: 18764, proxyPort: 18765 }, { home: '/tmp/homeB', configDir: r.CLAUDE_CONFIG_DIR }),
+      configDir: r.CLAUDE_CONFIG_DIR,
+    };
+  `);
+  assert.deepEqual(result.recordedPortOnly, [18764], 'a ported record probes only the port it names');
+  assert.equal(result.healthy.guardianPid, 4242);
+  assert.equal(result.healthy.shimPort, 18764);
+  assert.equal(result.healthy.proxyPort, 18765);
+  assert.equal(result.healthy.portRecorded, true);
+  assert.equal(result.unhealthy, null, 'an unanswering recorded gateway may still be reaped');
+  assert.equal(result.otherStateDir, null, 'a shim serving another state dir is not this record\'s gateway');
+  assert.equal(result.otherSupervisor, null, 'a shim under another supervisor is not this record\'s gateway');
+  assert.equal(result.identitylessOnRecordedPort?.shimPort, 18764, 'a pre-SQ-175 shim is trusted on the port its record names');
+  assert.equal(result.portlessIdentityless, null, 'never trusted on a port merely guessed for a portless record');
+  assert.equal(result.portlessOwn.shimPort, 18764, 'a portless record finds its gateway on a candidate port by identity');
+  assert.equal(result.portlessOwn.portRecorded, false);
+  assert.equal(result.noGuardian, null);
+  for (const fragment of [':18764/18765', ':23456/23457', 'HOME=/tmp/homeB', result.configDir, 'guardian PID 4242', 'unset its HOME override', 'CODEX_GATEWAY_PORT=18764', 'CODEX_GATEWAY_PROXY_PORT=18765']) {
+    assert.ok(result.warning.includes(fragment), `warning names ${fragment}: ${result.warning}`);
+  }
+});
