@@ -6,7 +6,10 @@ const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const path = require('node:path');
-const { CLI_PATH, LOGS, PROXY_BIN, PROXY_PORT, PUBLIC_SHIM_PORT, resolveNewestInstalledCliPath, SHIM_PORT, STATE } = require('./runtime.js');
+const {
+  CLAUDE_CONFIG_DIR, CLI_PATH, DEFAULT_GATEWAY_PORTS, LEGACY_SHIM_PORT, LOGS, PROXY_BIN, PROXY_PORT, PUBLIC_SHIM_PORT,
+  derivedGatewayPorts, physicalConfigDir, resolveNewestInstalledCliPath, SHIM_PORT, STATE,
+} = require('./runtime.js');
 const { recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 
 // Every rejection carries the three facts a caller needs to tell one failure from
@@ -119,11 +122,18 @@ function portListening(port, timeout = 700) {
 // that has answered health checks a little slower than the old one-second probe.
 const SHIM_HEALTH_TIMEOUT_MS = 3000;
 
-async function shimHealthy() {
+// The /healthz body when the shim on `port` answers 200, else null. A 200 with
+// an unparsable body still counts as healthy (an empty identity).
+async function shimHealthOnPort(port, { timeout = SHIM_HEALTH_TIMEOUT_MS, fetch = fetchUrl } = {}) {
   try {
-    const response = await fetchUrl(`http://127.0.0.1:${SHIM_PORT}/healthz`, { timeout: SHIM_HEALTH_TIMEOUT_MS });
-    return response.status === 200;
-  } catch { return false; }
+    const response = await fetch(`http://127.0.0.1:${port}/healthz`, { timeout });
+    if (response.status !== 200) return null;
+    try { return JSON.parse(response.body.toString()) || {}; } catch { return {}; }
+  } catch { return null; }
+}
+
+async function shimHealthy() {
+  return (await shimHealthOnPort(SHIM_PORT)) !== null;
 }
 
 function pidFile(name) { return path.join(STATE, name + '.pid'); }
@@ -145,25 +155,41 @@ function readPidRecord(name) {
     return record?.pid === pid ? record : null;
   } catch { return null; }
 }
-function writePidRecord(name, pid) {
-  const process = processInfoSync(pid);
-  fs.writeFileSync(pidFile(name), String(pid));
-  fs.writeFileSync(pidRecordFile(name), JSON.stringify({
+// SQ-476: every pid record names the gateway it belongs to -- the ports and
+// state dir of the process that started it, which a supervised child inherits
+// through its environment. Two callers sharing this state dir can derive
+// different ports, and a record that stored none let the one that saw nothing
+// on its own port reap a healthy gateway listening on the other.
+function gatewayRecordIdentity() {
+  return { shimPort: PUBLIC_SHIM_PORT, proxyPort: PROXY_PORT, stateDir: STATE };
+}
+function validPort(value) {
+  return Number.isInteger(value) && value > 0 && value < 65536 ? value : null;
+}
+// Records written before SQ-476 carry no ports; null means "unknown port".
+function recordedGatewayPorts(record) {
+  const shimPort = validPort(record?.shimPort);
+  return shimPort ? { shimPort, proxyPort: validPort(record.proxyPort), stateDir: record.stateDir || null } : null;
+}
+function pidRecordBody(pid, process, identity) {
+  return {
     pid,
     command: process?.command || null,
     startedAt: process?.startedAt || null,
-  }));
+    ...(identity || {}),
+  };
 }
-async function writePidRecordAsync(name, pid, { inspectProcess, probeChildren = null, stillActive = () => true } = {}) {
+function writePidRecord(name, pid, { identity = gatewayRecordIdentity() } = {}) {
+  const process = processInfoSync(pid);
+  fs.writeFileSync(pidFile(name), String(pid));
+  fs.writeFileSync(pidRecordFile(name), JSON.stringify(pidRecordBody(pid, process, identity)));
+}
+async function writePidRecordAsync(name, pid, { inspectProcess, probeChildren = null, stillActive = () => true, identity = gatewayRecordIdentity() } = {}) {
   fs.writeFileSync(pidFile(name), String(pid));
   const readProcess = inspectProcess || ((processPid) => processInfoAsync(processPid, { probeChildren }));
   const process = await readProcess(pid);
   if (!stillActive() || readPid(name) !== pid) return;
-  fs.writeFileSync(pidRecordFile(name), JSON.stringify({
-    pid,
-    command: process?.command || null,
-    startedAt: process?.startedAt || null,
-  }));
+  fs.writeFileSync(pidRecordFile(name), JSON.stringify(pidRecordBody(pid, process, identity)));
 }
 function processDescription(process) {
   return process?.command || 'not a gateway process';
@@ -184,9 +210,12 @@ function retirePidRecord(name, pid, process, report = console.error) {
   report(`model-gateway: pid record ${name} retired because ${reason}`);
   removePid(name);
 }
+// The rewriter did not start this process, so its own ports say nothing about
+// the gateway the PID serves: keep the ports the old record named, or leave the
+// rewritten record portless (unknown) when it named none.
 function rewritePidRecord(name, pid, process, report = console.error) {
   report(`model-gateway: pid record ${name} rewritten for replaced PID ${pid}: ${processDescription(process)}`);
-  writePidRecord(name, pid);
+  writePidRecord(name, pid, { identity: recordedGatewayPorts(readPidRecord(name)) });
 }
 function commandExecutable(command) {
   return String(command).match(/^\s*(?:"([^"]+)"|(\S+))/)?.slice(1).find(Boolean) || null;
@@ -671,12 +700,76 @@ async function killPidAsync(pid, { trusted = false, ...ownershipOptions } = {}) 
   try { process.kill(pid, 'SIGTERM'); } catch {}
   return true;
 }
-function reapGatewayOrphans(supervisorPid = null) {
+function samePhysicalDir(a, b) {
+  return normalizedPath(physicalConfigDir(a)) === normalizedPath(physicalConfigDir(b));
+}
+// A shim that reports identity must be this state dir's and this guardian's.
+// One that reports none (pre-SQ-175) is trusted only on the port its record
+// names, never on a port merely guessed for a portless record.
+function healthBelongsToRecordedGuardian(health, { guardianPid, stateDir = STATE, portIsRecorded }) {
+  const reportsStateDir = typeof health?.stateDir === 'string' && health.stateDir;
+  const reportsSupervisor = Number.isInteger(health?.supervisorPid);
+  if (reportsStateDir && !samePhysicalDir(health.stateDir, stateDir)) return false;
+  if (reportsSupervisor && health.supervisorPid !== guardianPid) return false;
+  return Boolean(reportsStateDir || reportsSupervisor || portIsRecorded);
+}
+// Where a portless guardian record's gateway can be listening: this caller's
+// port, the legacy pair, and this tree's hash pair -- the only ports two
+// callers sharing this state dir could have derived.
+function portlessRecordCandidatePorts() {
+  return [...new Set([PUBLIC_SHIM_PORT, DEFAULT_GATEWAY_PORTS.shim, LEGACY_SHIM_PORT, derivedGatewayPorts(CLAUDE_CONFIG_DIR).shim])];
+}
+// SQ-476: the gateway the guardian pid record names, when it is alive, belongs
+// to this install, and its shim answers /healthz 200 on the port the record
+// names (or, for a portless record, on a candidate port where the shim proves
+// it is this state dir's). Null when there is no such gateway, in which case
+// reaping the recorded pids is still correct.
+async function healthyRecordedGateway({
+  guardianPid = recordedGatewayPid('guardian'),
+  record = guardianPid ? readPidRecord('guardian') : null,
+  probe = shimHealthOnPort,
+} = {}) {
+  if (!guardianPid) return null;
+  const recorded = recordedGatewayPorts(record);
+  const ports = recorded ? [recorded.shimPort] : portlessRecordCandidatePorts();
+  const answers = await Promise.all(ports.map(async (port) => ({ port, health: await probe(port) })));
+  const match = answers.find(({ health }) => health
+    && healthBelongsToRecordedGuardian(health, { guardianPid, portIsRecorded: Boolean(recorded) }));
+  if (!match) return null;
+  return {
+    guardianPid,
+    shimPort: match.port,
+    proxyPort: recorded?.proxyPort || null,
+    portRecorded: Boolean(recorded),
+    health: match.health,
+  };
+}
+// The loud half of the guard: names both ports, the caller, and the fix.
+function recordedPortMismatchWarning(gateway, { derivedShimPort = PUBLIC_SHIM_PORT, home = process.env.HOME || '(unset)', configDir = CLAUDE_CONFIG_DIR } = {}) {
+  const proxy = gateway.proxyPort ? `/${gateway.proxyPort}` : '';
+  return `model-gateway: WARNING: port mismatch. This state dir (${STATE}) already has a healthy gateway (guardian PID ${gateway.guardianPid}) on :${gateway.shimPort}${proxy}, but this caller derived :${derivedShimPort}/${PROXY_PORT} (HOME=${home}, config dir ${configDir}). Left that gateway running and started nothing; sessions wired to :${derivedShimPort} will not reach it. Fix the caller: unset its HOME override, or set CODEX_GATEWAY_PORT=${gateway.shimPort}${gateway.proxyPort ? ` and CODEX_GATEWAY_PROXY_PORT=${gateway.proxyPort}` : ''} for it.`;
+}
+// Reaps the recorded guardian/shim/proxy that are not part of a live gateway.
+// Spared: descendants of `supervisorPid` (the confirmed owner of this caller's
+// port), and -- unless `spareHealthyGateway` is false, as for an explicit
+// `stop` -- the healthy gateway the guardian record names on whatever port
+// (SQ-476). Reaping stays allowed when that recorded gateway is unhealthy, gone,
+// or its port answers for another state dir or supervisor.
+async function reapGatewayOrphans(supervisorPid = null, {
+  spareHealthyGateway = true,
+  findHealthyGateway = healthyRecordedGateway,
+} = {}) {
   const reaped = [];
-  const processes = supervisorPid ? processTableSync() : null;
+  const spared = spareHealthyGateway ? await findHealthyGateway() : null;
+  const roots = [supervisorPid, spared?.guardianPid].filter(Boolean);
+  const processes = roots.length ? processTableSync() : null;
+  // Without a process table the healthy gateway's children cannot be told from
+  // orphans; leave everything rather than guess.
+  if (spared && !processes) return reaped;
   for (const name of ['guardian', 'shim', 'proxy']) {
     const pid = recordedGatewayPid(name);
-    if (!pid || (processes && isDescendantInProcessTable(pid, supervisorPid, processes))) continue;
+    if (!pid || roots.includes(pid)) continue;
+    if (processes && roots.some((root) => isDescendantInProcessTable(pid, root, processes))) continue;
     killPid(pid, { name, record: readPidRecord(name) });
     reaped.push(pid);
   }
@@ -692,7 +785,8 @@ async function stopAll({ report = console.log, resolveOwner = resolvePortOwner }
   for (const name of ['shim', 'guardian', 'proxy']) recordStopRequest('stop', name);
   for (const name of ['shim', 'guardian', 'proxy']) stopProcess(name);
   if (owner.pid) killPid(owner.pid);
-  reapGatewayOrphans(null);
+  // An explicit stop is unchanged by SQ-476: it stops what the records name.
+  await reapGatewayOrphans(null, { spareHealthyGateway: false });
   return { ok: true };
 }
 // A SIGTERMed supervisor does not exit until its worker has drained, so "it has not
@@ -803,7 +897,7 @@ async function stopRunningSupervisor({
       reason: supervisorStopPendingReason(pending, { pid, waitedMs: Date.now() - startedAt, escalated }),
     };
   }
-  reapGatewayOrphans(null);
+  await reapGatewayOrphans(null);
   if (!quiet) report(`model-gateway: stopped stale shim supervisor${pid ? ` (PID ${pid})` : ''}${escalated ? '; its graceful stop ran over, so it was force-stopped' : ''}.`);
   const siblingInstallRoot = owner.state === 'same-install' && normalizedPath(owner.installRoot) !== normalizedPath(gatewayInstallRoot())
     ? owner.installRoot : null;
@@ -1239,7 +1333,7 @@ function dropPooledSockets(agents) {
 }
 
 module.exports = {
-  commandIncludesFile, commandResultAsync, confirmProbeDown, createProbeChildRegistry, createProxyRecovery, createWakeDetector, describeFetchFailure, dropPooledSockets, fetchUrl, foreignOwnerRemedy, foreignPortOwner, foreignPortOwnerReason, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, installBelongsToThisPlugin, isDescendantOfAsync, isProbeablePort, killPid, killPidAsync, pidFile, pidRecordFile, pluginCacheIdentity, portListening, postJson,
+  commandIncludesFile, commandResultAsync, confirmProbeDown, createProbeChildRegistry, createProxyRecovery, createWakeDetector, describeFetchFailure, dropPooledSockets, fetchUrl, foreignOwnerRemedy, foreignPortOwner, foreignPortOwnerReason, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, gatewayRecordIdentity, healthBelongsToRecordedGuardian, healthyRecordedGateway, installBelongsToThisPlugin, recordedGatewayPorts, recordedPortMismatchWarning, shimHealthOnPort, isDescendantOfAsync, isProbeablePort, killPid, killPidAsync, pidFile, pidRecordFile, pluginCacheIdentity, portListening, postJson,
   processInfoAsync, processIsOwnedByThisInstall, processIsOwnedByThisInstallAsync, processOwningPort: processOwningPortSync, processOwningPortAsync, processOwningPortInProcAsync, processTableAsync, resolvePortOwner, portOwnerRefusal, PROBE_FAILURE_THRESHOLD, PROBE_TIMEOUT_MS,
   probeFailureReason, probeSucceeded, proxyModelsAnswering, proxyModelsProbe, readPid, readPidRecord, recordedGatewayPids, reapGatewayOrphans, removePid, restartWorkerWithDrain, shimHealthy, spawnDetached,
   spawnSupervisedProxy, stopAll, stopProcess, stopRunningSupervisor, stopShimWithDrain, supervisorStopWaitMs, waitForPortRelease, waitForShimExit, writePidRecord, writePidRecordAsync,

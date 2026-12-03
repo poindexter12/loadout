@@ -43,7 +43,7 @@ const {
   STATE, LOGS, BIN_DIR, WIRING_CONFIG_PATH, SHIM_FAILURE_PATH, CODEX_UPSTREAM_BLOCK_PATH, PLUGIN_VERSION,
   PROXY_BIN, REPO, MIN_PROXY_VERSION, REQUEST_ROUTE_LOG_PATH,
 } = require('./runtime.js');
-const { latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
+const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
 const {
@@ -165,6 +165,13 @@ function noticeForUser(text, { toStderr = false } = {}) {
   else log(text);
 }
 
+// A notice that must reach stderr even inside the SessionStart hook, where
+// noticeForUser buffers it into the hook's JSON instead.
+function warnLoudly(text) {
+  noticeForUser(text, { toStderr: true });
+  if (bufferedHookLines) console.error(text);
+}
+
 function flushHookOutput() {
   if (!bufferedHookLines) return;
   const lines = bufferedHookLines;
@@ -282,6 +289,7 @@ const {
   confirmProbeDown, createProbeChildRegistry, createProxyRecovery, createWakeDetector, dropPooledSockets, fetchUrl, foreignPortOwner, foreignShimOwner, foreignShimOwnerMessage, killPidAsync, portListening, postJson, probeFailureReason, probeSucceeded, processOwningPort, processOwningPortAsync, proxyModelsProbe, recordedGatewayPids, reapGatewayOrphans, resolvePortOwner, portOwnerRefusal,
   removePid, restartWorkerWithDrain, shimHealthy, spawnDetached, stopAll, stopProcess, stopRunningSupervisor,
   stopShimWithDrain, waitForShimExit, writePidRecordAsync, readPid, writePidRecord, processIsOwnedByThisInstallAsync,
+  healthyRecordedGateway, recordedPortMismatchWarning,
 } = require('./process-supervision.js');
 
 // How long the supervisor waits for its worker to answer a relayed /healthz before it
@@ -1041,6 +1049,8 @@ async function startAll({
   stopSupervisor = stopRunningSupervisor,
   scheduleRecovery = scheduleDetachedShimRecovery,
   controllerActive = recoveryControllerActive,
+  findRecordedGateway = healthyRecordedGateway,
+  reapOrphans = reapGatewayOrphans,
 } = {}) {
   const owner = await resolveOwner(PUBLIC_SHIM_PORT);
   const reason = portOwnerRefusal(owner, PUBLIC_SHIM_PORT);
@@ -1053,6 +1063,7 @@ async function startAll({
         component: lifecycleOperation,
         pid: process.pid,
         outcome: result.ok ? 'ready' : (result.handedOff ? 'handed-off-to-recovery-controller' : 'failed'),
+        provenance: callerProvenance(),
       });
     }
     return { ...result, recoveryAttempted };
@@ -1065,6 +1076,45 @@ async function startAll({
       pid: process.pid,
       startedAt: new Date().toISOString(),
       reason: why,
+      provenance: callerProvenance(),
+    });
+  };
+  const operationName = lifecycleOperation || 'start';
+  // SQ-476: the reap below kills PIDs another caller's gateway may be serving
+  // with, so whatever it does kill is recorded with who asked.
+  const reapRecordedOrphans = async (supervisorPid, options) => {
+    const reaped = await reapOrphans(supervisorPid, options);
+    if (reaped.length) {
+      recordGatewayLifecycle(`${operationName}-reaped-recorded-pids`, {
+        component: operationName,
+        pid: process.pid,
+        reaped,
+        provenance: callerProvenance(),
+      });
+    }
+    return reaped;
+  };
+  // SQ-476: a caller that derived a different port from the one this state
+  // dir's healthy gateway serves on must not replace it. It leaves the gateway
+  // running, starts nothing, and says loudly which ports disagree and why.
+  const adoptRecordedGateway = (gateway) => {
+    if (gateway.shimPort !== PUBLIC_SHIM_PORT) warnLoudly(recordedPortMismatchWarning(gateway));
+    recordGatewayLifecycle(`${operationName}-adopted-recorded-gateway`, {
+      component: operationName,
+      pid: process.pid,
+      outcome: 'left-healthy-recorded-gateway-running',
+      recorded: {
+        guardianPid: gateway.guardianPid,
+        shimPort: gateway.shimPort,
+        proxyPort: gateway.proxyPort,
+        portRecorded: gateway.portRecorded,
+      },
+      provenance: callerProvenance(),
+    });
+    return finishRecovery({
+      ok: true,
+      started: [],
+      adoptedRecordedGateway: { guardianPid: gateway.guardianPid, shimPort: gateway.shimPort, proxyPort: gateway.proxyPort },
     });
   };
   mkdirs();
@@ -1123,7 +1173,7 @@ async function startAll({
     const failed = await stopIncumbent();
     if (failed) return failed;
   } else if (health) {
-    reapGatewayOrphans(portOwner);
+    await reapRecordedOrphans(portOwner);
   } else if (portBound) {
     const deferred = await deferToController();
     if (deferred) return deferred;
@@ -1131,7 +1181,13 @@ async function startAll({
     const failed = await stopIncumbent();
     if (failed) return failed;
   } else {
-    reapGatewayOrphans(null);
+    // Nothing answers on this caller's port. Before reaping what the shared
+    // state dir records, check whether that record is a healthy gateway on
+    // another port (SQ-476: a caller with an overridden HOME derived a different
+    // port and replaced a gateway that had been serving all along).
+    const recorded = await findRecordedGateway();
+    if (recorded) return adoptRecordedGateway(recorded);
+    await reapRecordedOrphans(null, { findHealthyGateway: async () => null });
   }
   // Same patience for the final "is the shim actually serving" check, but only when
   // we have not just torn something down ourselves (in which case we already know
@@ -2340,6 +2396,7 @@ const commands = {
             component: 'SessionStart',
             pid: process.pid,
             outcome: result.handedOff ? 'recovery-controller-owns-restart' : 'supervisor-started',
+            provenance: callerProvenance(),
           });
         }
         noticeForUser('model-gateway is still starting; retry the Codex model in a few seconds', { toStderr: true });
@@ -2347,6 +2404,13 @@ const commands = {
       }
       noticeForUser(`model-gateway could not start: ${result.reason}. Run \`node "${CLI_PATH}" doctor\` to see which part is down.`, { toStderr: true });
       finish(1, `model-gateway could not start: ${result.reason}`);
+    }
+    if (result.adoptedRecordedGateway) {
+      // SQ-476: startAll left this state dir's healthy gateway running on the
+      // port it recorded and has already warned about the mismatch. Nothing
+      // listens on this caller's port, so probing or rewiring it here would only
+      // report a false failure or point the shared settings at a dead port.
+      finish(0, `left the healthy gateway on :${result.adoptedRecordedGateway.shimPort} running`);
     }
     const readiness = await getCodexReadiness();
     if (wired && !readiness.ready) {

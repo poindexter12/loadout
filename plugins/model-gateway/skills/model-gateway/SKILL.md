@@ -194,12 +194,20 @@ matches: restart it through the normal `ensure` or `setup` path, then restart Cl
 picker re-discovers the rows.
 
 Logs live in `$CLAUDE_CONFIG_DIR/model-gateway/logs/`. `guardian.log` has recovery output; `lifecycle.jsonl`
-has bounded process evidence that `doctor` summarizes. Ports are per account tree: shim 18764 and
-proxy 18765 apply only to the default tree (the physical `~/.claude`). Every other config dir derives
-a stable even/odd pair in 20000-27999 from its path, so two accounts never share a gateway. Override
-with `CODEX_GATEWAY_PORT` / `CODEX_GATEWAY_PROXY_PORT` (also the remedy for a rare derived-port
-collision), but the env block and running processes must agree. A shim never serves another
-account's sessions. When readiness reports the port is held by a different install root, rerunning
+has bounded process evidence that `doctor` summarizes; `ensure` records there also name the caller's
+`HOME`, config dir, derived ports and parent pid. Ports are per account tree: shim 18764 and
+proxy 18765 apply only to the default tree (a config dir that is physically `~/.claude` under either
+`$HOME` or the passwd home, so an overridden `HOME` does not move the port). Every other config dir
+derives a stable even/odd pair in 20000-27999 from its path, so two accounts never share a gateway.
+Override with `CODEX_GATEWAY_PORT` / `CODEX_GATEWAY_PROXY_PORT` (also the remedy for a rare
+derived-port collision), but the env block and running processes must agree. A shim never serves
+another account's sessions. The guardian pid record names its shim and proxy ports. When a caller
+derives a different port than the healthy gateway already recorded in the same state dir, `ensure`
+leaves that gateway running, starts nothing, and prints `model-gateway: WARNING: port mismatch` naming
+both ports, the caller's `HOME` and config dir: fix that caller (drop its `HOME` override or set the
+port overrides), never stop the healthy gateway to make the warning go away. The orphan reap that
+start and recovery paths run never kills a recorded gateway whose shim answers `/healthz` as that
+gateway; explicit `stop` is unchanged. When readiness reports the port is held by a different install root, rerunning
 `ensure` cannot fix it and that process must never be stopped from here: manage it from the account
 that owns it, or set the port overrides for this account.
 
