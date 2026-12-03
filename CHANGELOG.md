@@ -8,6 +8,14 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.27.0 (2026-12-03)
+
+### model-gateway 0.56.1 → 0.56.2
+
+#### Fixes
+
+- model-gateway: a caller that derives a different port no longer kills the healthy gateway already recorded in its shared state dir, and an overridden HOME no longer moves the default tree's port (SQ-476)
+
 ## v4.26.0 (2026-12-02)
 
 ### sidequest 5.17.2 → 5.17.3
