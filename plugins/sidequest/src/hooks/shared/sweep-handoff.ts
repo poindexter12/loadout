@@ -59,6 +59,9 @@ export function installSweepWorkerBudget(): void {
     timeoutMs: 5_000,
     attempts: 1,
   }));
+  // SQ-485: the sweep never blocks on model-gateway: its board open skips the routing seed refresh and discovery
+  // spawns no synchronous probe (see deferGatewayProbes in sqlite-budget.ts).
+  Reflect.set(globalThis, Symbol.for('sidequest.defer-gateway-probes'), true);
 }
 
 function stateDirectory(): string {

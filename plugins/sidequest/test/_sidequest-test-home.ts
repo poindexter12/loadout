@@ -22,6 +22,11 @@ Object.assign(process.env, {
 });
 process.env.SIDEQUEST_HOME = sidequestTestHome;
 
+// SQ-485: every SessionStart now checks the toolshed registry breadcrumb in-process and spawns a writer when it is
+// stale, so any suite that runs session-start (and the smoke test, which runs registry-writer.js directly) would
+// otherwise rewrite the developer's real ~/.claude/toolshed/registry/sidequest.json to point at this checkout.
+process.env.SIDEQUEST_REGISTRY_HOME = tmpFixture('sq-test-registry-home-');
+
 // Agent definitions (the Codex dispatch pins and temporary native executors) are
 // written to the directory Claude Code's agent loader reads, which resolves to the
 // developer's real `<CLAUDE_CONFIG_DIR>/agents` when nothing pins it (SQ-316). Any

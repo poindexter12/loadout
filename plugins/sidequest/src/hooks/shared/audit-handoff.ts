@@ -36,15 +36,49 @@ export function writeAuditHandoffReport(cwd: string, report: AuditHandoffReport)
   }
 }
 
-function drainAuditHandoffReport(cwd: string): string | null {
-  const file = auditReportFile(cwd);
+// SQ-485: a resumed or compacted session used to spawn a fresh audit child (which spawned two gateway probes of
+// its own) even when the last start's report was a minute old. The report now stays on disk with a surfacedAt
+// stamp instead of being deleted when read, so its age can gate the next spawn.
+export const AUDIT_REPORT_FRESH_MS = 10 * 60 * 1000;
+
+type StoredAuditReport = Readonly<{ summary: string; finishedAt: string; surfacedAt: string }>;
+
+function readAuditHandoffReport(cwd: string): StoredAuditReport | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as AuditHandoffReport;
-    fs.rmSync(file, { force: true });
-    return String(parsed.summary || '');
+    const parsed = JSON.parse(fs.readFileSync(auditReportFile(cwd), 'utf8')) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      summary: String(parsed.summary || ''),
+      finishedAt: typeof parsed.finishedAt === 'string' ? parsed.finishedAt : '',
+      surfacedAt: typeof parsed.surfacedAt === 'string' ? parsed.surfacedAt : '',
+    };
   } catch (_) {
     return null;
   }
+}
+
+function markSurfaced(cwd: string, report: StoredAuditReport): void {
+  if (report.surfacedAt) return;
+  try {
+    fs.writeFileSync(auditReportFile(cwd), JSON.stringify({ ...report, surfacedAt: new Date().toISOString() }));
+  } catch (_) {
+    // Advisory: an unmarked report is surfaced once more, which is what the old delete-on-read did on failure.
+  }
+}
+
+/** A report this young is still the answer: a resume or compaction surfaces it instead of starting another audit. */
+export function auditReportFresh(report: { finishedAt?: string } | null, now = Date.now()): boolean {
+  const finished = report && report.finishedAt ? Date.parse(report.finishedAt) : NaN;
+  return Number.isFinite(finished) && now - finished >= 0 && now - finished <= AUDIT_REPORT_FRESH_MS;
+}
+
+// Surfaces a report once: the summary of an audit that finished after its start stopped waiting rides into the next
+// start, and is not repeated after that.
+function drainAuditHandoffReport(cwd: string): string | null {
+  const report = readAuditHandoffReport(cwd);
+  if (!report || report.surfacedAt) return null;
+  markSurfaced(cwd, report);
+  return report.summary;
 }
 
 function auditCwd(data: HookInput): string {
@@ -54,6 +88,14 @@ function auditCwd(data: HookInput): string {
 /** Runs report-only audit in a detached child so SessionStart never waits unbounded. */
 export async function runAuditHandoff(data: HookInput): Promise<string[]> {
   const cwd = auditCwd(data);
+  const source = stringField(data, 'source');
+  if (source === 'resume' || source === 'compact') {
+    const stored = readAuditHandoffReport(cwd);
+    if (stored && auditReportFresh(stored)) {
+      markSurfaced(cwd, stored);
+      return stored.summary ? [stored.summary] : [];
+    }
+  }
   const carried = drainAuditHandoffReport(cwd);
   const notices = carried ? [carried] : [];
   let child;

@@ -30,11 +30,15 @@ var discovery_exports = {};
 __export(discovery_exports, {
   CATALOG_SOURCES: () => CATALOG_SOURCES,
   CATALOG_STALE_MS: () => CATALOG_STALE_MS,
+  DEFER_GATEWAY_PROBES_KEY: () => DEFER_GATEWAY_PROBES_KEY,
   HTTP_MODEL_SOURCE: () => HTTP_MODEL_SOURCE,
   catalogStateFingerprint: () => catalogStateFingerprint,
   configuredExternalModelProvider: () => configuredExternalModelProvider,
   discoverExternalModels: () => discoverExternalModels,
-  providerReadiness: () => providerReadiness
+  discoveryCacheFile: () => discoveryCacheFile,
+  gatewayProbesDeferred: () => gatewayProbesDeferred,
+  providerReadiness: () => providerReadiness,
+  revalidatePersistedHttpModels: () => revalidatePersistedHttpModels
 });
 module.exports = __toCommonJS(discovery_exports);
 var import_node_child_process = require("node:child_process");
@@ -42,6 +46,10 @@ var import_node_crypto = __toESM(require("node:crypto"));
 var import_node_fs = __toESM(require("node:fs"));
 var import_node_path = __toESM(require("node:path"));
 var import_claude_home = require("./claude-home.js");
+const DEFER_GATEWAY_PROBES_KEY = /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes");
+function gatewayProbesDeferred() {
+  return Reflect.get(globalThis, DEFER_GATEWAY_PROBES_KEY) === true;
+}
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const CATALOG_SOURCES = [
   { source: "model-gateway", relPath: import_node_path.default.join("model-gateway", "catalog.json"), schemas: /* @__PURE__ */ new Set([2, 3, 4]) }
@@ -123,6 +131,7 @@ const CATALOG_STALE_MS = 5 * 60 * 1e3;
 const REFRESH_RETRY_MS = 30 * 1e3;
 const gatewayRefreshAttempts = /* @__PURE__ */ new Map();
 function refreshGatewayCatalog(catalogPath) {
+  if (gatewayProbesDeferred()) return null;
   const attempt = gatewayRefreshAttempts.get(catalogPath);
   const window = attempt?.refreshed ? CATALOG_STALE_MS : REFRESH_RETRY_MS;
   if (!attempt || Date.now() - attempt.at > window) {
@@ -209,11 +218,100 @@ function httpExternalModels() {
   const cached = httpModelCache && httpModelCache.baseUrl === baseUrl ? httpModelCache : null;
   const window = cached?.models ? CATALOG_STALE_MS : REFRESH_RETRY_MS;
   if (cached && Date.now() - cached.at <= window) return cached.models ?? [];
+  if (gatewayProbesDeferred()) {
+    const persisted = persistedHttpModels(baseUrl);
+    if (!persisted || Date.now() - persisted.at > (persisted.models ? CATALOG_STALE_MS : REFRESH_RETRY_MS)) {
+      revalidateHttpModelsDetached(baseUrl);
+    }
+    const usable = persisted && Date.now() - persisted.at <= PERSISTED_HTTP_MODELS_MAX_AGE_MS ? persisted.models : null;
+    httpModelCache = { baseUrl, at: Date.now(), models: usable };
+    return usable ?? [];
+  }
   const rows = fetchModelRows(baseUrl);
   const used = /* @__PURE__ */ new Set();
   const models = rows ? rows.map((row) => httpModelFromRow(row, used)).filter((model) => model !== null) : null;
   httpModelCache = { baseUrl, at: Date.now(), models };
+  persistHttpModels(baseUrl, models);
   return models ?? [];
+}
+const PERSISTED_HTTP_MODELS_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
+const REVALIDATE_LOCK_STALE_MS = 60 * 1e3;
+function discoveryCacheFile() {
+  return import_node_path.default.join((0, import_claude_home.resolveSidequestHome)(), "hook-state", "gateway-discovery.json");
+}
+function persistedHttpModels(baseUrl) {
+  const data = readJsonSafe(discoveryCacheFile());
+  const entry = isRecord(data) && isRecord(data.http) ? data.http[baseUrl] : null;
+  if (!isRecord(entry) || typeof entry.at !== "number" || !Number.isFinite(entry.at)) return null;
+  if (entry.models === null) return { at: entry.at, models: null };
+  if (!Array.isArray(entry.models)) return null;
+  const models = entry.models.filter((model) => isRecord(model) && ["slug", "id", "label", "provider", "source"].every((key) => typeof model[key] === "string"));
+  return { at: entry.at, models };
+}
+function persistHttpModels(baseUrl, models) {
+  const file = discoveryCacheFile();
+  const temporary = `${file}.${process.pid}.${import_node_crypto.default.randomUUID()}.tmp`;
+  try {
+    const current = readJsonSafe(file);
+    const http = isRecord(current) && isRecord(current.http) ? { ...current.http } : {};
+    http[baseUrl] = { at: Date.now(), models };
+    import_node_fs.default.mkdirSync(import_node_path.default.dirname(file), { recursive: true });
+    import_node_fs.default.writeFileSync(temporary, JSON.stringify({ http }) + "\n");
+    import_node_fs.default.renameSync(temporary, file);
+  } catch {
+  } finally {
+    try {
+      import_node_fs.default.rmSync(temporary, { force: true });
+    } catch {
+    }
+  }
+}
+function acquireRevalidateLock(lockFile) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      import_node_fs.default.mkdirSync(import_node_path.default.dirname(lockFile), { recursive: true });
+      import_node_fs.default.writeFileSync(lockFile, String(Date.now()), { flag: "wx" });
+      return true;
+    } catch (error) {
+      if (!isRecord(error) || error.code !== "EEXIST") return false;
+      try {
+        if (Date.now() - import_node_fs.default.statSync(lockFile).mtimeMs <= REVALIDATE_LOCK_STALE_MS) return false;
+        import_node_fs.default.rmSync(lockFile, { force: true });
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+const REVALIDATE_SCRIPT = "const [m,l]=process.argv.slice(1);try{require(m).revalidatePersistedHttpModels()}finally{try{require('node:fs').rmSync(l,{force:true})}catch{}}";
+function revalidateHttpModelsDetached(baseUrl) {
+  const lockFile = `${discoveryCacheFile()}.lock`;
+  if (!acquireRevalidateLock(lockFile)) return;
+  try {
+    const child = (0, import_node_child_process.spawn)(process.execPath, ["-e", REVALIDATE_SCRIPT, __filename, lockFile], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: { ...process.env, ANTHROPIC_BASE_URL: baseUrl }
+    });
+    child.on("error", () => {
+      try {
+        import_node_fs.default.rmSync(lockFile, { force: true });
+      } catch {
+      }
+    });
+    child.unref();
+  } catch {
+    try {
+      import_node_fs.default.rmSync(lockFile, { force: true });
+    } catch {
+    }
+  }
+}
+function revalidatePersistedHttpModels() {
+  httpModelCache = null;
+  httpExternalModels();
 }
 function httpProviderReadiness(provider) {
   const baseUrl = effectiveAnthropicBaseUrl();
@@ -277,7 +375,7 @@ function providerReadiness(provider) {
 function currentCatalog(catalogPath, schemas) {
   const storedCatalog = readCatalogSafe(catalogPath);
   const usable = usableCatalog(storedCatalog, schemas);
-  if (usable || !isRecord(storedCatalog)) return usable;
+  if (usable || !isRecord(storedCatalog) || gatewayProbesDeferred()) return usable;
   return usableCatalog(refreshGatewayCatalog(catalogPath), schemas);
 }
 function validateEntry(raw, source, schema) {
@@ -346,9 +444,13 @@ function discoverExternalModels() {
 0 && (module.exports = {
   CATALOG_SOURCES,
   CATALOG_STALE_MS,
+  DEFER_GATEWAY_PROBES_KEY,
   HTTP_MODEL_SOURCE,
   catalogStateFingerprint,
   configuredExternalModelProvider,
   discoverExternalModels,
-  providerReadiness
+  discoveryCacheFile,
+  gatewayProbesDeferred,
+  providerReadiness,
+  revalidatePersistedHttpModels
 });

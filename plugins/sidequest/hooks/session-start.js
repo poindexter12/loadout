@@ -51,10 +51,14 @@ function failOpen(error) {
   process.exit(0);
 }
 installBudget(failOpen);
+deferGatewayProbes();
+function deferGatewayProbes() {
+  Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
+}
 
 // src/hooks/session-start.ts
-var import_node_fs10 = __toESM(require("node:fs"));
-var import_node_path11 = __toESM(require("node:path"));
+var import_node_fs11 = __toESM(require("node:fs"));
+var import_node_path12 = __toESM(require("node:path"));
 
 // src/hooks/shared/input.ts
 var import_node_fs2 = __toESM(require("node:fs"));
@@ -454,21 +458,50 @@ function auditReportFile(cwd) {
   const key = import_node_crypto3.default.createHash("sha1").update(import_node_path6.default.resolve(cwd || ".")).digest("hex").slice(0, 16);
   return import_node_path6.default.join(stateDirectory3(), `${key}.json`);
 }
-function drainAuditHandoffReport(cwd) {
-  const file = auditReportFile(cwd);
+var AUDIT_REPORT_FRESH_MS = 10 * 60 * 1e3;
+function readAuditHandoffReport(cwd) {
   try {
-    const parsed = JSON.parse(import_node_fs5.default.readFileSync(file, "utf8"));
-    import_node_fs5.default.rmSync(file, { force: true });
-    return String(parsed.summary || "");
+    const parsed = JSON.parse(import_node_fs5.default.readFileSync(auditReportFile(cwd), "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      summary: String(parsed.summary || ""),
+      finishedAt: typeof parsed.finishedAt === "string" ? parsed.finishedAt : "",
+      surfacedAt: typeof parsed.surfacedAt === "string" ? parsed.surfacedAt : ""
+    };
   } catch (_) {
     return null;
   }
+}
+function markSurfaced(cwd, report) {
+  if (report.surfacedAt) return;
+  try {
+    import_node_fs5.default.writeFileSync(auditReportFile(cwd), JSON.stringify({ ...report, surfacedAt: (/* @__PURE__ */ new Date()).toISOString() }));
+  } catch (_) {
+  }
+}
+function auditReportFresh(report, now = Date.now()) {
+  const finished = report && report.finishedAt ? Date.parse(report.finishedAt) : NaN;
+  return Number.isFinite(finished) && now - finished >= 0 && now - finished <= AUDIT_REPORT_FRESH_MS;
+}
+function drainAuditHandoffReport(cwd) {
+  const report = readAuditHandoffReport(cwd);
+  if (!report || report.surfacedAt) return null;
+  markSurfaced(cwd, report);
+  return report.summary;
 }
 function auditCwd(data) {
   return stringField(data, "cwd", "project_dir", "projectDir") || process.env.CLAUDE_PROJECT_DIR || process.cwd();
 }
 async function runAuditHandoff(data) {
   const cwd = auditCwd(data);
+  const source = stringField(data, "source");
+  if (source === "resume" || source === "compact") {
+    const stored = readAuditHandoffReport(cwd);
+    if (stored && auditReportFresh(stored)) {
+      markSurfaced(cwd, stored);
+      return stored.summary ? [stored.summary] : [];
+    }
+  }
   const carried = drainAuditHandoffReport(cwd);
   const notices = carried ? [carried] : [];
   let child;
@@ -568,20 +601,128 @@ function registerSweepSession(data) {
   }
 }
 
-// src/hooks/shared/questions.ts
+// src/hooks/shared/registry-breadcrumb.ts
+var import_node_child_process4 = require("node:child_process");
 var import_node_crypto4 = __toESM(require("node:crypto"));
 var import_node_fs7 = __toESM(require("node:fs"));
+var import_node_os3 = __toESM(require("node:os"));
 var import_node_path8 = __toESM(require("node:path"));
+var SCHEMA_VERSION = 1;
+var WRITER_LOCK_STALE_MS = 30 * 1e3;
+function registryHome() {
+  const override = String(process.env.SIDEQUEST_REGISTRY_HOME || "").trim();
+  return override || import_node_os3.default.homedir();
+}
+function pluginVersion(root) {
+  const parsed = JSON.parse(import_node_fs7.default.readFileSync(import_node_path8.default.join(root, ".claude-plugin", "plugin.json"), "utf8"));
+  if (!parsed || typeof parsed !== "object" || !("version" in parsed)) throw new Error("plugin manifest has no version");
+  return String(parsed.version);
+}
+function registryPath(home = registryHome()) {
+  return import_node_path8.default.join(home, ".claude", "toolshed", "registry", "sidequest.json");
+}
+function writerLockPath(home = registryHome()) {
+  return import_node_path8.default.join(import_node_path8.default.dirname(registryPath(home)), ".sidequest.writer.lock");
+}
+function futureSchema(file) {
+  try {
+    const value = JSON.parse(import_node_fs7.default.readFileSync(file, "utf8"));
+    if (!value || typeof value !== "object" || !("schemaVersion" in value)) return false;
+    const schemaVersion = value.schemaVersion;
+    return Number.isInteger(schemaVersion) && Number(schemaVersion) > SCHEMA_VERSION;
+  } catch (_) {
+    return false;
+  }
+}
+function serialized(value) {
+  return JSON.stringify(value, null, 2) + "\n";
+}
+function breadcrumb(root, version) {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    name: "sidequest",
+    version,
+    root,
+    capabilities: ["tickets", "dashboard"]
+  };
+}
+function breadcrumbCurrent(options = {}) {
+  const root = options.root || pluginRoot();
+  const file = registryPath(options.home || registryHome());
+  const version = options.version || pluginVersion(root);
+  try {
+    if (import_node_fs7.default.readFileSync(file, "utf8") === serialized(breadcrumb(root, version))) return true;
+  } catch (_) {
+    return false;
+  }
+  return futureSchema(file);
+}
+function acquireWriterLock(lockFile) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      import_node_fs7.default.mkdirSync(import_node_path8.default.dirname(lockFile), { recursive: true });
+      import_node_fs7.default.writeFileSync(lockFile, String(process.pid), { flag: "wx" });
+      return true;
+    } catch (error) {
+      if (!error || error.code !== "EEXIST") return false;
+      try {
+        if (Date.now() - import_node_fs7.default.statSync(lockFile).mtimeMs <= WRITER_LOCK_STALE_MS) return false;
+        import_node_fs7.default.rmSync(lockFile, { force: true });
+      } catch (_) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+function ensureBreadcrumbDetached(options = {}) {
+  const root = options.root || pluginRoot();
+  const home = options.home || registryHome();
+  try {
+    if (breadcrumbCurrent({ ...options, root, home })) return "current";
+  } catch (_) {
+    return "failed";
+  }
+  const lockFile = writerLockPath(home);
+  if (!acquireWriterLock(lockFile)) return "in-flight";
+  try {
+    const child = (0, import_node_child_process4.spawn)(process.execPath, [import_node_path8.default.join(root, "hooks", "registry-writer.js"), "--lock", lockFile], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+      env: { ...process.env, CLAUDE_PLUGIN_ROOT: root, SIDEQUEST_REGISTRY_HOME: home }
+    });
+    child.on("error", () => {
+      try {
+        import_node_fs7.default.rmSync(lockFile, { force: true });
+      } catch (_) {
+      }
+    });
+    child.unref();
+    return "spawned";
+  } catch (_) {
+    try {
+      import_node_fs7.default.rmSync(lockFile, { force: true });
+    } catch (_2) {
+    }
+    return "failed";
+  }
+}
+
+// src/hooks/shared/questions.ts
+var import_node_crypto5 = __toESM(require("node:crypto"));
+var import_node_fs8 = __toESM(require("node:fs"));
+var import_node_path9 = __toESM(require("node:path"));
 var ORPHAN_AFTER_MS = 10 * 60 * 1e3;
 var MARKER_RETENTION_MS = 7 * 24 * 60 * 60 * 1e3;
 function questionLog() {
   return require(runtimeModule("store/question-log"));
 }
 function hash(value) {
-  return import_node_crypto4.default.createHash("sha256").update(value).digest("hex");
+  return import_node_crypto5.default.createHash("sha256").update(value).digest("hex");
 }
 function stateDir(...parts) {
-  return import_node_path8.default.join(resolveSidequestHome(), "hook-state", ...parts);
+  return import_node_path9.default.join(resolveSidequestHome(), "hook-state", ...parts);
 }
 function seenFile(qid) {
   return stateDir("question-seen", qid);
@@ -591,7 +732,7 @@ function sessionEndedFile(sessionId3) {
 }
 function mtimeMs(file) {
   try {
-    return import_node_fs7.default.statSync(file).mtimeMs;
+    return import_node_fs8.default.statSync(file).mtimeMs;
   } catch (_) {
     return null;
   }
@@ -615,7 +756,7 @@ function routedTo(question, sessionId3, now) {
 function routedOpenQuestions(slug, sessionId3, now = Date.now()) {
   const ql = questionLog();
   const dir = ql.questionLogDir(slug);
-  if (!import_node_fs7.default.existsSync(dir)) return [];
+  if (!import_node_fs8.default.existsSync(dir)) return [];
   return ql.openQuestions(dir).filter((question) => routedTo(question, sessionId3, now));
 }
 function byteLength2(value) {
@@ -643,29 +784,29 @@ function questionSummaryLine(questions, maxBytes = 400) {
 }
 
 // src/hooks/diagnostic-worktree-warning.ts
-var import_node_fs8 = __toESM(require("node:fs"));
-var import_node_path9 = __toESM(require("node:path"));
+var import_node_fs9 = __toESM(require("node:fs"));
+var import_node_path10 = __toESM(require("node:path"));
 var ENDED_RUN_WINDOW_MS = 2 * 60 * 60 * 1e3;
 function gitDirectory(entry) {
   try {
-    if (import_node_fs8.default.statSync(entry).isDirectory()) return entry;
-    const linkedGitDirectory = /^gitdir:\s*(.+)$/m.exec(import_node_fs8.default.readFileSync(entry, "utf8"))?.[1];
-    return linkedGitDirectory ? import_node_path9.default.resolve(import_node_path9.default.dirname(entry), linkedGitDirectory.trim()) : null;
+    if (import_node_fs9.default.statSync(entry).isDirectory()) return entry;
+    const linkedGitDirectory = /^gitdir:\s*(.+)$/m.exec(import_node_fs9.default.readFileSync(entry, "utf8"))?.[1];
+    return linkedGitDirectory ? import_node_path10.default.resolve(import_node_path10.default.dirname(entry), linkedGitDirectory.trim()) : null;
   } catch (_) {
     return null;
   }
 }
 function checkoutLocation(start) {
-  let current = import_node_path9.default.resolve(start);
+  let current = import_node_path10.default.resolve(start);
   for (; ; ) {
-    const found = gitDirectory(import_node_path9.default.join(current, ".git"));
+    const found = gitDirectory(import_node_path10.default.join(current, ".git"));
     if (found) {
-      if (import_node_path9.default.basename(found) === ".git") return { checkoutRoot: current, projectRoot: current };
-      const commonGitDirectory = import_node_path9.default.resolve(found, "..", "..");
-      if (import_node_path9.default.basename(commonGitDirectory) === ".git") return { checkoutRoot: current, projectRoot: import_node_path9.default.dirname(commonGitDirectory) };
+      if (import_node_path10.default.basename(found) === ".git") return { checkoutRoot: current, projectRoot: current };
+      const commonGitDirectory = import_node_path10.default.resolve(found, "..", "..");
+      if (import_node_path10.default.basename(commonGitDirectory) === ".git") return { checkoutRoot: current, projectRoot: import_node_path10.default.dirname(commonGitDirectory) };
       return null;
     }
-    const parent = import_node_path9.default.dirname(current);
+    const parent = import_node_path10.default.dirname(current);
     if (parent === current) return null;
     current = parent;
   }
@@ -675,7 +816,7 @@ function comparablePath(value) {
     const lease = require(runtimeModule("kernel/worktree"));
     return lease.canonicalPath(value);
   } catch (_) {
-    const resolved = import_node_path9.default.resolve(value);
+    const resolved = import_node_path10.default.resolve(value);
     return process.platform === "win32" ? resolved.toLowerCase() : resolved;
   }
 }
@@ -684,7 +825,7 @@ function agentWorktreeRoots(projectRoot) {
     const worktrees = require(runtimeModule("worktrees"));
     return worktrees.agentWorktreeRoots(projectRoot);
   } catch (_) {
-    return [import_node_path9.default.join(projectRoot, ".claude", "worktrees")];
+    return [import_node_path10.default.join(projectRoot, ".claude", "worktrees")];
   }
 }
 function endedRecently(dispatch, now) {
@@ -706,7 +847,7 @@ function boardWorktrees(projectRoot, now) {
       if (!dispatch || !worktree || dispatch.sharedTree !== false) return [];
       const lifecycle = lifecycleOf(store, ticket, dispatch, now);
       if (lifecycle === "ended" && !endedRecently(dispatch, now)) return [];
-      return [{ worktree, ref: String(ticket.ref || ""), lifecycle, onDisk: import_node_fs8.default.existsSync(worktree) }];
+      return [{ worktree, ref: String(ticket.ref || ""), lifecycle, onDisk: import_node_fs9.default.existsSync(worktree) }];
     });
   } catch (_) {
     return [];
@@ -715,7 +856,7 @@ function boardWorktrees(projectRoot, now) {
 function unclaimedWorktreeDirectories(roots) {
   return roots.flatMap((root) => {
     try {
-      return import_node_fs8.default.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name.startsWith("agent-")).map((entry) => ({ worktree: import_node_path9.default.join(root, entry.name), ref: "", lifecycle: "ended", onDisk: true }));
+      return import_node_fs9.default.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory() && entry.name.startsWith("agent-")).map((entry) => ({ worktree: import_node_path10.default.join(root, entry.name), ref: "", lifecycle: "ended", onDisk: true }));
     } catch (_) {
       return [];
     }
@@ -759,17 +900,17 @@ function diagnosticWorktreeWarning(input, now = Date.now()) {
 }
 
 // src/lib/plugin-freshness.ts
-var import_node_crypto5 = __toESM(require("node:crypto"));
-var import_node_fs9 = __toESM(require("node:fs"));
-var import_node_os3 = __toESM(require("node:os"));
-var import_node_path10 = __toESM(require("node:path"));
+var import_node_crypto6 = __toESM(require("node:crypto"));
+var import_node_fs10 = __toESM(require("node:fs"));
+var import_node_os4 = __toESM(require("node:os"));
+var import_node_path11 = __toESM(require("node:path"));
 var SIDEQUEST_PLUGIN_ID = "sidequest@loadout";
 function claudeHome(options = {}) {
   return resolveClaudeHome(options.claudeHome);
 }
 function normalizedPath(value) {
   if (typeof value !== "string" || !value.trim()) return null;
-  return import_node_path10.default.resolve(value).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return import_node_path11.default.resolve(value).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 function pathsOverlap(left, right) {
   return left === right || left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
@@ -805,7 +946,7 @@ function compareSemver(left, right) {
 function registryInstalls(projectPath, options = {}) {
   let registry;
   try {
-    registry = JSON.parse(import_node_fs9.default.readFileSync(import_node_path10.default.join(claudeHome(options), "plugins", "installed_plugins.json"), "utf8"));
+    registry = JSON.parse(import_node_fs10.default.readFileSync(import_node_path11.default.join(claudeHome(options), "plugins", "installed_plugins.json"), "utf8"));
   } catch (_) {
     return [];
   }
@@ -823,7 +964,7 @@ function registryInstalls(projectPath, options = {}) {
 function loadedPluginVersion(pluginRoot2 = process.env.CLAUDE_PLUGIN_ROOT) {
   if (!pluginRoot2) return null;
   try {
-    const manifest = JSON.parse(import_node_fs9.default.readFileSync(import_node_path10.default.join(pluginRoot2, ".claude-plugin", "plugin.json"), "utf8"));
+    const manifest = JSON.parse(import_node_fs10.default.readFileSync(import_node_path11.default.join(pluginRoot2, ".claude-plugin", "plugin.json"), "utf8"));
     return typeof manifest.version === "string" ? manifest.version : null;
   } catch (_) {
     return null;
@@ -842,7 +983,7 @@ function sidequestReloadWarning(projectPath, options = {}) {
   return `Sidequest: loaded ${loadedVersion}, installed ${installedVersion}. Run /reload-plugins or restart Claude Code before dispatching work.`;
 }
 function stateDirectory4(options = {}) {
-  return options.stateDirectory || import_node_path10.default.join(import_node_os3.default.tmpdir(), "loadout", "freshness-warnings", "loaded-plugin-versions");
+  return options.stateDirectory || import_node_path11.default.join(import_node_os4.default.tmpdir(), "loadout", "freshness-warnings", "loaded-plugin-versions");
 }
 function sessionId2(input) {
   const value = input.session_id ?? input.sessionId;
@@ -851,16 +992,16 @@ function sessionId2(input) {
 function loadedVersionStateFile(input, pluginId = SIDEQUEST_PLUGIN_ID, options = {}) {
   const id = sessionId2(input);
   if (!id) return null;
-  const digest = import_node_crypto5.default.createHash("sha256").update(`${id}\0${pluginId}`).digest("hex");
-  return import_node_path10.default.join(stateDirectory4(options), `${digest}.json`);
+  const digest = import_node_crypto6.default.createHash("sha256").update(`${id}\0${pluginId}`).digest("hex");
+  return import_node_path11.default.join(stateDirectory4(options), `${digest}.json`);
 }
 function reportLoadedSidequestVersion(input, options = {}) {
   const version = loadedPluginVersion(options.pluginRoot);
   const stateFile3 = loadedVersionStateFile(input, SIDEQUEST_PLUGIN_ID, options);
   if (!version || !stateFile3) return version;
   try {
-    import_node_fs9.default.mkdirSync(import_node_path10.default.dirname(stateFile3), { recursive: true });
-    import_node_fs9.default.writeFileSync(stateFile3, JSON.stringify({ pluginId: SIDEQUEST_PLUGIN_ID, version }));
+    import_node_fs10.default.mkdirSync(import_node_path11.default.dirname(stateFile3), { recursive: true });
+    import_node_fs10.default.writeFileSync(stateFile3, JSON.stringify({ pluginId: SIDEQUEST_PLUGIN_ID, version }));
   } catch (_) {
   }
   return version;
@@ -959,7 +1100,7 @@ function upstreamDefectDestination() {
     const store = require(runtimeModule("store"));
     const project = store.listProjects({ all: true }).find((candidate) => {
       const root = String(candidate.path || "").trim();
-      return root && import_node_fs10.default.existsSync(import_node_path11.default.join(root, "plugins", "sidequest", ".claude-plugin", "plugin.json"));
+      return root && import_node_fs11.default.existsSync(import_node_path12.default.join(root, "plugins", "sidequest", ".claude-plugin", "plugin.json"));
     });
     if (project) return `Offer to file it as a ticket on the ${project.name} board on this machine (the Loadout working copy), not via the Anthropic feedback tool.`;
   } catch (_) {
@@ -996,6 +1137,10 @@ ${context}` : context;
   writeContext("SessionStart", withWorkforce(output), initialUserMessage);
 }
 async function main() {
+  try {
+    ensureBreadcrumbDetached();
+  } catch (_) {
+  }
   const data = readStdin();
   if (!data) return;
   const sessionId3 = stringField(data, "session_id", "sessionId") || process.env.CLAUDE_CODE_SESSION_ID || "";
