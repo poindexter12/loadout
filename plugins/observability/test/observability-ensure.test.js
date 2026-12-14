@@ -11,7 +11,10 @@ const { createObserver } = require('../bin/observer.js');
 const {
   ensureObservability,
   healthSnapshot,
+  ENSURE_NOTICE,
   launchEnsure,
+  releaseLaunchStamp,
+  runBackgroundLaunch,
   startManagedProcess,
 } = require('../lib/observability/ensure.js');
 const { readObservabilityConfig, writeObservabilityConfig } = require('../observability/sinks/index.js');
@@ -945,6 +948,86 @@ test('SessionStart from an older plugin root leaves a newer health-reported obse
 
   assert.equal(launched, false);
   assert.deepEqual(notices, []);
+});
+
+function writeLaunchStamp(dataDir, nonce) {
+  const stampPath = path.join(dataDir, 'ensure-launch.stamp');
+  fs.writeFileSync(stampPath, `${JSON.stringify({ pid: 1, nonce, at: Date.now() })}\n`);
+  return stampPath;
+}
+
+test('background launch runs the ensure in its own process and releases the SessionStart stamp (SQ-482)', async (t) => {
+  const dataDir = temporaryDirectory(t);
+  writeObservabilityConfig(path.join(dataDir, 'observability.json'), enabledConfig());
+  const stampPath = writeLaunchStamp(dataDir, 'nonce-1');
+  let started = 0;
+
+  const launched = await runBackgroundLaunch(['--background', '--stamp', stampPath, '--nonce', 'nonce-1'], {
+    dataDir,
+    checkPort: async () => false,
+    start: async () => { started += 1; },
+    spawn() { throw new Error('a background launch must not spawn a second --run process'); },
+  });
+
+  assert.equal(launched, true);
+  assert.equal(started, 1);
+  assert.equal(fs.existsSync(stampPath), false, 'the stamp is released when the run finishes');
+});
+
+test('background launch releases the stamp even when ensure is not consented or throws (SQ-482)', async (t) => {
+  const dataDir = temporaryDirectory(t);
+  const stampPath = writeLaunchStamp(dataDir, 'nonce-2');
+  assert.equal(await runBackgroundLaunch(['--background', '--stamp', stampPath, '--nonce', 'nonce-2'], { dataDir }), false);
+  assert.equal(fs.existsSync(stampPath), false);
+
+  writeObservabilityConfig(path.join(dataDir, 'observability.json'), enabledConfig());
+  writeLaunchStamp(dataDir, 'nonce-3');
+  await assert.rejects(runBackgroundLaunch(['--background', '--stamp', stampPath, '--nonce', 'nonce-3'], {
+    dataDir,
+    checkPort: async () => false,
+    start: async () => { throw new Error('ensure failed'); },
+  }), /ensure failed/);
+  assert.equal(fs.existsSync(stampPath), false);
+});
+
+test('a background launch never removes a stamp that a later launch took over (SQ-482)', (t) => {
+  const dataDir = temporaryDirectory(t);
+  const stampPath = writeLaunchStamp(dataDir, 'successor');
+  assert.equal(releaseLaunchStamp(stampPath, 'stale-owner'), false);
+  assert.equal(fs.existsSync(stampPath), true);
+  assert.equal(releaseLaunchStamp(stampPath, 'successor'), true);
+  assert.equal(fs.existsSync(stampPath), false);
+  assert.equal(releaseLaunchStamp(null, 'successor'), false);
+});
+
+test('background launch parks a replacement notice for the next SessionStart instead of printing it (SQ-482)', async (t) => {
+  const dataDir = temporaryDirectory(t);
+  writeObservabilityConfig(path.join(dataDir, 'observability.json'), enabledConfig());
+
+  await runBackgroundLaunch(['--background'], {
+    dataDir,
+    now: Date.parse('2026-12-14T10:00:00.000Z'),
+    checkPort: async () => true,
+    observerIdentity: async () => ({ pid: 202, pluginVersion: '0.3.1' }),
+    start: async () => {},
+  });
+
+  const notice = JSON.parse(fs.readFileSync(path.join(dataDir, ENSURE_NOTICE), 'utf8'));
+  assert.equal(notice.at, '2026-12-14T10:00:00.000Z');
+  assert.equal(notice.message,
+    'Observability: replacing the observer on 127.0.0.1:15432 held by pid 202, plugin 0.3.1. (observer ensure at 2026-12-14T10:00:00.000Z)');
+  assert.deepEqual(fs.readdirSync(dataDir).filter((name) => name.endsWith('.tmp')), []);
+});
+
+test('ensure.js --background run as a process exits cleanly and releases its stamp without consent (SQ-482)', (t) => {
+  const dataDir = temporaryDirectory(t);
+  const stampPath = writeLaunchStamp(dataDir, 'nonce-cli');
+  const result = spawnSync(process.execPath, [
+    path.join(__dirname, '..', 'lib', 'observability', 'ensure.js'), '--background', '--stamp', stampPath, '--nonce', 'nonce-cli',
+  ], { env: { ...process.env, OBSERVABILITY_HOME: dataDir }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '', 'a background ensure never writes to stdout');
+  assert.equal(fs.existsSync(stampPath), false);
 });
 
 test('setup disable runs without a circular dependency warning', (t) => {

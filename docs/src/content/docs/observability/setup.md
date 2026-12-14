@@ -18,7 +18,7 @@ Run these in Claude Code:
 /plugin install observability@loadout --scope project
 ```
 
-Reload plugins or start a new Claude Code session. This example installs Observability at project scope, while one managed observer still runs per machine. When a session ensures Observability, it launches the newest installed plugin version. If an older session runs afterward, it leaves a newer live observer in place rather than replacing it. Plugin install scope does not decide project participation. The machine service choice and each repository opt-in remain separate.
+Reload plugins or start a new Claude Code session. This example installs Observability at project scope, while one managed observer still runs per machine. When a session ensures Observability, it launches the newest installed plugin version. If an older session runs afterward, it leaves a newer live observer in place rather than replacing it. The ensure runs in the background on session startup and resume, so the session never waits for the observer to start, and sessions starting together launch it once. If it had to replace an observer that a stale process or an older plugin version held, the notice appears when the next session starts. Plugin install scope does not decide project participation. The machine service choice and each repository opt-in remain separate.
 
 ## Set up a repository
 
