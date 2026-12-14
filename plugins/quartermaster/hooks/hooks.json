@@ -3,37 +3,12 @@
   "hooks": {
     "SessionStart": [
       {
-        "matcher": "startup",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start-auto-allowlist.js\"",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start-nudge.js\"",
-            "timeout": 10
-          }
-        ]
-      },
-      {
         "matcher": "startup|resume",
         "hooks": [
           {
             "type": "command",
-            "command": "node --no-warnings \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start-freshness.js\"",
-            "timeout": 7
-          },
-          {
-            "type": "command",
-            "command": "node --no-warnings \"${CLAUDE_PLUGIN_ROOT}/hooks/billing-path-check.js\"",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "node --no-warnings \"${CLAUDE_PLUGIN_ROOT}/hooks/marketplace-freshness-cache.js\"",
-            "timeout": 3
+            "command": "node --no-warnings \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js\"",
+            "timeout": 12
           }
         ]
       }
@@ -44,7 +19,7 @@
           {
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-end-tally.js\"",
-            "timeout": 30
+            "timeout": 5
           }
         ]
       }
