@@ -1,17 +1,7 @@
 {
-  "description": "observability captures metadata-only lifecycle observations without emitting model context or affecting Claude's batched Stop continuation; Stop records the initial flush and stays silent on stop_hook_active re-entry, and request preflight warns before Claude Code's body limit",
+  "description": "observability captures metadata-only lifecycle observations without emitting model context or affecting Claude's batched Stop continuation; one node process per event: SessionStart ensures the observer (startup|resume) in a detached single-flight child and SessionEnd spools from a detached child, so neither waits on the observer; Stop records the initial flush and stays silent on stop_hook_active re-entry, and request preflight warns before Claude Code's body limit",
   "hooks": {
     "SessionStart": [
-      {
-        "matcher": "startup|resume",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node --no-warnings \"${CLAUDE_PLUGIN_ROOT}/lib/observability/ensure.js\" --launch",
-            "timeout": 2
-          }
-        ]
-      },
       {
         "hooks": [
           {

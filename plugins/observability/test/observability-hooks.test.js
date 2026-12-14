@@ -12,7 +12,20 @@ const { normalizeObservation } = require('../lib/observability/ingest.js');
 const { drainHookSpool } = require('../lib/observability/hook-spool.js');
 const { openObservabilityStore } = require('../lib/observability/store.js');
 const { canonicalPath } = require('../lib/observability/path-identity.js');
-const { buildObservation, projectMetadata, repositoryRoot, spool, EVENT_MAP } = require('../hooks/observability.js');
+const {
+  ENSURE_NOTICE,
+  LAUNCH_STAMP,
+  LAUNCH_STAMP_STALE_MS,
+  buildObservation,
+  claimLaunchStamp,
+  handle,
+  launchEnsureDetached,
+  projectMetadata,
+  repositoryRoot,
+  spool,
+  takeEnsureNotice,
+  EVENT_MAP,
+} = require('../hooks/observability.js');
 const { buildStatuslineObservations } = require('../bin/statusline.js');
 
 const NOW = new Date('2026-07-19T10:00:00.000Z');
@@ -472,23 +485,194 @@ test('statusline emits acceptable context + rate-limit snapshots and marks missi
   assert.equal(ctx.quality, 'unavailable');
 });
 
-test('hooks.json launches the observer and registers observability across lifecycle events', () => {
+
+test('hooks.json runs one node entrypoint per lifecycle event, with no separate ensure hook (SQ-482)', () => {
   const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
-  const commandsFor = (event) => (hooks[event] || []).flatMap((group) => group.hooks.map((h) => h.command)).join(' ');
-  assert.ok(commandsFor('SessionStart').includes('lib/observability/ensure.js'));
-  assert.ok(commandsFor('SessionStart').includes('--launch'));
-  const launchHook = hooks.SessionStart[0].hooks[0];
-  assert.equal(launchHook.timeout, 2, 'ensure launch has startup headroom');
-  assert.ok(commandsFor('PreToolUse').includes('request-body-preflight.js'));
+  const commandsFor = (event) => (hooks[event] || []).flatMap((group) => group.hooks.map((h) => h.command));
+  for (const event of ['SessionStart', 'SessionEnd']) {
+    const commands = commandsFor(event);
+    assert.equal(commands.length, 1, `${event} launches exactly one node process`);
+    assert.ok(commands[0].includes('/hooks/observability.js'), `${event} runs the observability entrypoint`);
+    assert.equal(hooks[event][0].matcher, undefined, `${event} sees every source; the ensure branches on it in-process`);
+  }
+  assert.ok(!JSON.stringify(hooks).includes('ensure.js'), 'ensure runs from the SessionStart entrypoint, never as its own hook');
+  assert.ok(commandsFor('PreToolUse').join(' ').includes('request-body-preflight.js'));
   for (const event of ['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SubagentStart', 'SubagentStop']) {
-    assert.ok(commandsFor(event).includes('observability.js'), `observability missing on ${event}`);
+    assert.ok(commandsFor(event).join(' ').includes('observability.js'), `observability missing on ${event}`);
   }
   for (const [eventName, hookGroups] of Object.entries(hooks)) {
     for (const hookGroup of hookGroups) {
       for (const configuredHook of hookGroup.hooks) {
-        if (!configuredHook.command.includes('/hooks/observability.js') && !configuredHook.command.includes('request-body-preflight.js')) continue;
         assert.equal(configuredHook.timeout, 10, `${eventName} local hook budget`);
       }
     }
   }
+});
+
+function hookHome(t, { consented = true } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loadout-hook-detach-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // A disabled config is "present" to the hook's one-stat consent check but makes the real
+  // ensure.js child bail before it touches any port, so no test can reach a live observer.
+  if (consented) fs.writeFileSync(path.join(dir, 'observability.json'), JSON.stringify({ observability: { enabled: false } }));
+  return dir;
+}
+
+function recordingSpawn() {
+  const calls = [];
+  const spawn = (command, args, options) => {
+    const call = { command, args, options, unrefs: 0 };
+    calls.push(call);
+    return { on() {}, unref() { call.unrefs += 1; } };
+  };
+  return { calls, spawn };
+}
+
+function waitFor(predicate, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs;
+  const cell = new Int32Array(new SharedArrayBuffer(4));
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    Atomics.wait(cell, 0, 0, 25);
+  }
+  return predicate();
+}
+
+test('SessionStart startup and resume hand the ensure to one detached child; clear and compact do not (SQ-482)', (t) => {
+  for (const source of ['startup', 'resume']) {
+    const dataDir = hookHome(t);
+    const { calls, spawn } = recordingSpawn();
+    assert.equal(launchEnsureDetached({ hook_event_name: 'SessionStart', source }, { dataDir, spawn }), true);
+    assert.equal(calls.length, 1);
+    const [{ command, args, options, unrefs }] = calls;
+    assert.equal(command, process.execPath);
+    assert.ok(args[1].endsWith(path.join('lib', 'observability', 'ensure.js')));
+    assert.deepEqual(args.slice(2, 4), ['--background', '--stamp']);
+    assert.equal(args[4], path.join(dataDir, LAUNCH_STAMP));
+    assert.equal(args[5], '--nonce');
+    assert.equal(JSON.parse(fs.readFileSync(args[4], 'utf8')).nonce, args[6]);
+    assert.equal(options.detached, true);
+    assert.equal(options.stdio, 'ignore');
+    assert.equal(options.env.OBSERVABILITY_HOME, dataDir);
+    assert.equal(unrefs, 1);
+  }
+  for (const source of ['clear', 'compact', undefined]) {
+    const dataDir = hookHome(t);
+    const { calls, spawn } = recordingSpawn();
+    assert.equal(launchEnsureDetached({ hook_event_name: 'SessionStart', source }, { dataDir, spawn }), false);
+    assert.equal(calls.length, 0, `${source} does not ensure the observer`);
+  }
+});
+
+test('SessionStart skips the ensure child entirely when telemetry was never set up (SQ-482)', (t) => {
+  const dataDir = hookHome(t, { consented: false });
+  const { calls, spawn } = recordingSpawn();
+  assert.equal(launchEnsureDetached({ hook_event_name: 'SessionStart', source: 'startup' }, { dataDir, spawn }), false);
+  assert.equal(calls.length, 0);
+  assert.equal(fs.existsSync(path.join(dataDir, LAUNCH_STAMP)), false);
+});
+
+test('concurrent session starts launch one ensure child; a stale stamp is taken over (SQ-482)', (t) => {
+  const dataDir = hookHome(t);
+  const { calls, spawn } = recordingSpawn();
+  assert.equal(launchEnsureDetached({ source: 'startup' }, { dataDir, spawn }), true);
+  assert.equal(launchEnsureDetached({ source: 'resume' }, { dataDir, spawn }), false, 'single flight while the stamp is fresh');
+  assert.equal(calls.length, 1);
+
+  const stampPath = path.join(dataDir, LAUNCH_STAMP);
+  const staleSeconds = (Date.now() - LAUNCH_STAMP_STALE_MS - 1000) / 1000;
+  fs.utimesSync(stampPath, staleSeconds, staleSeconds);
+  const claim = claimLaunchStamp(dataDir);
+  assert.ok(claim, 'a dead child does not block the ensure forever');
+  assert.equal(JSON.parse(fs.readFileSync(stampPath, 'utf8')).nonce, claim.nonce);
+});
+
+test('a failed ensure spawn releases the stamp so the next session start retries (SQ-482)', (t) => {
+  const dataDir = hookHome(t);
+  const spawn = () => { throw new Error('EAGAIN'); };
+  assert.equal(launchEnsureDetached({ source: 'startup' }, { dataDir, spawn }), false);
+  assert.equal(fs.existsSync(path.join(dataDir, LAUNCH_STAMP)), false);
+});
+
+test('SessionStart shows a parked ensure notice once as a systemMessage and still spools (SQ-482)', (t) => {
+  const dataDir = hookHome(t);
+  const spoolPath = path.join(dataDir, 'hook-spool.jsonl');
+  const previous = process.env.OBSERVABILITY_HOOK_SPOOL;
+  process.env.OBSERVABILITY_HOOK_SPOOL = spoolPath;
+  t.after(() => { if (previous === undefined) delete process.env.OBSERVABILITY_HOOK_SPOOL; else process.env.OBSERVABILITY_HOOK_SPOOL = previous; });
+  fs.writeFileSync(path.join(dataDir, ENSURE_NOTICE), JSON.stringify({ at: 'x', message: 'Observability: replaced it.' }));
+  const { spawn } = recordingSpawn();
+  const payload = { hook_event_name: 'SessionStart', source: 'clear', session_id: 'notice-session', cwd: dataDir };
+
+  assert.deepEqual(handle(payload, { dataDir, spawn }), { systemMessage: 'Observability: replaced it.' });
+  assert.equal(handle(payload, { dataDir, spawn }), null, 'two sessions never both show one notice');
+  assert.equal(takeEnsureNotice(dataDir), null);
+  assert.deepEqual(fs.readdirSync(dataDir).filter((name) => name.includes('taken')), []);
+  assert.equal(fs.readFileSync(spoolPath, 'utf8').trim().split('\n').length, 2, 'SessionStart still spools synchronously');
+});
+
+test('SessionEnd defers its spool to a detached child and spools synchronously only if that spawn fails (SQ-482)', (t) => {
+  const dataDir = hookHome(t);
+  const spoolPath = path.join(dataDir, 'hook-spool.jsonl');
+  const previous = process.env.OBSERVABILITY_HOOK_SPOOL;
+  process.env.OBSERVABILITY_HOOK_SPOOL = spoolPath;
+  t.after(() => { if (previous === undefined) delete process.env.OBSERVABILITY_HOOK_SPOOL; else process.env.OBSERVABILITY_HOOK_SPOOL = previous; });
+  const payload = {
+    hook_event_name: 'SessionEnd', session_id: 'end-1', cwd: dataDir, reason: 'prompt_input_exit',
+    transcript_path: '/private/transcript.jsonl', prompt: 'never forwarded',
+  };
+  const { calls, spawn } = recordingSpawn();
+
+  assert.equal(handle(payload, { dataDir, spawn, now: NOW }), null);
+  assert.equal(fs.existsSync(spoolPath), false, 'the hook itself writes nothing');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.slice(1), [path.join(__dirname, '..', 'hooks', 'observability.js'), '--deferred']);
+  assert.equal(calls[0].options.detached, true);
+  assert.equal(calls[0].options.stdio, 'ignore');
+  assert.equal(calls[0].unrefs, 1);
+  const deferred = JSON.parse(calls[0].options.env.OBSERVABILITY_HOOK_DEFERRED);
+  assert.equal(deferred.observedAt, NOW.toISOString());
+  assert.equal(deferred.payload.reason, 'prompt_input_exit');
+  assert.equal(deferred.payload.transcript_path, undefined);
+  assert.equal(deferred.payload.prompt, undefined);
+
+  assert.equal(handle(payload, { dataDir, spawn() { throw new Error('EAGAIN'); }, now: NOW }), null);
+  const [line] = fs.readFileSync(spoolPath, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry));
+  assert.equal(line.event_name, 'hook.session_end');
+  assert.equal(line.attributes.end_reason, 'prompt_input_exit');
+});
+
+test('two sessions ending together both land in the spool after their hooks return (SQ-482)', (t) => {
+  const dataDir = hookHome(t, { consented: false });
+  const hook = path.join(__dirname, '..', 'hooks', 'observability.js');
+  const spoolPath = path.join(dataDir, 'hook-spool.jsonl');
+  const env = { ...process.env, OBSERVABILITY_HOOK_SPOOL: spoolPath, OBSERVABILITY_HOME: dataDir };
+  const run = (sessionId) => childProcess.spawn(process.execPath, [hook], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const ends = ['end-a', 'end-b'].map((sessionId) => {
+    const child = run(sessionId);
+    let stdout = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stdin.end(JSON.stringify({ hook_event_name: 'SessionEnd', session_id: sessionId, cwd: dataDir, reason: 'other' }));
+    return new Promise((resolve) => child.on('close', (code) => resolve({ code, stdout })));
+  });
+  return Promise.all(ends).then((results) => {
+    for (const result of results) assert.deepEqual(result, { code: 0, stdout: '' });
+    assert.ok(waitFor(() => fs.existsSync(spoolPath) && fs.readFileSync(spoolPath, 'utf8').trim().split('\n').length === 2),
+      'both detached children spool their session end');
+    const sessions = fs.readFileSync(spoolPath, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry).session_id).sort();
+    assert.deepEqual(sessions, ['end-a', 'end-b']);
+  });
+});
+
+test('the SessionStart hook process returns before its detached ensure child finishes, and the child releases the stamp (SQ-482)', (t) => {
+  const dataDir = hookHome(t);
+  const hook = path.join(__dirname, '..', 'hooks', 'observability.js');
+  const env = { ...process.env, OBSERVABILITY_HOOK_SPOOL: path.join(dataDir, 'hook-spool.jsonl'), OBSERVABILITY_HOME: dataDir };
+  const stdout = childProcess.execFileSync(process.execPath, [hook], {
+    input: JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'start-1', cwd: dataDir }),
+    encoding: 'utf8', env,
+  });
+  assert.equal(stdout, '');
+  assert.equal(fs.readFileSync(path.join(dataDir, 'hook-spool.jsonl'), 'utf8').trim().split('\n').length, 1);
+  assert.ok(waitFor(() => !fs.existsSync(path.join(dataDir, LAUNCH_STAMP))), 'the real ensure.js --background child ran and released its stamp');
 });
