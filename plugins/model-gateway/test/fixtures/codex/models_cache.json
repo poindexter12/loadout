@@ -5,9 +5,9 @@
   "identity": "fixture-identity",
   "models": [
     {
-      "slug": "gpt-6.3-astra",
-      "display_name": "GPT-6.3-Astra",
-      "description": "Our most capable and intuitive model.",
+      "slug": "gpt-5.6-luna",
+      "display_name": "GPT-5.6-Luna",
+      "description": "Legacy fast model for simpler tasks.",
       "default_reasoning_level": "medium",
       "supported_reasoning_levels": [
         {
@@ -29,19 +29,11 @@
         {
           "effort": "max",
           "description": "Maximum reasoning depth for the hardest problems"
-        },
-        {
-          "effort": "ultra",
-          "description": "Maximum reasoning with automatic task delegation"
-        },
-        {
-          "effort": "persistent",
-          "description": "Keep working on long-running tasks"
         }
       ],
       "visibility": "list",
       "supported_in_api": true,
-      "priority": 1,
+      "priority": 12,
       "additional_speed_tiers": [
         "fast"
       ],
@@ -49,17 +41,20 @@
         {
           "id": "priority",
           "name": "Fast",
-          "description": "2x speed, increased usage"
+          "description": "1.5x speed, increased usage"
         }
       ],
       "context_window": 272000,
       "max_context_window": 872000,
       "input_modalities": [
         "text",
-        "image",
-        "audio"
+        "image"
       ],
       "use_responses_lite": true
+    },
+    {
+      "display_name": "no slug is ignored",
+      "priority": 0
     },
     {
       "slug": "gpt-6.2-sol",
@@ -114,9 +109,9 @@
       "use_responses_lite": true
     },
     {
-      "slug": "gpt-reserve",
-      "display_name": "GPT-Reserve",
-      "description": "Fast and affordable agentic coding model.",
+      "slug": "gpt-6.3-astra",
+      "display_name": "GPT-6.3-Astra",
+      "description": "Our most capable and intuitive model.",
       "default_reasoning_level": "medium",
       "supported_reasoning_levels": [
         {
@@ -138,59 +133,19 @@
         {
           "effort": "max",
           "description": "Maximum reasoning depth for the hardest problems"
-        }
-      ],
-      "visibility": "hide",
-      "supported_in_api": true,
-      "priority": 4,
-      "additional_speed_tiers": [
-        "fast"
-      ],
-      "service_tiers": [
-        {
-          "id": "priority",
-          "name": "Fast",
-          "description": "1.5x speed, increased usage"
-        }
-      ],
-      "context_window": 272000,
-      "max_context_window": 872000,
-      "input_modalities": [
-        "text",
-        "image"
-      ],
-      "use_responses_lite": true
-    },
-    {
-      "slug": "gpt-5.6-luna",
-      "display_name": "GPT-5.6-Luna",
-      "description": "Legacy fast model for simpler tasks.",
-      "default_reasoning_level": "medium",
-      "supported_reasoning_levels": [
-        {
-          "effort": "low",
-          "description": "Fast responses with lighter reasoning"
         },
         {
-          "effort": "medium",
-          "description": "Balances speed and reasoning depth for everyday tasks"
+          "effort": "ultra",
+          "description": "Maximum reasoning with automatic task delegation"
         },
         {
-          "effort": "high",
-          "description": "Greater reasoning depth for complex problems"
-        },
-        {
-          "effort": "xhigh",
-          "description": "Extra high reasoning depth for complex problems"
-        },
-        {
-          "effort": "max",
-          "description": "Maximum reasoning depth for the hardest problems"
+          "effort": "persistent",
+          "description": "Keep working on long-running tasks"
         }
       ],
       "visibility": "list",
       "supported_in_api": true,
-      "priority": 12,
+      "priority": 1,
       "additional_speed_tiers": [
         "fast"
       ],
@@ -198,14 +153,15 @@
         {
           "id": "priority",
           "name": "Fast",
-          "description": "1.5x speed, increased usage"
+          "description": "2x speed, increased usage"
         }
       ],
       "context_window": 272000,
       "max_context_window": 872000,
       "input_modalities": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "use_responses_lite": true
     },
@@ -267,8 +223,52 @@
       "use_responses_lite": true
     },
     {
-      "display_name": "no slug is ignored",
-      "priority": 0
+      "slug": "gpt-reserve",
+      "display_name": "GPT-Reserve",
+      "description": "Fast and affordable agentic coding model.",
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        {
+          "effort": "low",
+          "description": "Fast responses with lighter reasoning"
+        },
+        {
+          "effort": "medium",
+          "description": "Balances speed and reasoning depth for everyday tasks"
+        },
+        {
+          "effort": "high",
+          "description": "Greater reasoning depth for complex problems"
+        },
+        {
+          "effort": "xhigh",
+          "description": "Extra high reasoning depth for complex problems"
+        },
+        {
+          "effort": "max",
+          "description": "Maximum reasoning depth for the hardest problems"
+        }
+      ],
+      "visibility": "hide",
+      "supported_in_api": true,
+      "priority": 4,
+      "additional_speed_tiers": [
+        "fast"
+      ],
+      "service_tiers": [
+        {
+          "id": "priority",
+          "name": "Fast",
+          "description": "1.5x speed, increased usage"
+        }
+      ],
+      "context_window": 272000,
+      "max_context_window": 872000,
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "use_responses_lite": true
     }
   ]
 }
