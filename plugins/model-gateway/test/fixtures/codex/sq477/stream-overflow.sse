@@ -1,0 +1,15 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_overflow_1","object":"response","status":"in_progress","model":"gpt-6-luna","output":[]}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_overflow_1","object":"response","status":"in_progress","model":"gpt-6-luna","output":[]}}
+
+event: response.metadata
+data: {"type":"response.metadata","sequence_number":2,"metadata":{}}
+
+event: error
+data: {"type":"error","sequence_number":3,"code":"context_length_exceeded","message":"Your input exceeds the context window of this model. Please adjust your input and try again.","param":"input"}
+
+event: response.failed
+data: {"type":"response.failed","sequence_number":4,"response":{"id":"resp_overflow_1","object":"response","status":"failed","model":"gpt-6-luna","output":[],"error":{"type":"invalid_request_error","param":"input","code":"context_length_exceeded","message":"Your input exceeds the context window of this model. Please adjust your input and try again."}}}
+
