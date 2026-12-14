@@ -1,0 +1,90 @@
+{
+  "source": "SQ-477 driver.js: the Anthropic Messages bodies that produced proxy-capture 02 (normal), 04 (fast), 06 (ultrafast), 08 and 10 (tool turns) and 12 (overflow) from claude-code-proxy v0.1.51. The tool-turn-2 thinking signature is the proxy's ccp:codex:v1 encoding of the canned reasoning item rs_cap_8 / ENC_CAP_8 that turn 1 returned.",
+  "sessionId": "sq477-capture-session",
+  "accountId": "acct-capture-fake",
+  "requests": {
+    "normal": {
+      "capture": "02-normal.json",
+      "model": "gpt-6-astra",
+      "payload": {
+        "model": "gpt-6-astra",
+        "max_tokens": 256,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "output_config": { "effort": "low" },
+        "messages": [{ "role": "user", "content": "Reply with the single word pong." }]
+      }
+    },
+    "fast": {
+      "capture": "04-fast.json",
+      "model": "gpt-6-astra-fast",
+      "payload": {
+        "model": "gpt-6-astra-fast",
+        "max_tokens": 256,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "output_config": { "effort": "low" },
+        "messages": [{ "role": "user", "content": "Reply with the single word pong." }]
+      }
+    },
+    "ultrafast": {
+      "capture": "06-ultrafast.json",
+      "model": "gpt-6-astra-ultrafast",
+      "payload": {
+        "model": "gpt-6-astra-ultrafast",
+        "max_tokens": 256,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "output_config": { "effort": "low" },
+        "messages": [{ "role": "user", "content": "Reply with the single word pong." }]
+      }
+    },
+    "tool-turn-1": {
+      "capture": "08-tool-turn-1.json",
+      "model": "gpt-6-astra",
+      "payload": {
+        "model": "gpt-6-astra",
+        "max_tokens": 512,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "tools": [{ "name": "get_weather", "description": "Weather for a city", "input_schema": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] } }],
+        "output_config": { "effort": "low" },
+        "messages": [{ "role": "user", "content": "TOOLCALL: call get_weather for Paris, then answer in one word." }]
+      }
+    },
+    "tool-turn-2": {
+      "capture": "10-tool-turn-2.json",
+      "model": "gpt-6-astra",
+      "payload": {
+        "model": "gpt-6-astra",
+        "max_tokens": 512,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "tools": [{ "name": "get_weather", "description": "Weather for a city", "input_schema": { "type": "object", "properties": { "city": { "type": "string" } }, "required": ["city"] } }],
+        "output_config": { "effort": "low" },
+        "messages": [
+          { "role": "user", "content": "TOOLCALL: call get_weather for Paris, then answer in one word." },
+          {
+            "role": "assistant",
+            "content": [
+              { "type": "thinking", "thinking": "", "signature": "ccp:codex:v1:cnNfY2FwXzg:ENC_CAP_8" },
+              { "type": "tool_use", "id": "call_cap_8", "name": "get_weather", "input": { "city": "Paris" } }
+            ]
+          },
+          { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "call_cap_8", "content": "Sunny, 18C" }] }
+        ]
+      }
+    },
+    "overflow": {
+      "capture": "12-overflow.json",
+      "model": "gpt-6-astra",
+      "payload": {
+        "model": "gpt-6-astra",
+        "max_tokens": 64,
+        "stream": true,
+        "system": [{ "type": "text", "text": "You are terse." }],
+        "messages": [{ "role": "user", "content": "OVERFLOW" }]
+      }
+    }
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "method": "POST",
+  "url": "/backend-api/codex/responses",
+  "headers": {
+    "content-type": "application/json",
+    "accept": "text/event-stream",
+    "authorization": "Bearer <redacted>",
+    "originator": "codex_cli_rs",
+    "openai-beta": "responses=experimental",
+    "x-codex-beta-features": "remote_compaction_v2",
+    "x-openai-internal-codex-responses-lite": "true",
+    "chatgpt-account-id": "acct-capture-fake",
+    "session-id": "sq477-capture-session",
+    "x-client-request-id": "sq477-capture-session",
+    "x-codex-window-id": "sq477-capture-session:0",
+    "user-agent": "codex_cli_rs",
+    "host": "127.0.0.1:28770",
+    "content-length": "462"
+  },
+  "body": {
+    "model": "gpt-6-astra",
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "You are terse."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "OVERFLOW"
+          }
+        ]
+      }
+    ],
+    "store": false,
+    "stream": true,
+    "parallel_tool_calls": false,
+    "client_metadata": {
+      "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+    },
+    "prompt_cache_key": "sq477-capture-session",
+    "text": {
+      "verbosity": "low"
+    },
+    "reasoning": {
+      "context": "all_turns"
+    }
+  }
+}

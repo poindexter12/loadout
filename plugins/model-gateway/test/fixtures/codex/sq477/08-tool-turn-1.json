@@ -1,0 +1,86 @@
+{
+  "method": "POST",
+  "url": "/backend-api/codex/responses",
+  "headers": {
+    "content-type": "application/json",
+    "accept": "text/event-stream",
+    "authorization": "Bearer <redacted>",
+    "originator": "codex_cli_rs",
+    "openai-beta": "responses=experimental",
+    "x-codex-beta-features": "remote_compaction_v2",
+    "x-openai-internal-codex-responses-lite": "true",
+    "chatgpt-account-id": "acct-capture-fake",
+    "session-id": "sq477-capture-session",
+    "x-client-request-id": "sq477-capture-session",
+    "x-codex-window-id": "sq477-capture-session:0",
+    "user-agent": "codex_cli_rs",
+    "host": "127.0.0.1:28770",
+    "content-length": "829"
+  },
+  "body": {
+    "model": "gpt-6-astra",
+    "input": [
+      {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [
+          {
+            "description": "Weather for a city",
+            "name": "get_weather",
+            "parameters": {
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "city"
+              ],
+              "type": "object"
+            },
+            "strict": false,
+            "type": "function"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "You are terse."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "TOOLCALL: call get_weather for Paris, then answer in one word."
+          }
+        ]
+      }
+    ],
+    "store": false,
+    "stream": true,
+    "parallel_tool_calls": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "client_metadata": {
+      "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+    },
+    "prompt_cache_key": "sq477-capture-session",
+    "text": {
+      "verbosity": "low"
+    },
+    "reasoning": {
+      "effort": "low",
+      "summary": "auto",
+      "context": "all_turns"
+    }
+  }
+}
