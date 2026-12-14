@@ -556,9 +556,12 @@ test('limits update notices to one plugin', () => {
 test('hooks.json registers the freshness hooks and nothing observability owns', () => {
   const hooks = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
   const commandsFor = (event) => (hooks[event] || []).flatMap((group) => group.hooks.map((h) => h.command)).join(' ');
-  assert.ok(commandsFor('SessionStart').includes('session-start-freshness.js'));
-  assert.ok(commandsFor('SessionStart').includes('billing-path-check.js'));
-  assert.ok(commandsFor('SessionStart').includes('marketplace-freshness-cache.js'));
+  // SQ-480: the freshness, billing-path and marketplace-cache handlers run inside the one SessionStart entrypoint.
+  assert.ok(commandsFor('SessionStart').includes('session-start.js'));
+  const entrypoint = fs.readFileSync(path.join(__dirname, '..', 'hooks', 'session-start.js'), 'utf8');
+  for (const handler of ['session-start-freshness.js', 'billing-path-check.js', 'marketplace-freshness-cache.js']) {
+    assert.ok(entrypoint.includes(`require('./${handler}')`), `session-start.js runs ${handler}`);
+  }
   assert.ok(commandsFor('UserPromptSubmit').includes('user-prompt-freshness.js'));
   const all = Object.keys(hooks).map(commandsFor).join(' ');
   assert.ok(!all.includes('observability'), 'observability hooks belong to the observability plugin');
