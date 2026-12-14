@@ -99,6 +99,7 @@ function installSweepWorkerBudget() {
     timeoutMs: 5e3,
     attempts: 1
   }));
+  Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
 }
 function stateDirectory() {
   const home = resolveSidequestHome();
