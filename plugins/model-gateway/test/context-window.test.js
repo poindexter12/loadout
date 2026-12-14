@@ -1185,7 +1185,12 @@ test('the local Fable probe keeps proxy observation active for the installed Cla
     const localSocketRequests = localRequests.filter(({ localAddress }) => localAddress === '127.0.0.1');
     const proxyTargets = proxy.targets();
     const observation = `Claude ${versionText}; init model=${pin}; proxy connections=${proxy.connectionCount()}; proxy targets=${proxyTargets.join(',') || '(none)'}; local requests=${localRequests.length}; local socket requests=${localSocketRequests.length}`;
-    assert.equal(pin, 'claude-fable-5-1[1m]', observation);
+    // This probe drives the developer's installed Claude CLI, so the exact
+    // Fable version it reports moves with every CLI release (5-1, then 5-2,
+    // ...). Assert the pin's shape, a 1M Fable id, not a version literal; the
+    // shipped default is pinned by the fixture-driven tests above, which use a
+    // missing or fake CLI.
+    assert.match(pin, /^claude-fable-\d+(?:-\d+)*\[1m\]$/, observation);
     assert.deepEqual(proxyTargets, [], observation);
     assert.equal(proxy.connectionCount(), 0, observation);
     assert.equal(localSocketRequests.length, localRequests.length, observation);
