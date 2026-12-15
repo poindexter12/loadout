@@ -801,6 +801,12 @@ async function launchEnsure(options = {}) {
       options.reportNotice(`Observability: replacing the observer on ${LOOPBACK}:${observerPort} held by ${ownerDescription}.`);
     }
   }
+  // Already detached from the session (`--background`): run the ensure in this process rather
+  // than paying a second node start for it.
+  if (typeof options.start === 'function') {
+    await options.start();
+    return true;
+  }
   const child = (options.spawn || spawn)(process.execPath, [__filename, '--run'], {
     detached: true,
     env: { ...process.env, ...(options.environment || {}) },
@@ -817,6 +823,63 @@ function handoffArgument(argv, name) {
   return argv[index + 1];
 }
 
+function optionalArgument(argv, name) {
+  const index = argv.indexOf(name);
+  return index >= 0 && argv[index + 1] ? argv[index + 1] : null;
+}
+
+// File name the SessionStart hook reads (hooks/observability.js ENSURE_NOTICE).
+const ENSURE_NOTICE = 'ensure-notice.json';
+
+// A background ensure has no session stdout, so a replacement notice is parked for the next
+// SessionStart to show. Written to a temporary name and renamed, so a reader never sees half.
+function parkEnsureNotice(dataDir, message, options = {}) {
+  const at = new Date(options.now ?? Date.now()).toISOString();
+  const target = path.join(dataDir, ENSURE_NOTICE);
+  const temporary = `${target}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(temporary, `${JSON.stringify({ at, message: `${message} (observer ensure at ${at})` })}\n`, {
+      encoding: 'utf8', mode: 0o600,
+    });
+    fs.renameSync(temporary, target);
+    return true;
+  } catch {
+    try { fs.rmSync(temporary, { force: true }); } catch {}
+    return false;
+  }
+}
+
+// The SessionStart hook's single-flight stamp: removed only when it still carries this run's
+// nonce, so a run whose stale stamp was taken over never deletes its successor's.
+function releaseLaunchStamp(stampPath, nonce) {
+  if (!stampPath || !nonce) return false;
+  try {
+    const stamp = JSON.parse(fs.readFileSync(stampPath, 'utf8'));
+    if (stamp?.nonce !== nonce) return false;
+    fs.rmSync(stampPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// `--background`: the SessionStart hook's detached child. Same decision as `--launch`, but the
+// ensure runs in this process and the notice is parked instead of printed.
+async function runBackgroundLaunch(argv, options = {}) {
+  const dataDir = options.dataDir || defaultDataDir(options.environment);
+  try {
+    return await launchEnsure({
+      ...options,
+      dataDir,
+      reportNotice(message) { parkEnsureNotice(dataDir, message, options); },
+      start: options.start || (() => ensureObservability({ ...options, dataDir })),
+    });
+  } finally {
+    releaseLaunchStamp(optionalArgument(argv, '--stamp'), optionalArgument(argv, '--nonce'));
+  }
+}
+
 async function main() {
   if (process.argv.includes('--handoff')) {
     const dataDir = handoffArgument(process.argv, '--data-dir');
@@ -827,6 +890,12 @@ async function main() {
     });
     return;
   }
+  if (process.argv.includes('--background')) {
+    await runBackgroundLaunch(process.argv);
+    return;
+  }
+  // `--launch` is the pre-SQ-482 SessionStart hook, kept for sessions still running an older
+  // hooks.json and for running the launch by hand.
   if (process.argv.includes('--launch')) {
     await launchEnsure({
       reportNotice(message) {
@@ -845,6 +914,7 @@ async function main() {
 if (require.main === module) main().catch(() => { process.exitCode = 0; });
 
 module.exports = {
+  ENSURE_NOTICE,
   MANAGED_LOG_ARCHIVES,
   MAX_MANAGED_LOG_BYTES,
   acquireLock,
@@ -854,10 +924,13 @@ module.exports = {
   launchEnsure,
   managedLogNeedsRotation,
   observerIdentity,
+  parkEnsureNotice,
   portListening,
   portOwner,
+  releaseLaunchStamp,
   releaseLock,
   rotateManagedLog,
+  runBackgroundLaunch,
   runObserverHandoff,
   startManagedProcess,
   stopManagedProcess,

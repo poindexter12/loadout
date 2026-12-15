@@ -3,13 +3,33 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { canonicalPath, resolvedPath } = require('../lib/observability/path-identity.js');
-const { defaultDataDir } = require('../lib/observability/data-dir.js');
+
+// Local modules load on first use, not at startup: SessionEnd hands its event to a
+// detached child without ever touching them, and every file a hook opens before it
+// returns is time the session waits on under a slow filesystem (SQ-478).
+const canonicalPath = (value) => require('../lib/observability/path-identity.js').canonicalPath(value);
+const resolvedPath = (value) => require('../lib/observability/path-identity.js').resolvedPath(value);
+const defaultDataDir = () => require('../lib/observability/data-dir.js').defaultDataDir();
 
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,255}$/;
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const SPOOL_CAP_BYTES = 8 * 1024 * 1024;
 const HARD_TIMEOUT_MS = 1500;
+
+// SessionStart sources that ensure the observer, as the old `startup|resume` matcher did.
+const ENSURE_SOURCES = new Set(['startup', 'resume']);
+const ENSURE_SCRIPT = path.join(__dirname, '..', 'lib', 'observability', 'ensure.js');
+const LAUNCH_STAMP = 'ensure-launch.stamp';
+// A launch child normally finishes in well under a second; one still holding the stamp after a
+// minute is treated as dead and its stamp is taken over.
+const LAUNCH_STAMP_STALE_MS = 60_000;
+const ENSURE_NOTICE = 'ensure-notice.json';
+const DEFERRED_ENV = 'OBSERVABILITY_HOOK_DEFERRED';
+// Only what buildObservation reads crosses into the deferred child.
+const DEFERRED_KEYS = [
+  'hook_event_name', 'session_id', 'cwd', 'permission_mode', 'effort', 'reason', 'end_reason',
+  'stop_reason', 'prompt_id', 'promptId', 'agent_id', 'parent_agent_id', 'tool_use_id', 'task_id',
+];
 
 const EVENT_MAP = Object.freeze({
   SessionStart: 'hook.session_start',
@@ -265,13 +285,154 @@ function readStdin() {
   });
 }
 
+// Start a node child that outlives this hook: its own process group, no stdio, unreferenced, so
+// it can never write to the session's stdout or hold the hook open. Fails closed to `false`.
+function spawnDetached(args, env, options = {}) {
+  try {
+    const child = (options.spawn || require('node:child_process').spawn)(process.execPath, ['--no-warnings', ...args], {
+      detached: true,
+      env,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    if (typeof child.on === 'function') child.on('error', () => {});
+    if (typeof child.unref === 'function') child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Single flight for the ensure launch: the stamp is created exclusively, so of several sessions
+// starting together exactly one spawns the launch child. The child removes the stamp when done
+// (only if the nonce still matches); a stamp older than LAUNCH_STAMP_STALE_MS belongs to a dead
+// child and is taken over. Two takers racing over one stale stamp can both win, which costs a
+// second launch child and nothing more: ensure's own lock admits only one of them.
+function claimLaunchStamp(dataDir, options = {}) {
+  const stampPath = path.join(dataDir, LAUNCH_STAMP);
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const now = options.now ?? Date.now();
+  const create = () => fs.writeFileSync(stampPath, `${JSON.stringify({ pid: process.pid, nonce, at: now })}\n`, {
+    encoding: 'utf8', flag: 'wx', mode: 0o600,
+  });
+  try {
+    create();
+    return { stampPath, nonce };
+  } catch (error) {
+    if (!error || error.code !== 'EEXIST') return null;
+  }
+  try {
+    if (now - fs.statSync(stampPath).mtimeMs < LAUNCH_STAMP_STALE_MS) return null;
+    fs.rmSync(stampPath, { force: true });
+    create();
+    return { stampPath, nonce };
+  } catch {
+    return null;
+  }
+}
+
+// Hand the observer ensure to a detached `ensure.js --background` child. It produces no session
+// context, so nothing about it is worth the session waiting for: not its module load (~15 s under
+// the SQ-478 stall), not its port probe, not the observer start. Skipped outright when the user
+// never consented, which is the common case and costs one stat.
+function launchEnsureDetached(payload, options = {}) {
+  if (!payload || !ENSURE_SOURCES.has(payload.source)) return false;
+  const dataDir = options.dataDir || defaultDataDir();
+  if (!fs.existsSync(path.join(dataDir, 'observability.json'))) return false;
+  const claim = claimLaunchStamp(dataDir, options);
+  if (!claim) return false;
+  const launched = spawnDetached(
+    [options.ensureScript || ENSURE_SCRIPT, '--background', '--stamp', claim.stampPath, '--nonce', claim.nonce],
+    { ...process.env, OBSERVABILITY_HOME: dataDir },
+    options,
+  );
+  if (!launched) fs.rmSync(claim.stampPath, { force: true });
+  return launched;
+}
+
+// The detached ensure cannot reach the session that launched it, so a replacement notice it
+// raises is parked in the data dir and shown by the next SessionStart. Renaming it to a private
+// name first means two sessions starting together show it once, not twice.
+function takeEnsureNotice(dataDir) {
+  const noticePath = path.join(dataDir, ENSURE_NOTICE);
+  const taken = `${noticePath}.${process.pid}.taken`;
+  try {
+    fs.renameSync(noticePath, taken);
+  } catch {
+    return null;
+  }
+  try {
+    const notice = JSON.parse(fs.readFileSync(taken, 'utf8'));
+    return typeof notice?.message === 'string' && notice.message ? notice.message : null;
+  } catch {
+    return null;
+  } finally {
+    try { fs.rmSync(taken, { force: true }); } catch {}
+  }
+}
+
+function deferredPayload(payload) {
+  const picked = {};
+  for (const key of DEFERRED_KEYS) if (Object.hasOwn(payload, key)) picked[key] = payload[key];
+  return picked;
+}
+
+// SessionEnd returns at once and spools from a detached child. The observation keeps the time the
+// event fired, not the time the child ran. Every session end gets its own child and its own
+// O_APPEND line, so two sessions ending together both land; a replayed line dedupes on
+// source_event_id at drain.
+function deferObservation(payload, options = {}) {
+  const observedAt = (options.now instanceof Date ? options.now : new Date()).toISOString();
+  return spawnDetached([__filename, '--deferred'], {
+    ...process.env,
+    [DEFERRED_ENV]: JSON.stringify({ payload: deferredPayload(payload), observedAt }),
+  }, options);
+}
+
+function runDeferred() {
+  try {
+    const { payload, observedAt } = JSON.parse(process.env[DEFERRED_ENV] || '');
+    const observation = buildObservation(payload, new Date(observedAt));
+    if (observation) spool(process.env.OBSERVABILITY_HOOK_SPOOL || defaultSpoolPath(), observation);
+  } catch {
+    // Fail open, as the synchronous path does.
+  }
+}
+
+// One node process per event, replacing the separate `ensure.js --launch` hook. SessionStart
+// spools synchronously and hands the ensure to a detached child; SessionEnd hands everything to a
+// detached child; every other event spools here.
+function handle(payload, options = {}) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.hook_event_name === 'Stop' && payload.stop_hook_active === true) return null;
+  // A child that could not be started falls through to the synchronous spool below, so the
+  // session end is late rather than lost.
+  if (payload.hook_event_name === 'SessionEnd' && deferObservation(payload, options)) return null;
+  let output = null;
+  if (payload.hook_event_name === 'SessionStart') {
+    try {
+      const dataDir = options.dataDir || defaultDataDir();
+      launchEnsureDetached(payload, { ...options, dataDir });
+      const notice = takeEnsureNotice(dataDir);
+      if (notice) output = { systemMessage: notice };
+    } catch {
+      // Fail open: the spool below still records the start.
+    }
+  }
+  const observation = buildObservation(payload, options.now instanceof Date ? options.now : new Date());
+  if (observation) spool(process.env.OBSERVABILITY_HOOK_SPOOL || defaultSpoolPath(), observation);
+  return output;
+}
+
 async function main() {
+  if (process.argv.includes('--deferred')) {
+    runDeferred();
+    process.exit(0);
+  }
   try {
     const raw = await readStdin();
-    const payload = JSON.parse(raw);
-    if (payload.hook_event_name === 'Stop' && payload.stop_hook_active === true) return;
-    const observation = buildObservation(payload, new Date());
-    if (observation) spool(process.env.OBSERVABILITY_HOOK_SPOOL || defaultSpoolPath(), observation);
+    const output = handle(JSON.parse(raw));
+    if (output) process.stdout.write(JSON.stringify(output));
   } catch {
     // Fail open: observability must never block Claude work.
   }
@@ -280,4 +441,19 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { EVENT_MAP, buildObservation, defaultSpoolPath, projectMetadata, repositoryRoot, sendMessageRecipient, spool };
+module.exports = {
+  ENSURE_NOTICE,
+  EVENT_MAP,
+  LAUNCH_STAMP,
+  LAUNCH_STAMP_STALE_MS,
+  buildObservation,
+  claimLaunchStamp,
+  defaultSpoolPath,
+  handle,
+  launchEnsureDetached,
+  projectMetadata,
+  repositoryRoot,
+  sendMessageRecipient,
+  spool,
+  takeEnsureNotice,
+};
