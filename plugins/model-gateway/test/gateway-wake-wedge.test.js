@@ -201,6 +201,7 @@ test('isAuthedAsync reads auth status without blocking and bounds a hung check',
 
 test('getCodexReadiness awaits an asynchronous auth status', async () => {
   const readiness = await getCodexReadiness({
+    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
     binaryPresent: true,
     probeProxyModels: async () => true,
     authStatus: async () => true,
@@ -209,6 +210,7 @@ test('getCodexReadiness awaits an asynchronous auth status', async () => {
   });
   assert.equal(readiness.checks.codexAuth, true);
   const signedOut = await getCodexReadiness({
+    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
     binaryPresent: true,
     probeProxyModels: async () => true,
     authStatus: async () => false,

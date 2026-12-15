@@ -183,3 +183,157 @@ test('the wired-projects subcommand prints the same WARN list and starts nothing
   assert.equal(fs.readFileSync(registry, 'utf8'), registryBefore);
   assert.equal(fs.existsSync(path.join(state, 'bin')), false, 'wired-projects must not set anything up');
 });
+
+// ------------------------------------------------- US-9 codex account (SQ-489)
+//
+// Direct mode (the default): doctor shows the pinned Codex home and email and
+// whether the live auth.json is still that identity, and no longer reports the
+// proxy at all; `codex-account set|show` pin and show it; nothing pins by
+// itself. These run with CODEX_GATEWAY_CODEX_BACKEND unset (null deletes the
+// fixture's proxy pin) and an account-shaped config dir, ~/.iarx/claude.
+
+const WORK = { accountId: 'acct-work-1111', email: 'worker@example.test' };
+const PERSONAL = { accountId: 'acct-personal-2222', email: 'personal@example.test' };
+
+function jwt(payload) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${encode({ alg: 'none' })}.${encode(payload)}.sig`;
+}
+
+function writeLogin(codexHome, identity) {
+  const claim = { 'https://api.openai.com/auth': { chatgpt_account_id: identity.accountId } };
+  writeJson(path.join(codexHome, 'auth.json'), {
+    auth_mode: 'chatgpt',
+    tokens: {
+      id_token: jwt({ email: identity.email, ...claim }),
+      access_token: jwt({ exp: Math.floor(Date.now() / 1000) + 3600, ...claim }),
+      refresh_token: 'rt-1',
+      account_id: identity.accountId,
+    },
+  });
+}
+
+function accountTree(t) {
+  const base = fixture(t);
+  const configDir = path.join(base.home, '.iarx', 'claude');
+  fs.mkdirSync(configDir, { recursive: true });
+  const state = path.join(configDir, 'model-gateway');
+  return { ...base, configDir, state, pinFile: path.join(state, 'codex-account.json'), workHome: path.join(base.home, '.iarx', 'codex') };
+}
+
+function spawnDirect(tree, args) {
+  const { ANTHROPIC_BASE_URL, ...environment } = process.env;
+  const result = spawnGatewayProcessSync(process.execPath, args, {
+    cwd: tree.project,
+    encoding: 'utf8',
+    timeout: 20000,
+    isolatedOverrides: {
+      CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9', CODEX_GATEWAY_PROXY_PORT: '9',
+      CLAUDE_CONFIG_DIR: tree.configDir,
+      CODEX_GATEWAY_CODEX_BACKEND: null,
+    },
+    env: { ...environment, HOME: tree.home, USERPROFILE: tree.home },
+  });
+  assert.ifError(result.error);
+  return { code: result.status, output: result.stdout + result.stderr };
+}
+
+test('direct-mode doctor shows the pinned Codex home and email, verifies the live login, and does not report the proxy', (t) => {
+  const tree = accountTree(t);
+  writeLogin(tree.workHome, WORK);
+  writeJson(tree.pinFile, { codexHome: tree.workHome, ...WORK });
+
+  const { output } = spawnDirect(tree, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor()`]);
+
+  assert.match(output, /codex backend: direct/);
+  assert.ok(output.includes(`codex account: pinned to ${WORK.email} (account ${WORK.accountId}), Codex home ${tree.workHome}`), output);
+  assert.ok(output.includes(`codex login: ${path.join(tree.workHome, 'auth.json')} is the pinned identity (${WORK.email})`), output);
+  assert.doesNotMatch(output, /proxy \(claude-code-proxy\) on/, 'proxy health is not reported in direct mode');
+  assert.doesNotMatch(output, /^binary: /m);
+  assert.doesNotMatch(output, /proxy-down/);
+  assert.match(output, /Codex readiness: shim-down/, 'with the account fine, only the stopped shim blocks Codex');
+});
+
+test('direct-mode doctor refuses a live login that is another account, naming both', (t) => {
+  const tree = accountTree(t);
+  writeLogin(tree.workHome, PERSONAL);
+  writeJson(tree.pinFile, { codexHome: tree.workHome, ...WORK });
+
+  const { output } = spawnDirect(tree, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor()`]);
+
+  assert.ok(output.includes(`codex account: pinned to ${WORK.email}`), output);
+  assert.match(output, /codex login: REFUSED \(identity-mismatch\): .*personal@example\.test.*worker@example\.test.*Refusing to use another account's login/);
+  assert.match(output, /Codex readiness: identity-mismatch/);
+});
+
+test('direct-mode doctor on an unpinned tree prints this tree\'s exact pin command and pins nothing', (t) => {
+  const tree = accountTree(t);
+  writeLogin(tree.workHome, WORK);
+
+  const { output } = spawnDirect(tree, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor()`]);
+
+  assert.match(output, /codex account: NOT PINNED: No Codex account is pinned for this tree/);
+  assert.ok(output.includes(`codex-account set --codex-home ${tree.workHome}`), `the iarx tree suggests ~/.iarx/codex:\n${output}`);
+  assert.match(output, /Codex readiness: unpinned/);
+  assert.equal(fs.existsSync(tree.pinFile), false, 'doctor never pins automatically');
+});
+
+test('codex-account set pins a dedicated Codex home, show reports it, and ~/.codex is refused', (t) => {
+  const tree = accountTree(t);
+  const bare = path.join(tree.home, '.codex');
+  writeLogin(bare, WORK);
+  writeLogin(tree.workHome, WORK);
+
+  const refused = spawnDirect(tree, [CLI, 'codex-account', 'set', '--codex-home', bare]);
+  assert.notEqual(refused.code, 0, refused.output);
+  assert.match(refused.output, /codex-account set refused: .*is the default ~\/\.codex/);
+  assert.equal(fs.existsSync(tree.pinFile), false);
+
+  const missing = spawnDirect(tree, [CLI, 'codex-account', 'set']);
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.output, /needs --codex-home <dir>/);
+
+  const pinned = spawnDirect(tree, [CLI, 'codex-account', 'set', '--codex-home', tree.workHome]);
+  assert.equal(pinned.code, 0, pinned.output);
+  assert.ok(pinned.output.includes(`codex account pinned for this tree: ${WORK.email} (account ${WORK.accountId}), Codex home ${tree.workHome}`), pinned.output);
+  assert.deepEqual(JSON.parse(fs.readFileSync(tree.pinFile, 'utf8')), { codexHome: tree.workHome, ...WORK });
+
+  const shown = spawnDirect(tree, [CLI, 'codex-account', 'show']);
+  assert.equal(shown.code, 0, shown.output);
+  assert.ok(shown.output.includes(`codex account: ${WORK.email} (account ${WORK.accountId})`), shown.output);
+  assert.ok(shown.output.includes(`codex home: ${tree.workHome}`), shown.output);
+  assert.match(shown.output, /live login: matches the pin/);
+
+  writeLogin(tree.workHome, PERSONAL);
+  const drifted = spawnDirect(tree, [CLI, 'codex-account', 'show']);
+  assert.notEqual(drifted.code, 0);
+  assert.match(drifted.output, /live login: REFUSED \(identity-mismatch\)/);
+});
+
+test('setup\'s direct-mode guidance names this tree\'s Codex home and pin command, and says nothing pins by itself', () => {
+  const { directSetupAccountLines } = require(COMMANDS);
+  const lines = directSetupAccountLines(
+    { ok: false, state: 'unpinned', message: 'No Codex account is pinned for this tree.' },
+    { setCommand: 'node "/x/bin/model-gateway.js" codex-account set --codex-home /home/u/.iarx/codex', suggested: '/home/u/.iarx/codex' },
+  ).join('\n');
+  assert.match(lines, /CODEX_HOME=\/home\/u\/\.iarx\/codex codex login/);
+  assert.match(lines, /codex-account set --codex-home \/home\/u\/\.iarx\/codex/);
+  assert.match(lines, /never pins an account by itself and never uses ~\/\.codex/);
+});
+
+test('the suggested Codex home follows the tree\'s physical config dir', (t) => {
+  const { suggestedCodexHome } = require('../lib/runtime.js');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-tree-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(path.join(home, '.iarx', 'claude'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.claude-poindexter'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.poindexter'), { recursive: true });
+  fs.symlinkSync(path.join(home, '.iarx', 'claude'), path.join(home, '.claude'));
+  fs.symlinkSync(path.join(home, '.claude-poindexter'), path.join(home, '.poindexter', 'claude'));
+  fs.mkdirSync(path.join(home, 'plain'), { recursive: true });
+
+  assert.equal(suggestedCodexHome({ configDir: path.join(home, '.claude'), homedir: home }), path.join(home, '.iarx', 'codex'), 'the iarx tree behind ~/.claude');
+  assert.equal(suggestedCodexHome({ configDir: path.join(home, '.poindexter', 'claude'), homedir: home }), path.join(home, '.poindexter', 'codex'), 'the poindexter tree, real at ~/.claude-poindexter');
+  assert.equal(suggestedCodexHome({ configDir: path.join(home, 'plain'), homedir: home }), null, 'no account in the path, no suggestion');
+});
