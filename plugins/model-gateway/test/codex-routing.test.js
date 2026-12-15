@@ -54,6 +54,20 @@ function codexTree(home, { login = PINNED, pin = PINNED } = {}) {
   return codexHome;
 }
 
+// A stand-in for this tree's claude-code-proxy binary whose `codex auth
+// status` answers like the real one (`Account: <id>`, exit 0), or
+// `Not authenticated` (exit 1) when `account` is null. Only that subcommand is
+// answered; the proxy's HTTP side is the stub on CODEX_GATEWAY_PROXY_PORT.
+function proxyBinary(home, account) {
+  const bin = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  const status = account
+    ? `process.stdout.write(${JSON.stringify(`Account: ${account}\nExpires: 2099-01-01T00:00:00.000Z (in 1s)\nStorage: ${home}/.config/claude-code-proxy/codex/auth.json\n`)});`
+    : "process.stdout.write('Not authenticated\\n'); process.exitCode = 1;";
+  fs.writeFileSync(bin, `#!${process.execPath}\nconst a = process.argv.slice(2).join(' ');\nif (a === 'codex auth status') { ${status} }\n`, { mode: 0o755 });
+  return bin;
+}
+
 // A stub upstream that records every request and answers with `respond`.
 async function stub(t, respond) {
   const calls = [];
@@ -99,7 +113,8 @@ async function shim(t, { backend = null, login, pin, prepare } = {}) {
   const home = environment.HOME;
   const codexHome = codexTree(home, { login, pin });
   if (prepare) prepare({ home, codexHome });
-  const { port } = await startGateway(t, 'serve-shim', environment);
+  // This suite arranges the pin and the proxy's login itself (SQ-501).
+  const { port } = await startGateway(t, 'serve-shim', environment, { proxyLogin: false });
   return { port, home, codexHome, ...stubs };
 }
 
@@ -171,8 +186,8 @@ test('direct is the default: a Codex request goes to the Codex backend with the 
   assert.match(health.codexReadiness.message, /worker@example\.test/);
 });
 
-test('CODEX_GATEWAY_CODEX_BACKEND=proxy keeps today\'s forward to claude-code-proxy', async (t) => {
-  const gateway = await shim(t, { backend: 'proxy' });
+test('CODEX_GATEWAY_CODEX_BACKEND=proxy forwards to claude-code-proxy when its login is the pinned account', async (t) => {
+  const gateway = await shim(t, { backend: 'proxy', prepare: ({ home }) => proxyBinary(home, PINNED.accountId) });
   const response = await request(gateway.port, 'POST', '/v1/messages', messages({ stream: false }));
 
   assert.equal(response.status, 200, response.body);
@@ -182,6 +197,47 @@ test('CODEX_GATEWAY_CODEX_BACKEND=proxy keeps today\'s forward to claude-code-pr
   assert.equal(gateway.anthropic.calls.length, 0);
   const health = JSON.parse((await request(gateway.port, 'GET', '/healthz')).body);
   assert.equal(health.codexBackend, 'proxy');
+});
+
+// SQ-501 finding 1: the proxy escape hatch used claude-code-proxy's own
+// (shared, personal) login whatever this tree was pinned to, or with no pin.
+function assertProxyRefused(gateway, response, pattern) {
+  assert.equal(response.status, 401, response.body);
+  const error = JSON.parse(response.body).error;
+  assert.equal(error.type, 'authentication_error');
+  assert.match(error.message, pattern);
+  assert.equal(error.message.includes(PINNED.accountId), false, `no account id in the refusal: ${error.message}`);
+  assert.equal(error.message.includes(OTHER.accountId), false, `no account id in the refusal: ${error.message}`);
+  assert.equal(gateway.proxy.calls.filter((call) => call.url.startsWith('/v1/messages')).length, 0, 'never forwarded to the proxy');
+  assert.equal(gateway.codexBackend.calls.length, 0, 'no direct-backend fallback');
+  assert.equal(gateway.anthropic.calls.length, 0, 'no Anthropic fallback');
+  return error;
+}
+
+test('the proxy backend refuses an unpinned tree even when the proxy holds a login', async (t) => {
+  const gateway = await shim(t, { backend: 'proxy', pin: null, prepare: ({ home }) => proxyBinary(home, OTHER.accountId) });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages({ stream: false }));
+  const error = assertProxyRefused(gateway, response, /CODEX_GATEWAY_CODEX_BACKEND=proxy needs this tree's pinned Codex account too\. No Codex account is pinned for this tree/);
+  assert.match(error.message, /codex-account set --codex-home/);
+});
+
+test('the proxy backend refuses when claude-code-proxy\'s login is another account than the pin', async (t) => {
+  const gateway = await shim(t, { backend: 'proxy', prepare: ({ home }) => proxyBinary(home, OTHER.accountId) });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages({ stream: false }));
+  const error = assertProxyRefused(gateway, response, /claude-code-proxy's stored ChatGPT login is a different account than this tree's pinned worker@example\.test/);
+  assert.match(error.message, /Unset CODEX_GATEWAY_CODEX_BACKEND/);
+});
+
+test('the proxy backend refuses with guidance when claude-code-proxy\'s login cannot be read', async (t) => {
+  for (const prepare of [
+    ({ home }) => proxyBinary(home, null),
+    () => {},
+  ]) {
+    const gateway = await shim(t, { backend: 'proxy', prepare });
+    const response = await request(gateway.port, 'POST', '/v1/messages', messages({ stream: false }));
+    const error = assertProxyRefused(gateway, response, /claude-code-proxy's stored ChatGPT login could not be read/);
+    assert.match(error.message, /sign claude-code-proxy in as worker@example\.test/);
+  }
 });
 
 test('an unpinned tree refuses Codex with the exact pin command, and falls back to nothing', async (t) => {
@@ -216,11 +272,13 @@ test('a login on disk that is not the pinned account is refused before Codex is 
   assert.equal(error.type, 'authentication_error');
   assert.match(error.message, /Refusing to use another account's login/);
   assert.ok(error.message.includes(OTHER.email) && error.message.includes(PINNED.email), 'names both identities');
+  assert.equal(error.message.includes(OTHER.accountId) || error.message.includes(PINNED.accountId), false, `emails only, no account ids: ${error.message}`);
   assert.equal(gateway.codexBackend.calls.length, 0);
   assert.equal(gateway.proxy.calls.filter((call) => call.url.startsWith('/v1/messages')).length, 0);
   assert.equal(gateway.anthropic.calls.length, 0);
   const health = JSON.parse((await request(gateway.port, 'GET', '/healthz')).body);
   assert.equal(health.codexReadiness.state, 'identity-mismatch');
+  assert.equal(JSON.stringify(health).includes(PINNED.accountId) || JSON.stringify(health).includes(OTHER.accountId), false, '/healthz carries no account id');
 });
 
 test('count_tokens for a Codex model is estimated locally and never forwarded', async (t) => {

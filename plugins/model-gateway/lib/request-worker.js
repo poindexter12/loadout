@@ -14,7 +14,7 @@ const { writeFileAtomically } = require('./atomic-file.js');
 const { createGatewayUsageEmitter, recordRequestBodyHighWater } = require('./usage-observability.js');
 const grokBackend = require('./grok-backend.js');
 const codexBackend = require('./codex-backend.js');
-const { CodexAccountError, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const { CodexAccountError, assertProxyLogin, parseProxyAuthStatus, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
 const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, probeFailureReason, probeSucceeded, proxyModelsProbe } = require('./process-supervision.js');
 const { effectiveBaseUrl, wiredMode } = require('./settings-wiring.js');
@@ -106,6 +106,75 @@ function createAuthStatusCache({ check = isAuthedAsync, ttlMs = AUTH_STATUS_TTL_
 }
 const authStatusCache = createAuthStatusCache();
 
+// SQ-501: CODEX_GATEWAY_CODEX_BACKEND=proxy sends Codex requests through
+// claude-code-proxy's own ChatGPT login, which every tree on the machine
+// shares. Before a request is forwarded there, the proxy's login must be this
+// tree's pinned account. readProxyAccountId asks the proxy which account it
+// holds (`codex auth status`, async for the SQ-239 reason above) and resolves
+// the Account id, or null when the binary is missing, the status fails or
+// hangs, or the answer names no account.
+function readProxyAccountId({ timeout = 15000, spawnProcess = spawn, bin = PROXY_BIN } = {}) {
+  return new Promise((resolve) => {
+    let output = '';
+    let settled = false;
+    const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
+    let child;
+    try {
+      child = spawnProcess(bin, ['codex', 'auth', 'status'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch { return resolve(null); }
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(null); }, timeout);
+    child.stdout?.on('data', (chunk) => { output += chunk; });
+    child.stderr?.on('data', (chunk) => { output += chunk; });
+    child.once('error', () => finish(null));
+    child.once('close', (code) => finish(code === 0 ? parseProxyAuthStatus(output) : null));
+  });
+}
+
+// The proxy's account id, re-read at most once per ttlMs and never served
+// stale: past the TTL a request waits for a fresh answer (single flight), so a
+// `codex auth login` into another account is refused within ttlMs, not at the
+// next background refresh.
+const PROXY_IDENTITY_TTL_MS = 30000;
+function createProxyIdentityCache({ read = readProxyAccountId, ttlMs = PROXY_IDENTITY_TTL_MS, now = Date.now } = {}) {
+  let value = null;
+  let checkedAt = -Infinity;
+  let pending = null;
+  return {
+    accountId() {
+      if (now() - checkedAt < ttlMs) return Promise.resolve(value);
+      if (!pending) {
+        pending = Promise.resolve()
+          .then(() => read())
+          .then((result) => (typeof result === 'string' && result ? result : null), () => null)
+          .then((result) => { value = result; checkedAt = now(); return result; })
+          .finally(() => { pending = null; });
+      }
+      return pending;
+    },
+    invalidate() { checkedAt = -Infinity; },
+  };
+}
+
+// Resolves null when the proxy may serve this tree, or the refusal message.
+// The pin is required first (an unpinned tree has no identity to compare), then
+// the proxy's login must be that pinned account. No fallback either way.
+async function proxyCodexRefusal({ readAccount = () => readCodexAccount(), proxyAccountId } = {}) {
+  let account;
+  try {
+    account = readAccount();
+  } catch (error) {
+    const state = error instanceof CodexAccountError ? error.code : 'account-unavailable';
+    const pin = PIN_GUIDANCE_STATES.has(state) ? ` For this tree: \`${codexAccountSetCommand()}\`.` : '';
+    return `Codex dispatch refused: CODEX_GATEWAY_CODEX_BACKEND=proxy needs this tree's pinned Codex account too. ${error?.message || 'The pinned Codex account could not be read.'}${pin} No claude-code-proxy, direct-backend or Anthropic fallback was used.`;
+  }
+  try {
+    assertProxyLogin(account, await proxyAccountId());
+  } catch (error) {
+    return `Codex dispatch refused: ${error?.message || 'claude-code-proxy\'s login could not be checked.'} No direct-backend or Anthropic fallback was used.`;
+  }
+  return null;
+}
+
 const CODEX_READINESS_MESSAGES = {
   'binary-missing': () => `Codex dispatch refused: claude-code-proxy is missing. Run \`node "${__filename}" setup\`, then retry. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
   'auth-missing': () => `Codex dispatch refused: ChatGPT sign-in is required. Run \`node "${__filename}" login\`, finish browser OAuth, then run \`node "${__filename}" setup\` and retry. Credentials live in \`~/.config/claude-code-proxy/\`. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
@@ -166,10 +235,11 @@ function noteCodexRequestSuccess() {
 function codexAccountCheck({ verifyAccount = () => verifyCodexAccount() } = {}) {
   try {
     const account = verifyAccount();
-    return { ok: true, state: 'ready', codexHome: account.codexHome, email: account.email, accountId: account.accountId, message: null };
+    // No account id: this object is served by /healthz and printed by doctor (SQ-501).
+    return { ok: true, state: 'ready', codexHome: account.codexHome, email: account.email, message: null };
   } catch (error) {
     const state = error instanceof CodexAccountError && typeof error.code === 'string' && error.code ? error.code : 'account-unavailable';
-    return { ok: false, state, codexHome: null, email: null, accountId: null, message: error?.message || 'The pinned Codex account could not be read.' };
+    return { ok: false, state, codexHome: null, email: null, message: error?.message || 'The pinned Codex account could not be read.' };
   }
 }
 
@@ -1038,6 +1108,7 @@ function runWorker() {
   // Prime the proxy auth answer so the first /healthz does not wait on the
   // Keychain. Direct mode never asks the proxy binary anything.
   if (!directCodex) void authStatusCache.refresh();
+  const proxyIdentity = createProxyIdentityCache();
   let modelCache = {
     at: 0,
     // gatewayModel takes (id, backend); a bare .map(gatewayModel) would pass
@@ -1315,6 +1386,7 @@ function runWorker() {
     onWake: ({ gapMs }) => {
       const dropped = dropPooledSockets([httpAgent, httpsAgent, http.globalAgent, https.globalAgent, ...codexBackend.upstreamAgents()]);
       authStatusCache.invalidate();
+      proxyIdentity.invalidate();
       console.error(`${new Date().toISOString()} model-gateway: worker resumed after a ${Math.round(gapMs / 1000)}s gap (sleep or suspend); dropped ${dropped} pooled idle socket${dropped === 1 ? '' : 's'}`);
     },
   });
@@ -2254,10 +2326,21 @@ function runWorker() {
             const compactGuard = COMPACT_STREAM_GUARD && pathOnly === '/v1/messages' && isCompactionRequest(parsed)
               ? { attempts: 0, headWritten: false }
               : null;
-            // claude.ai credentials never leave this machine toward the proxy
-            return forward(req, res, `http://127.0.0.1:${PROXY_PORT}`,
-              forwardedBody, AUTH_HEADERS, true, !keepPlanTools, sessionId, advertisedModel, parsed.model, routeTelemetry,
-              usageCapture, 0, compactGuard);
+            // SQ-501: the proxy serves with its own login, so it is used only
+            // when this tree is pinned and that login is the pinned account.
+            return proxyCodexRefusal({ proxyAccountId: () => proxyIdentity.accountId() }).then((refusal) => {
+              if (refusal) {
+                if (usageCapture) res.once('finish', () => usageCapture.finish());
+                const body = JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: `model-gateway: ${refusal}` } });
+                routeTelemetry.finish(401, 'authentication_error');
+                res.writeHead(401, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+                return res.end(body);
+              }
+              // claude.ai credentials never leave this machine toward the proxy
+              return forward(req, res, `http://127.0.0.1:${PROXY_PORT}`,
+                forwardedBody, AUTH_HEADERS, true, !keepPlanTools, sessionId, advertisedModel, parsed.model, routeTelemetry,
+                usageCapture, 0, compactGuard);
+            });
         },
       },
       grok: {
@@ -2520,7 +2603,7 @@ function runWorker() {
 }
 
 module.exports = {
-  createAuthStatusCache, createHostsBypassResolver, createRequestRouteLogWriter, effectiveCodexSentryPolicy, gatewayModel, getCodexReadiness, isAuthedAsync, runWorker,
+  createAuthStatusCache, createHostsBypassResolver, createProxyIdentityCache, proxyCodexRefusal, readProxyAccountId, createRequestRouteLogWriter, effectiveCodexSentryPolicy, gatewayModel, getCodexReadiness, isAuthedAsync, runWorker,
   probeUnixSocketLive, reclaimStaleUnixSocket,
   codexRateLimitBody, codexRateLimitMessage, upstreamConnectErrorMessage,
   // Shared with lib/commands.js, which imports these instead of keeping copies (SQ-35).

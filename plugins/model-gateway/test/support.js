@@ -299,11 +299,14 @@ function gatewayTestEnvironment(t, overrides = {}, isolatedOverrides = {}) {
 }
 
 function spawnGatewayProcess(t, command, args, options = {}) {
-  const { env: overrides, isolatedOverrides, ...spawnOptions } = options;
+  // A shim or a bare worker is what forwards Codex requests (SQ-501 seeding).
+  const servesRequests = (args || []).some((arg) => arg === 'serve-shim' || arg === 'serve-worker' || /\.runWorker\(\)/.test(String(arg)));
+  const { env: overrides, isolatedOverrides, proxyLogin = servesRequests, ...spawnOptions } = options;
   const existingTestEnvironment = gatewayTestEnvironments.get(overrides);
   const environment = existingTestEnvironment
     ? applyIsolatedOverrides({ ...overrides }, isolatedOverrides)
     : gatewayTestEnvironment(t, overrides, isolatedOverrides);
+  if (proxyLogin && environment.CODEX_GATEWAY_CODEX_BACKEND === 'proxy') seedProxyLogin(environment);
   const child = spawn(command, args, { ...spawnOptions, env: environment });
   if (existingTestEnvironment?.ownsHome) gatewayFixtureProcesses.set(existingTestEnvironment.home, child);
   else {
@@ -324,11 +327,46 @@ function spawnGatewayProcessSync(command, args, options = {}) {
   }
 }
 
-function startGateway(t, command, environment, { cliPath = CLI, isolatedOverrides } = {}) {
+// SQ-501: on CODEX_GATEWAY_CODEX_BACKEND=proxy the worker forwards a Codex
+// request only when this tree is pinned and claude-code-proxy's own login
+// (`codex auth status` -> `Account: <id>`) is that pinned account. The proxy
+// suites above exercise the forward itself, so a proxy-mode shim gets a pin
+// and a stand-in binary whose status names the pinned account. Both are
+// written only when absent: a test that writes its own pin or binary (or
+// tests the refusals, test/codex-routing.test.js, which passes
+// { proxyLogin: false }) keeps what it wrote. The
+// stand-in answers nothing else (exit 1, no output), as close to a missing
+// binary as the identity check allows.
+const FIXTURE_PROXY_ACCOUNT = { accountId: 'acct-fixture-proxy', email: 'fixture-proxy@example.test' };
+
+function seedProxyLogin(environment, account = FIXTURE_PROXY_ACCOUNT) {
+  const state = path.join(environment.MODEL_GATEWAY_CLAUDE_HOME || environment.CLAUDE_CONFIG_DIR, 'model-gateway');
+  const pinFile = path.join(state, 'codex-account.json');
+  if (!fs.existsSync(pinFile)) {
+    fs.mkdirSync(state, { recursive: true });
+    fs.writeFileSync(pinFile, JSON.stringify({ codexHome: path.join(environment.HOME, '.fixture-proxy-codex'), ...account }));
+  }
+  const bin = path.join(state, 'bin', 'claude-code-proxy');
+  if (!fs.existsSync(bin)) {
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, [
+      `#!${process.execPath}`,
+      "if (process.argv.slice(2).join(' ') === 'codex auth status') {",
+      `  process.stdout.write(${JSON.stringify(`Account: ${account.accountId}\nStorage: fixture\n`)});`,
+      '} else {',
+      '  process.exitCode = 1;',
+      '}',
+      '',
+    ].join('\n'), { mode: 0o755 });
+  }
+}
+
+function startGateway(t, command, environment, { cliPath = CLI, isolatedOverrides, proxyLogin } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnGatewayProcess(t, process.execPath, [cliPath, command], {
       env: environment,
       isolatedOverrides,
+      ...(proxyLogin === undefined ? {} : { proxyLogin }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     child.fixtureShutdown = command === 'serve-shim';
@@ -390,4 +428,4 @@ async function startCountingProxy(t) {
   return { url: `http://127.0.0.1:${port}`, connectionCount: () => connectionCount, targets: () => [...targets] };
 }
 
-module.exports = { gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync, startCountingProxy, startGateway };
+module.exports = { FIXTURE_PROXY_ACCOUNT, gatewayTestEnvironment, seedProxyLogin, spawnGatewayProcess, spawnGatewayProcessSync, startCountingProxy, startGateway };

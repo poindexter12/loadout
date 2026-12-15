@@ -44,7 +44,7 @@ const {
   PROXY_BIN, REPO, MIN_PROXY_VERSION, REQUEST_ROUTE_LOG_PATH,
   codexAccountSetCommand, codexBackendMode, suggestedCodexHome,
 } = require('./runtime.js');
-const { CodexAccountError, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const { CodexAccountError, assertProxyLogin, parseProxyAuthStatus, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
@@ -773,7 +773,7 @@ async function setup({ enablement = gatewayPluginEnablement(), stillWired = proj
       for (const line of directSetupAccountLines(check)) log(line);
       return;
     }
-    log(`Codex account: ${check.email} (account ${check.accountId}), Codex home ${check.codexHome}`);
+    log(`Codex account: ${check.email}, Codex home ${check.codexHome}`);
   } else if (!isAuthed()) {
     log(`next: node "${CLI_PATH}" login   (ChatGPT browser sign-in), then setup again to wire Claude Code`);
     return;
@@ -1712,6 +1712,7 @@ async function doctor({
       log(`version: ${(v.stdout || v.stderr || '').trim()}`);
       log(`codex auth: ${readiness.checks.codexAuth ? 'authenticated' : 'MISSING'}`);
     }
+    for (const line of proxyAccountReportLines()) log(line);
   }
   try {
     grokBackend.readGrokAuth();
@@ -1843,7 +1844,7 @@ function codexAccountReportLines({ check, readPin = () => readCodexAccount(), se
   let pinError = null;
   try { pin = readPin(); } catch (error) { pinError = error; }
   if (pin) {
-    lines.push(`codex account: pinned to ${pin.email} (account ${pin.accountId}), Codex home ${pin.codexHome}`);
+    lines.push(`codex account: pinned to ${pin.email}, Codex home ${pin.codexHome}`);
   } else {
     lines.push(`codex account: NOT PINNED: ${pinError?.message || 'the pin could not be read'}`);
     lines.push(`codex account: pin this tree with \`${setCommand}\` (after \`CODEX_HOME=<that dir> codex login\` with the account this tree should use)`);
@@ -1852,6 +1853,34 @@ function codexAccountReportLines({ check, readPin = () => readCodexAccount(), se
     lines.push(`codex login: ${path.join(check.codexHome, 'auth.json')} is the pinned identity (${check.email})`);
   } else if (pin) {
     lines.push(`codex login: REFUSED (${check?.state || 'unavailable'}): ${check?.message || 'the login could not be checked'}`);
+  }
+  return lines;
+}
+
+// SQ-501: CODEX_GATEWAY_CODEX_BACKEND=proxy uses claude-code-proxy's own
+// login, so doctor shows the pin and whether the proxy's login is that pinned
+// account; the worker refuses every proxy request otherwise. Emails only.
+function proxyStatusAccountId() {
+  const r = spawnSync(PROXY_BIN, ['codex', 'auth', 'status'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+  return r.status === 0 ? parseProxyAuthStatus((r.stdout || '') + (r.stderr || '')) : null;
+}
+
+function proxyAccountReportLines({ readPin = () => readCodexAccount(), proxyAccountId = proxyStatusAccountId, setCommand = codexAccountSetCommand() } = {}) {
+  let pin;
+  try {
+    pin = readPin();
+  } catch (error) {
+    return [
+      `codex account: NOT PINNED: ${error?.message || 'the pin could not be read'}`,
+      `codex account: the proxy backend refuses Codex until this tree is pinned: \`${setCommand}\``,
+    ];
+  }
+  const lines = [`codex account: pinned to ${pin.email}, Codex home ${pin.codexHome}`];
+  try {
+    assertProxyLogin(pin, proxyAccountId());
+    lines.push(`proxy login: claude-code-proxy's login is the pinned account (${pin.email})`);
+  } catch (error) {
+    lines.push(`proxy login: REFUSED (${error instanceof CodexAccountError ? error.code : 'unavailable'}): ${error?.message || 'the proxy login could not be checked'}`);
   }
   return lines;
 }
@@ -1885,7 +1914,7 @@ async function codexAccountCommand({
     } catch (error) {
       return fail(`codex-account set refused: ${error.message}`);
     }
-    write(`codex account pinned for this tree: ${pinned.email} (account ${pinned.accountId}), Codex home ${path.resolve(codexHome)}`);
+    write(`codex account pinned for this tree: ${pinned.email}, Codex home ${path.resolve(codexHome)}`);
     write(`pin file: ${path.join(statePath, 'codex-account.json')}. Codex requests from this tree now use only that login; run \`node "${CLI_PATH}" ensure\` (or wait up to a minute) for the model list to refresh.`);
     return { pinned };
   }
@@ -1899,7 +1928,7 @@ async function codexAccountCommand({
       process.exitCode = 1;
       return { account: null };
     }
-    write(`codex account: ${account.email} (account ${account.accountId})`);
+    write(`codex account: ${account.email}`);
     write(`codex home: ${account.codexHome}`);
     try {
       verify(statePath);
@@ -2716,6 +2745,7 @@ module.exports = {
   getCodexReadiness,
   codexAccountCommand,
   codexAccountReportLines,
+  proxyAccountReportLines,
   directSetupAccountLines,
   writeCatalog,
   catalogReadiness,
