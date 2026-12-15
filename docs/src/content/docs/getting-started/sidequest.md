@@ -242,7 +242,7 @@ The issue is a rewrite, not a copy. Sidequest publishes an allow-list of two fie
 
 Mirroring obeys the same `--apply` rule as everything else. `sidequest audit` plans from board state alone, costs no extra GitHub call, and prints `would create issue for SQ-123 ...`. Only `sidequest audit --apply` creates anything. Review a dry run before you first enable the filter: every matching open ticket is mirrored on the next apply, so a broad filter on a long-running board files a lot of issues at once.
 
-SessionStart runs the audit in report-only mode with a short background budget. When it finds something, the session context contains one summary line such as `sidequest audit: 2 untracked issues. Run sidequest audit for detail.` It stays quiet when every count is zero and never blocks startup. A release cut with `--push` runs `sidequest audit --apply` after publishing its tag; `--dry-run` runs the report mode only. Audit failures are warnings and never roll back a release cut.
+SessionStart runs the audit in report-only mode with a short background budget. When it finds something, the session context contains one summary line such as `sidequest audit: 2 untracked issues. Run sidequest audit for detail.` It stays quiet when every count is zero and never blocks startup. A resumed or compacted session reuses a report less than ten minutes old instead of starting another audit. A release cut with `--push` runs `sidequest audit --apply` after publishing its tag; `--dry-run` runs the report mode only. Audit failures are warnings and never roll back a release cut.
 
 ## Split boards by account
 

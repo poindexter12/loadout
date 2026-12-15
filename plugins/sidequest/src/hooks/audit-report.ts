@@ -5,6 +5,10 @@ import { writeAuditHandoffReport } from './shared/audit-handoff.js';
 
 const { auditProject, auditSummary } = require('../lib/audit/report.js');
 
+// SQ-485: a report-only audit never blocks on model-gateway: its board open skips the routing seed refresh and
+// discovery spawns no synchronous probe (see deferGatewayProbes in shared/sqlite-budget.ts).
+Reflect.set(globalThis, Symbol.for('sidequest.defer-gateway-probes'), true);
+
 function argument(name: string): string {
   const index = process.argv.indexOf(name);
   return index >= 0 ? String(process.argv[index + 1] || '') : '';

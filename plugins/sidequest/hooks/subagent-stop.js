@@ -51,6 +51,10 @@ function failOpen(error) {
   process.exit(0);
 }
 installBudget(failOpen);
+deferGatewayProbes();
+function deferGatewayProbes() {
+  Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
+}
 
 // src/hooks/subagent-stop.ts
 var import_node_fs4 = __toESM(require("node:fs"));

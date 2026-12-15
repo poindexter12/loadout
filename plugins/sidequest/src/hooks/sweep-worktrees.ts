@@ -9,6 +9,13 @@ import { installSweepWorkerBudget, writeReport } from './shared/sweep-handoff.js
 
 // Before anything opens the board: a bounded lock budget instead of the server's 15s x 3.
 installSweepWorkerBudget();
+// SQ-485: the sweep never blocks on model-gateway: its board open skips the routing seed refresh and discovery
+// spawns no synchronous probe (see deferGatewayProbes in shared/sqlite-budget.ts). Set here, in the worker's own
+// entrypoint, and not inside installSweepWorkerBudget: that helper is exported and called in-process elsewhere, and
+// this flag is process-global, so setting it there leaked into its caller. A test process that called it then
+// opened its fixture board without the seed refresh, so it had no dispatch pins and the worker's agent sync wrote
+// nothing to report (the SQ-485 rework: session-start.test.ts "the sweep reports on the next start").
+Reflect.set(globalThis, Symbol.for('sidequest.defer-gateway-probes'), true);
 
 interface Store {
   sweepStaleClaims: (options: { source: string }) => unknown;

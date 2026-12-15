@@ -788,9 +788,11 @@ function writeAuditHandoffReport(cwd, report) {
   } catch (_) {
   }
 }
+var AUDIT_REPORT_FRESH_MS = 10 * 60 * 1e3;
 
 // src/hooks/audit-report.ts
 var { auditProject, auditSummary } = require_report();
+Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
 function argument(name) {
   const index = process.argv.indexOf(name);
   return index >= 0 ? String(process.argv[index + 1] || "") : "";
