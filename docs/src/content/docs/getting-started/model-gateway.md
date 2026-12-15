@@ -18,7 +18,7 @@ Reload the plugin, then start the Model Gateway skill:
 
 > Set up Model Gateway for me.
 
-The skill runs `setup` with project-local wiring, installs and starts the local gateway, checks your subscription login, and confirms the current project's `.claude/settings.local.json`. If setup asks for login, complete the browser sign-in, then let Claude run `setup` again to finish and confirm the project wiring.
+The skill runs `setup` with project-local wiring, installs and starts the local gateway, checks the Codex account pinned for this Claude Code config tree, and confirms the current project's `.claude/settings.local.json`. If setup says no Codex account is pinned, follow [Connect your Codex account](#connect-your-codex-account), then let Claude run `setup` again to finish and confirm the project wiring.
 
 After the wiring is confirmed, fully restart the Claude Code process for that same project. A plugin reload alone does not reload the picker cache or the settings in the new process. Select a gateway model only after that restart.
 
@@ -28,13 +28,47 @@ If a project already points `ANTHROPIC_BASE_URL` at something that is neither th
 
 You may need to complete a browser sign-in or restart Claude Code. Claude will ask only when either step is actually needed.
 
+## Connect your Codex account
+
+Codex models are served directly by the ChatGPT Codex backend (`https://chatgpt.com/backend-api/codex/responses`), using a Codex CLI login that you pin to each Claude Code config tree. claude-code-proxy is no longer part of setup, and there is no separate ChatGPT login for the gateway. Each tree pins exactly one Codex login, so a work tree and a personal tree never use each other's account.
+
+1. Log in with the Codex CLI into a dedicated Codex home for this tree. `setup`, `doctor` and the refusal message print the exact command for the tree you are in:
+
+   ```bash
+   CODEX_HOME=~/.<account>/codex codex login
+   ```
+
+   The suggestion follows where the config tree lives: a tree at `~/.<account>/claude` (or the older `~/.claude-<account>`) suggests `~/.<account>/codex`. The default `~/.claude` tree gets no suggestion, so choose a directory for it and use that.
+2. Pin that login to the tree:
+
+   ```bash
+   model-gateway codex-account set --codex-home ~/.<account>/codex
+   ```
+
+   It reads `<dir>/auth.json`, records the account id and email in `$CLAUDE_CONFIG_DIR/model-gateway/codex-account.json`, and prints them (`codex account pinned for this tree: <email> (account <id>), Codex home <dir>`). Check that this is the account you meant. Claude runs this through the skill. Nothing ever pins an account automatically.
+3. Let Claude run `setup` again. It prints `Codex account: <email> (account <id>), Codex home <dir>` and finishes the wiring.
+
+`~/.codex` is refused as a Codex home, including through a symlink. It is the directory any unconfigured Codex CLI writes to, so whatever login it holds cannot prove which account it is. Log in to a dedicated directory instead.
+
+The pin is the only authority for a tree's Codex login. The gateway does not read `CODEX_HOME` from its environment, `~/.codex`, or claude-code-proxy's login. Every time it loads or refreshes a token, it checks that `auth.json` is still the pinned account. If someone logs in as a different account in that directory, Codex requests are refused with HTTP 401, naming both identities. Until a tree is pinned, Codex requests are refused the same way with the setup command, no Codex rows are advertised, and nothing falls back to another login or to Anthropic. To recover, log in again with the pinned account (`CODEX_HOME=<dir> codex login`) or re-pin with `codex-account set`.
+
+`model-gateway codex-account show` prints the pinned account, its Codex home, and whether the live login still matches (`live login: matches the pin`). `doctor` prints the same as `codex account: pinned to <email> (account <id>), Codex home <dir>` and `codex login: <dir>/auth.json is the pinned identity (<email>)`, or `codex login: REFUSED (<state>): <reason>` when it does not match.
+
+### New Codex models
+
+The Codex rows come from the pinned login's `models_cache.json`, which the Codex CLI refreshes when it runs. When OpenAI ships a model, run `CODEX_HOME=<dir> codex` once with the pinned Codex home so the CLI fetches the new list. The gateway rereads the cache within a minute (or at once when Claude runs `ensure`). Then fully restart Claude Code so `/model` shows the new rows. If the cache lists no `gpt-*` models, readiness reports `models-cache-empty` with the same command.
+
+### Escape hatch: the proxy backend
+
+For one release, setting `CODEX_GATEWAY_CODEX_BACKEND=proxy` routes Codex through claude-code-proxy again, with its own ChatGPT login in `~/.config/claude-code-proxy/` (`setup` downloads the proxy and `login` signs it in). That login is shared by every config tree, which is why it is no longer the default. Set the variable in the environment Claude Code and the gateway commands run in, then restart the gateway (`stop`, then `setup`). Unset it to return to the direct backend. The proxy backend will be removed in a later release.
+
 ## Pick a model
 
 In Claude Code v2.1.129+, open `/model` and choose a row labeled `From gateway`. Claude Code only refetches gateway discovery
 with an API-key credential. Model Gateway writes its discovery cache for OAuth subscriptions, and
 new rows appear after a full Claude Code restart. `/reload-plugins` does not reload the picker cache.
 
-- `claude-gpt-*[1m]` uses your ChatGPT/Codex subscription. `MODEL_WINDOW_POLICY` in Model Gateway's runtime is the authority for every gateway picker row. GPT-5.6 Sol, Terra, Luna, and GPT-6 Astra are measured rows; other Codex proxy rows use its explicit unmeasured 920k default until measured.
+- `claude-gpt-*[1m]` uses the ChatGPT/Codex subscription pinned for this config tree. The rows are the models in that login's `models_cache.json`, each with a `-fast` variant, plus `-ultrafast` where Codex allows it. `MODEL_WINDOW_POLICY` in Model Gateway's runtime is the authority for every gateway picker row. GPT-5.6 Sol, Terra, Luna, and GPT-6 Astra are measured rows. Other Codex rows use the window `models_cache.json` records for them, or the policy's explicit unmeasured 920k default when it records none.
 - A `[1m]` alias gives Claude Code a 1M client window, but a lower explicit `autoCompactWindow` still wins. The optional `325000` setting is a cap, and with that cap the client compacts around `292000`. The alias is removed before forwarding to the backend and does not promise a 1M backend input limit. Use `/context` to inspect the selected model and effective cap.
 - `claude-grok-4.5[1m]` uses your Grok subscription and is advertised only while the Grok CLI is installed and signed in. Without that sign-in the row is withheld from `/model` rather than shown as a row whose every request fails. Sign in with `grok`, then restart Claude Code to pick the row up. Its measured backend window is 500k. The alias is removed before requests reach the backend.
 - `claude-gemini-*` routes to a local `antigravity-claude-proxy`, which speaks the Anthropic Messages API natively and signs in with a Google account — Model Gateway does not install or log into it for you. Install it from its project page, [antigravity-claude-proxy on GitHub](https://github.com/badrisnarayanan/antigravity-claude-proxy) (also published on npm), run it, and add an account with `antigravity-claude-proxy accounts add`. The rows are live-only: the gateway advertises whatever the proxy's `/v1/models` answers with, and while the proxy is down every Gemini row is withheld from `/model` rather than shown as a row whose every request fails. The gateway probes the proxy at `http://127.0.0.1:18766`; set `CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT` if yours listens elsewhere. With the proxy up, restart Claude Code to pick the rows up. `doctor`'s model-window table includes the live Gemini rows, and its readiness report has no local credential probe for Antigravity — the proxy checks the Google login per request.
@@ -46,7 +80,7 @@ Reasoning effort travels on the request body as `output_config.effort`. A reques
 
 ## Daily use
 
-There are no routine Model Gateway commands to remember. The shim supervisor checks the proxy's `/v1/models` endpoint while it runs and waits for three consecutive failures before recovering a still-bound proxy with bounded backoff. It leaves a healthy proxy alone. Startup, stop, supervisor replacement, drain, and worker restart leave a bound shim listener untouched unless its ownership is confirmed. If the PID or process inspection is unavailable, retry `ensure` or `stop` after inspection is available; do not kill an unidentified listener. Proxy recovery retries inconclusive ownership automatically after backoff. A confirmed foreign install is never stopped; manage it through its own install. Confirmed older cache siblings from the same marketplace can be replaced, while an older session leaves a newer shim running and asks you to reload plugins or restart Claude Code. Account-specific state and socket paths remain separate. Claude handles setup, updates, authentication checks, model discovery, and settings repair through the skill.
+There are no routine Model Gateway commands to remember. On the default direct backend the supervisor runs only the shim; claude-code-proxy is neither started nor watched. Only on the proxy escape hatch does the supervisor check the proxy's `/v1/models` endpoint, waiting for three consecutive failures before recovering a still-bound proxy with bounded backoff and leaving a healthy proxy alone. Startup, stop, supervisor replacement, drain, and worker restart leave a bound shim listener untouched unless its ownership is confirmed. If the PID or process inspection is unavailable, retry `ensure` or `stop` after inspection is available; do not kill an unidentified listener. Proxy recovery retries inconclusive ownership automatically after backoff. A confirmed foreign install is never stopped; manage it through its own install. Confirmed older cache siblings from the same marketplace can be replaced, while an older session leaves a newer shim running and asks you to reload plugins or restart Claude Code. Account-specific state and socket paths remain separate. Claude handles setup, updates, authentication checks, model discovery, and settings repair through the skill.
 
 Model Gateway's SessionStart hook does not hold up the session. It is one quick node process that hands the registry breadcrumb and `ensure --quiet` to a single detached background process, then returns. That background `ensure` still launches a missing supervisor outside any hook's process tree and still gives up waiting after 12 seconds, so it always exits on its own. While one session's `ensure` is still running, other sessions starting at the same time skip launching another.
 
@@ -74,9 +108,11 @@ If something breaks, describe the symptom:
 
 ## Troubleshooting model visibility
 
-If GPT-6 Astra is missing from `/model`, check the installed and serving claude-code-proxy version before diagnosing account access. Astra requires version 0.1.36 or newer. Version 0.1.35 does not include its backend allowlist, and the current `doctor` check can still report `PASS` when Astra is the missing row. Ask Claude to rerun `setup`, which fetches the latest GitHub release, then fully restart Claude Code. A `models.json` edit cannot add a backend that the proxy does not allow.
+If every Codex row is missing, ask Claude to run `doctor`. A `codex account: NOT PINNED` or `codex login: REFUSED` line means the tree has no usable Codex login: follow [Connect your Codex account](#connect-your-codex-account). If one model is missing, such as a newly released one, the pinned login's `models_cache.json` does not list it yet. Run `CODEX_HOME=<dir> codex` once with the pinned Codex home, then fully restart Claude Code. A `models.json` edit cannot add a Codex row.
 
-Authentication recovery has a different boundary. Complete `login` and let Claude run `setup` again; the refreshed credential can serve the already-running proxy, so a process restart is not required just for auth. Settings, discovery-cache, plugin, or model-row changes do require a full restart of the affected project process. `/reload-plugins` alone is not enough.
+On the proxy escape hatch only, GPT-6 Astra needs claude-code-proxy 0.1.36 or newer. Rerunning `setup` fetches the latest release.
+
+Authentication recovery has a different boundary. Log in again with the pinned account (`CODEX_HOME=<dir> codex login`). The gateway reads `auth.json` on every token load, so the next request uses the new login and no process restart is needed just for auth. Settings, discovery-cache, plugin, or model-row changes do require a full restart of the affected project process. `/reload-plugins` alone is not enough.
 
 ## Local gateway records
 
