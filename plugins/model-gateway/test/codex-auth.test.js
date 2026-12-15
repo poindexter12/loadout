@@ -184,6 +184,88 @@ test('identity mismatch on load refuses, naming both identities and never a toke
   await assert.rejects(codexAuth.codexAccessToken({ account: pinned(codexHome), now: NOW, request, homedir }), refusesWith('identity-mismatch', /personal@example\.test/));
 });
 
+// SQ-501 finding 2: after pinning, a removed, malformed or email-less id_token
+// was accepted while the account-id claims still matched. An unreadable email
+// is a mismatch on every load, the same as at pin time.
+test('after pinning, a missing, malformed or email-less id_token is an identity mismatch on every load', async (t) => {
+  const { homedir, state, codexHome } = sandbox(t);
+  writeAuth(codexHome, { exp: NOW + 3600_000 });
+  codexAuth.pinCodexAccount({ statePath: state, codexHome, homedir });
+  const { calls, request } = recordingRequest(() => assert.fail('no refresh may run'));
+  const variants = {
+    removed: (tokens) => { delete tokens.id_token; },
+    empty: (tokens) => { tokens.id_token = ''; },
+    malformed: (tokens) => { tokens.id_token = 'not-a-jwt'; },
+    'undecodable payload': (tokens) => { tokens.id_token = 'aGVhZGVy.%%%.sig'; },
+    'no email claim': (tokens) => { tokens.id_token = jwt({ 'https://api.openai.com/auth': { chatgpt_account_id: PINNED.accountId } }); },
+  };
+  for (const [name, mutate] of Object.entries(variants)) {
+    writeAuth(codexHome, { exp: NOW + 3600_000 });
+    const current = readAuthJson(codexHome);
+    mutate(current.tokens);
+    fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify(current));
+    assert.equal(current.tokens.account_id, PINNED.accountId, 'the account-id claims still match the pin');
+    await assert.rejects(
+      codexAuth.codexAccessToken({ account: codexAuth.readCodexAccount(state, { homedir }), now: NOW, request, homedir }),
+      refusesWith('identity-mismatch', /a login with no readable id_token email, but this tree is pinned to worker@example\.test/),
+      `id_token ${name} must refuse on load`,
+    );
+    assert.throws(() => codexAuth.verifyCodexAccount(state, { homedir }), refusesWith('identity-mismatch'), `verifyCodexAccount: id_token ${name}`);
+  }
+  assert.equal(calls.length, 0);
+});
+
+// SQ-501 finding 3: identity errors name emails only, never account ids.
+test('identity, refresh and proxy refusals name emails and never an account id', async (t) => {
+  const { homedir, codexHome } = sandbox(t);
+  const noIds = (error) => {
+    assert.equal(error.message.includes(PINNED.accountId), false, `no pinned account id: ${error.message}`);
+    assert.equal(error.message.includes(OTHER.accountId), false, `no observed account id: ${error.message}`);
+    assert.doesNotMatch(error.message, /\(account /);
+    return true;
+  };
+  const { request } = recordingRequest(() => assert.fail('no refresh may run'));
+
+  writeAuth(codexHome, { identity: OTHER, exp: NOW + 3600_000 });
+  await assert.rejects(codexAuth.codexAccessToken({ account: pinned(codexHome), now: NOW, request, homedir }),
+    (error) => refusesWith('identity-mismatch', /personal@example\.test.*worker@example\.test/)(error) && noIds(error));
+
+  // Same email, another ChatGPT account (e.g. a personal plan and a team seat
+  // under one address): told apart in words, not by printing the ids.
+  writeAuth(codexHome, { identity: { accountId: OTHER.accountId, email: PINNED.email }, exp: NOW + 3600_000 });
+  await assert.rejects(codexAuth.codexAccessToken({ account: pinned(codexHome), now: NOW, request, homedir }),
+    (error) => refusesWith('identity-mismatch', /the same email, but a different ChatGPT account/)(error) && noIds(error));
+
+  writeAuth(codexHome, { exp: NOW - 1000 });
+  const failing = recordingRequest(() => ({ status: 500, body: { error: 'server_error' } }));
+  await assert.rejects(codexAuth.codexAccessToken({ account: pinned(codexHome), now: NOW, request: failing.request, homedir }),
+    (error) => refusesWith('refresh-failed', /worker@example\.test/)(error) && noIds(error));
+
+  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), OTHER.accountId),
+    (error) => refusesWith('proxy-identity-mismatch', /worker@example\.test/)(error) && noIds(error));
+  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), null),
+    (error) => refusesWith('proxy-identity-unreadable', /worker@example\.test/)(error) && noIds(error));
+});
+
+// SQ-501 finding 1 (shared surface): claude-code-proxy's `codex auth status`
+// prints `Account: <id>`; that id must be the pinned account.
+test('claude-code-proxy auth status parsing and the proxy login check', (t) => {
+  const { codexHome } = sandbox(t);
+  const status = `Account: ${PINNED.accountId}\nExpires: 2026-12-15T00:00:00.000Z (in 3600s)\nStorage: /home/u/.config/claude-code-proxy/codex/auth.json\n`;
+  assert.equal(codexAuth.parseProxyAuthStatus(status), PINNED.accountId);
+  assert.equal(codexAuth.parseProxyAuthStatus('Not authenticated\n'), null);
+  assert.equal(codexAuth.parseProxyAuthStatus(''), null);
+  assert.equal(codexAuth.parseProxyAuthStatus(undefined), null);
+  assert.equal(codexAuth.parseProxyAuthStatus('Account:\n'), null, 'an empty Account line is unreadable');
+  assert.deepEqual(codexAuth.assertProxyLogin(pinned(codexHome), PINNED.accountId), pinned(codexHome));
+  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), OTHER.accountId),
+    refusesWith('proxy-identity-mismatch', /Unset CODEX_GATEWAY_CODEX_BACKEND/));
+  for (const unreadable of [null, undefined, '']) {
+    assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), unreadable),
+      refusesWith('proxy-identity-unreadable', /could not be read.*Refusing the proxy backend/));
+  }
+});
+
 test('refresh near expiry posts the refresh grant and writes auth.json atomically, preserving other fields', async (t) => {
   const { homedir, codexHome } = sandbox(t);
   writeAuth(codexHome, { exp: NOW + 60_000, extra: { custom_field: { keep: true } } });

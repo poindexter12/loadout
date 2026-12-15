@@ -132,8 +132,11 @@ function sameEmail(left, right) {
   return String(left).trim().toLowerCase() === String(right).trim().toLowerCase();
 }
 
-function describeIdentity(email, accountId) {
-  return `${email || 'unknown email'} (account ${accountId || 'unknown'})`;
+// User-facing identity: the email only. Account ids never appear in an error,
+// doctor line or log (SQ-501); two logins with the same email but different
+// ChatGPT accounts are told apart by saying so, not by printing the ids.
+function describeIdentity(email) {
+  return email || 'a login with no readable id_token email';
 }
 
 function loginGuidance(codexHome) {
@@ -151,19 +154,55 @@ function observedIdentity(tokens) {
   };
 }
 
+// A missing, malformed or email-less id_token is a mismatch on every load, the
+// same as at pin time (SQ-501): the email is part of the pinned identity, so a
+// login whose email cannot be read is not proven to be the pinned one.
 function assertIdentity(account, tokens) {
   const seen = observedIdentity(tokens);
   const accountMismatch = seen.accountId !== account.accountId
     || (seen.accessAccountId !== null && seen.accessAccountId !== account.accountId);
-  const emailMismatch = typeof tokens?.id_token === 'string' && tokens.id_token
-    && (seen.email === null || !sameEmail(seen.email, account.email));
+  const emailMismatch = seen.email === null || !sameEmail(seen.email, account.email);
   if (accountMismatch || emailMismatch) {
-    const seenAccount = seen.accountId !== account.accountId ? seen.accountId : seen.accessAccountId;
+    const sameEmailOtherAccount = !emailMismatch && accountMismatch ? ' (the same email, but a different ChatGPT account)' : '';
     throw new CodexAccountError(
       'identity-mismatch',
-      `Codex login at ${account.codexHome} is ${describeIdentity(seen.email, seenAccount)}, but this tree is pinned to ${describeIdentity(account.email, account.accountId)}. Refusing to use another account's login. ${loginGuidance(account.codexHome)}`,
+      `Codex login at ${account.codexHome} is ${describeIdentity(seen.email)}${sameEmailOtherAccount}, but this tree is pinned to ${describeIdentity(account.email)}. Refusing to use another account's login. ${loginGuidance(account.codexHome)}`,
     );
   }
+}
+
+// --- claude-code-proxy's login (CODEX_GATEWAY_CODEX_BACKEND=proxy) ---------
+//
+// The proxy keeps its own ChatGPT login (~/.config/claude-code-proxy or the
+// macOS Keychain), shared by every tree on the machine, so the escape hatch is
+// only safe when that login is this tree's pinned account. `claude-code-proxy
+// codex auth status` is the authority for which login the proxy serves with:
+// it prints `Account: <chatgpt account id>` (no email). An answer with no
+// Account line, a failed or hung status, or a missing binary is unreadable,
+// and unreadable refuses exactly like a mismatch: never fall back.
+function parseProxyAuthStatus(output) {
+  const match = /^\s*Account:\s*(\S+)\s*$/m.exec(typeof output === 'string' ? output : '');
+  return match ? match[1] : null;
+}
+
+function proxyGuidance(account) {
+  return `Unset CODEX_GATEWAY_CODEX_BACKEND to use the direct Codex backend with this tree's pinned login, or sign claude-code-proxy in as ${account.email} with \`model-gateway login\`.`;
+}
+
+function assertProxyLogin(account, proxyAccountId) {
+  if (typeof proxyAccountId !== 'string' || !proxyAccountId) {
+    throw new CodexAccountError(
+      'proxy-identity-unreadable',
+      `claude-code-proxy's stored ChatGPT login could not be read (\`claude-code-proxy codex auth status\` reported no account), so it cannot be checked against this tree's pinned ${describeIdentity(account.email)}. Refusing the proxy backend. ${proxyGuidance(account)}`,
+    );
+  }
+  if (proxyAccountId !== account.accountId) {
+    throw new CodexAccountError(
+      'proxy-identity-mismatch',
+      `claude-code-proxy's stored ChatGPT login is a different account than this tree's pinned ${describeIdentity(account.email)}. Refusing to send this tree's requests through another account's login. ${proxyGuidance(account)}`,
+    );
+  }
+  return account;
 }
 
 function readAuthFile(codexHome) {
@@ -282,7 +321,7 @@ function usableToken(account, current, now, skewMs) {
 function refreshFailed(account, detail) {
   return new CodexAccountError(
     'refresh-failed',
-    `Codex token refresh for ${describeIdentity(account.email, account.accountId)} failed (${detail}). ${loginGuidance(account.codexHome)}`,
+    `Codex token refresh for ${describeIdentity(account.email)} failed (${detail}). ${loginGuidance(account.codexHome)}`,
   );
 }
 
@@ -436,11 +475,13 @@ module.exports = {
   CODEX_TOKEN_ENDPOINT,
   CodexAccountError,
   accessTokenExpiresSoon,
+  assertProxyLogin,
   codexAccessToken,
   codexAccountPath,
   codexModelsFromCache,
   decodeJwtPayload,
   isDefaultCodexHome,
+  parseProxyAuthStatus,
   pinCodexAccount,
   readCodexAccount,
   refreshCodexAuth,

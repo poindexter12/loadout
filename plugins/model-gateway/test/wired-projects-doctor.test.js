@@ -246,7 +246,8 @@ test('direct-mode doctor shows the pinned Codex home and email, verifies the liv
   const { output } = spawnDirect(tree, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor()`]);
 
   assert.match(output, /codex backend: direct/);
-  assert.ok(output.includes(`codex account: pinned to ${WORK.email} (account ${WORK.accountId}), Codex home ${tree.workHome}`), output);
+  assert.ok(output.includes(`codex account: pinned to ${WORK.email}, Codex home ${tree.workHome}`), output);
+  assert.equal(output.includes(WORK.accountId), false, 'doctor names the email, never the account id');
   assert.ok(output.includes(`codex login: ${path.join(tree.workHome, 'auth.json')} is the pinned identity (${WORK.email})`), output);
   assert.doesNotMatch(output, /proxy \(claude-code-proxy\) on/, 'proxy health is not reported in direct mode');
   assert.doesNotMatch(output, /^binary: /m);
@@ -295,12 +296,14 @@ test('codex-account set pins a dedicated Codex home, show reports it, and ~/.cod
 
   const pinned = spawnDirect(tree, [CLI, 'codex-account', 'set', '--codex-home', tree.workHome]);
   assert.equal(pinned.code, 0, pinned.output);
-  assert.ok(pinned.output.includes(`codex account pinned for this tree: ${WORK.email} (account ${WORK.accountId}), Codex home ${tree.workHome}`), pinned.output);
+  assert.ok(pinned.output.includes(`codex account pinned for this tree: ${WORK.email}, Codex home ${tree.workHome}`), pinned.output);
+  assert.equal(pinned.output.includes(WORK.accountId), false, 'set names the email, never the account id');
   assert.deepEqual(JSON.parse(fs.readFileSync(tree.pinFile, 'utf8')), { codexHome: tree.workHome, ...WORK });
 
   const shown = spawnDirect(tree, [CLI, 'codex-account', 'show']);
   assert.equal(shown.code, 0, shown.output);
-  assert.ok(shown.output.includes(`codex account: ${WORK.email} (account ${WORK.accountId})`), shown.output);
+  assert.ok(shown.output.includes(`codex account: ${WORK.email}\n`), shown.output);
+  assert.equal(shown.output.includes(WORK.accountId), false, 'show names the email, never the account id');
   assert.ok(shown.output.includes(`codex home: ${tree.workHome}`), shown.output);
   assert.match(shown.output, /live login: matches the pin/);
 
@@ -308,6 +311,32 @@ test('codex-account set pins a dedicated Codex home, show reports it, and ~/.cod
   const drifted = spawnDirect(tree, [CLI, 'codex-account', 'show']);
   assert.notEqual(drifted.code, 0);
   assert.match(drifted.output, /live login: REFUSED \(identity-mismatch\)/);
+});
+
+// SQ-501: on the proxy escape hatch doctor shows the pin and whether
+// claude-code-proxy's login is that pinned account, by email only.
+test('proxy-backend doctor lines: pin, proxy login match or refusal, never an account id', () => {
+  const { proxyAccountReportLines } = require(COMMANDS);
+  const pin = { codexHome: '/accounts/work/codex', ...WORK };
+  const text = (options) => proxyAccountReportLines({ setCommand: 'SET-CMD', ...options }).join('\n');
+
+  const matching = text({ readPin: () => pin, proxyAccountId: () => WORK.accountId });
+  assert.match(matching, /codex account: pinned to worker@example\.test, Codex home \/accounts\/work\/codex/);
+  assert.match(matching, /proxy login: claude-code-proxy's login is the pinned account \(worker@example\.test\)/);
+
+  const foreign = text({ readPin: () => pin, proxyAccountId: () => PERSONAL.accountId });
+  assert.match(foreign, /proxy login: REFUSED \(proxy-identity-mismatch\): claude-code-proxy's stored ChatGPT login is a different account/);
+
+  const unreadable = text({ readPin: () => pin, proxyAccountId: () => null });
+  assert.match(unreadable, /proxy login: REFUSED \(proxy-identity-unreadable\)/);
+
+  const unpinned = text({ readPin: () => { throw new Error('No Codex account is pinned for this tree.'); }, proxyAccountId: () => assert.fail('no proxy check without a pin') });
+  assert.match(unpinned, /codex account: NOT PINNED: No Codex account is pinned/);
+  assert.match(unpinned, /the proxy backend refuses Codex until this tree is pinned: `SET-CMD`/);
+
+  for (const output of [matching, foreign, unreadable, unpinned]) {
+    assert.equal(output.includes(WORK.accountId) || output.includes(PERSONAL.accountId), false, output);
+  }
 });
 
 test('setup\'s direct-mode guidance names this tree\'s Codex home and pin command, and says nothing pins by itself', () => {
