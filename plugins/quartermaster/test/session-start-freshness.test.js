@@ -11,19 +11,26 @@ const {
   CACHE_MAX_AGE_MS,
   audit,
   boardMappings,
+  cachedSourceFreshness,
   createDebouncer,
   emitWarning,
   finding,
   findingText,
   gatewayFreshness,
+  gitHead,
   sourceFreshness,
   userActionNotice,
 } = require('../hooks/session-start-freshness.js');
 const {
   DOCTOR_TIMEOUT_MS,
+  GATEWAY_CHECK_TTL_MS,
   MAX_DIAGNOSTIC_LENGTH,
+  cachedGatewayCheck,
+  gatewayCacheKey,
+  gatewayCacheName,
   localGatewayCheck,
 } = require('../lib/gateway-health.js');
+const { entryFile, lockFile, readEntry, writeEntry } = require('../lib/probe-cache.js');
 
 const now = Date.parse('2026-07-17T12:00:00Z');
 
@@ -876,7 +883,7 @@ function fakeGatewayInstall(root, label, log) {
   return installPath;
 }
 
-function hookDoctorSpawns(t, installsFor) {
+function hookDoctorSpawns(t, installsFor, runs = 1) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'quartermaster-doctor-spawns-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const log = path.join(home, 'doctor-spawns.log');
@@ -885,12 +892,14 @@ function hookDoctorSpawns(t, installsFor) {
   const installs = installsFor({ home, install: (label) => fakeGatewayInstall(home, label, log) });
   fs.writeFileSync(path.join(plugins, 'installed_plugins.json'), JSON.stringify({ plugins: { 'model-gateway@loadout': installs } }));
   fs.writeFileSync(path.join(plugins, 'known_marketplaces.json'), '{}');
-  childProcess.execFileSync(process.execPath, [hookPath], {
-    encoding: 'utf8',
-    env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PLUGIN_ROOT: '' },
-    input: JSON.stringify({ cwd: home }),
-    timeout: 20_000,
-  });
+  for (let run = 0; run < runs; run += 1) {
+    childProcess.execFileSync(process.execPath, [hookPath], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude'), CLAUDE_PLUGIN_ROOT: '' },
+      input: JSON.stringify({ cwd: home }),
+      timeout: 20_000,
+    });
+  }
   return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
 }
 
@@ -1004,4 +1013,212 @@ test('SQ-2209: a project without a codebase map is not asked to install a mapper
     loadedVersion: '0.49.0',
     input: { cwd: project },
   }), null);
+});
+
+// SQ-481: the SessionStart hook reads its doctor and git probes through the probe cache. A fresh entry spawns
+// nothing, a stale entry is served while one detached child refreshes it, and a changed key runs live.
+function probeCacheDirectory(t) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'quartermaster-probe-cache-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function gatewayCacheFixture(t) {
+  const directory = probeCacheDirectory(t);
+  const installPath = path.join(directory, 'install');
+  fs.mkdirSync(path.join(installPath, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(installPath, 'bin', 'model-gateway.js'), '');
+  const checks = [];
+  const spawned = [];
+  const healthy = { state: 'healthy', available: true, proxyVersion: '9.9.9', auth: true, proxy: true, shim: true };
+  return {
+    directory: path.join(directory, 'cache'),
+    gateway: { installPath, version: '1.0.0' },
+    checks,
+    spawned,
+    healthy,
+    options(overrides = {}) {
+      return {
+        directory: path.join(directory, 'cache'),
+        check: (gateway) => { checks.push(gateway.installPath); return healthy; },
+        spawn: (command, args, spawnOptions) => { spawned.push({ command, args, spawnOptions }); return { unref() {} }; },
+        ...overrides,
+      };
+    },
+  };
+}
+
+test('SQ-481: the SessionStart hook spawns no doctor on a warm start', (t) => {
+  const spawns = hookDoctorSpawns(t, ({ home, install }) => [
+    { scope: 'project', projectPath: home, installPath: install('shared'), version: '1.0.0' },
+  ], 2);
+
+  assert.deepEqual(spawns, ['shared'], 'the cold start runs doctor once and the warm start runs none');
+});
+
+test('SQ-481: a fresh gateway cache hit spawns nothing', (t) => {
+  const cache = gatewayCacheFixture(t);
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options()), cache.healthy);
+  assert.equal(cache.checks.length, 1, 'the cold start runs doctor live');
+
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options()), cache.healthy);
+  assert.equal(cache.checks.length, 1, 'the warm start must not run doctor');
+  assert.deepEqual(cache.spawned, [], 'the warm start must not schedule a refresh');
+});
+
+test('SQ-481: a stale gateway entry is served at once and schedules exactly one detached refresh', (t) => {
+  const cache = gatewayCacheFixture(t);
+  const now = Date.now();
+  const cached = { ...cache.healthy, auth: false };
+  writeEntry(cache.directory, gatewayCacheName(cache.gateway), gatewayCacheKey(cache.gateway), cached, now - GATEWAY_CHECK_TTL_MS - 1);
+
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options({ now })), cached);
+  assert.equal(cache.checks.length, 0, 'a stale hit must not block on doctor');
+  assert.equal(cache.spawned.length, 1);
+  const [refresh] = cache.spawned;
+  assert.equal(refresh.command, process.execPath);
+  assert.match(refresh.args[0], /probe-cache\.js$/);
+  assert.deepEqual(
+    { detached: refresh.spawnOptions.detached, stdio: refresh.spawnOptions.stdio },
+    { detached: true, stdio: 'ignore' },
+  );
+
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options({ now })), cached);
+  assert.equal(cache.spawned.length, 1, 'single-flight: the lock holds off a second refresh');
+});
+
+test('SQ-481: a failed doctor answer is never fresh, so it is served and refreshed rather than pinned', (t) => {
+  const cache = gatewayCacheFixture(t);
+  const failed = { available: false, state: 'timeout', diagnostic: 'timed out after 3s' };
+  const options = cache.options({ check: (gateway) => { cache.checks.push(gateway.installPath); return failed; } });
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, options), failed);
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, options), failed);
+  assert.equal(cache.checks.length, 1);
+  assert.equal(cache.spawned.length, 1);
+});
+
+test('SQ-481: a doctor that answered "broken" is cached like a healthy answer, so a broken install stops re-running it', (t) => {
+  const cache = gatewayCacheFixture(t);
+  const broken = { available: false, state: 'doctor-exit', diagnostic: 'exited with status 1: binary: MISSING (run setup)' };
+  const options = cache.options({ check: (gateway) => { cache.checks.push(gateway.installPath); return broken; } });
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, options), broken);
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, options), broken);
+  assert.equal(cache.checks.length, 1);
+  assert.deepEqual(cache.spawned, [], 'a fresh broken answer schedules no refresh');
+});
+
+test('SQ-481: a new gateway install version is a miss and runs doctor live', (t) => {
+  const cache = gatewayCacheFixture(t);
+  cachedGatewayCheck(cache.gateway, cache.options());
+  cachedGatewayCheck({ ...cache.gateway, version: '1.1.0' }, cache.options());
+  assert.equal(cache.checks.length, 2);
+  assert.deepEqual(cache.spawned, []);
+});
+
+test('SQ-481: a missing gateway checker is decided live and never cached', (t) => {
+  const cache = gatewayCacheFixture(t);
+  fs.rmSync(path.join(cache.gateway.installPath, 'bin', 'model-gateway.js'));
+  const result = cachedGatewayCheck(cache.gateway, cache.options({ check: localGatewayCheck }));
+  assert.equal(result.state, 'missing-checker');
+  assert.equal(fs.existsSync(entryFile(cache.directory, gatewayCacheName(cache.gateway))), false);
+});
+
+test('SQ-481: the detached refresh child runs doctor, rewrites the entry, and releases its lock', async (t) => {
+  const cache = gatewayCacheFixture(t);
+  const log = path.join(cache.directory, '..', 'doctor.log');
+  const installPath = fakeGatewayInstall(path.join(cache.directory, '..'), 'real', log);
+  const gateway = { installPath, version: '1.0.0' };
+  const name = gatewayCacheName(gateway);
+  writeEntry(cache.directory, name, gatewayCacheKey(gateway), { state: 'timeout', available: false }, Date.now() - 1);
+
+  const served = cachedGatewayCheck(gateway, { directory: cache.directory });
+  assert.equal(served.state, 'timeout', 'the stale answer is what this start sees');
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && (readEntry(cache.directory, name)?.value?.state !== 'healthy' || fs.existsSync(lockFile(cache.directory, name)))) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(readEntry(cache.directory, name)?.value?.state, 'healthy');
+  assert.equal(readEntry(cache.directory, name)?.value?.proxyVersion, '0.2.0');
+  assert.equal(fs.existsSync(lockFile(cache.directory, name)), false);
+  assert.deepEqual(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean), ['real']);
+});
+
+function fakeCheckout(t, { packed = false } = {}) {
+  const repository = probeCacheDirectory(t);
+  const head = 'a'.repeat(40);
+  fs.mkdirSync(path.join(repository, '.git', 'refs', 'heads'), { recursive: true });
+  fs.writeFileSync(path.join(repository, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  if (packed) fs.writeFileSync(path.join(repository, '.git', 'packed-refs'), `# pack-refs with: peeled\n${head} refs/heads/main\n`);
+  else fs.writeFileSync(path.join(repository, '.git', 'refs', 'heads', 'main'), `${head}\n`);
+  return { repository, head, move(sha) { fs.writeFileSync(path.join(repository, '.git', 'refs', 'heads', 'main'), `${sha}\n`); } };
+}
+
+test('SQ-481: gitHead resolves loose, packed, and detached HEADs from files and refuses the rest', (t) => {
+  assert.equal(gitHead(fakeCheckout(t).repository), 'a'.repeat(40));
+  assert.equal(gitHead(fakeCheckout(t, { packed: true }).repository), 'a'.repeat(40));
+  const detached = fakeCheckout(t);
+  fs.writeFileSync(path.join(detached.repository, '.git', 'HEAD'), `${'b'.repeat(40)}\n`);
+  assert.equal(gitHead(detached.repository), 'b'.repeat(40));
+  const unborn = fakeCheckout(t);
+  fs.rmSync(path.join(unborn.repository, '.git', 'refs', 'heads', 'main'));
+  assert.equal(gitHead(unborn.repository), null);
+  assert.equal(gitHead(path.join(unborn.repository, 'missing')), null);
+});
+
+test('SQ-481: git freshness is cached per installed commit and checkout HEAD', (t) => {
+  const checkout = fakeCheckout(t);
+  const directory = path.join(probeCacheDirectory(t), 'cache');
+  const calls = [];
+  const runGit = (args) => { calls.push(args[2]); return { status: args[2] === 'merge-base' ? 0 : 1 }; };
+  const instance = { id: 'plugin@market', gitCommitSha: 'c'.repeat(40) };
+  const plugin = { name: 'plugin', source: './plugins/plugin' };
+  const entry = { installLocation: checkout.repository };
+
+  assert.equal(cachedSourceFreshness(instance, plugin, entry, { directory, runGit }), 'behind');
+  assert.equal(calls.length, 2, 'the cold start runs both git probes');
+  assert.equal(cachedSourceFreshness(instance, plugin, entry, { directory, runGit }), 'behind');
+  assert.equal(calls.length, 2, 'the warm start must not run git');
+
+  checkout.move('d'.repeat(40));
+  assert.equal(cachedSourceFreshness(instance, plugin, entry, { directory, runGit }), 'behind');
+  assert.equal(calls.length, 4, 'a moved HEAD is a miss and runs git live');
+});
+
+test('SQ-481: an errored git probe is not cached', (t) => {
+  const checkout = fakeCheckout(t);
+  const directory = path.join(probeCacheDirectory(t), 'cache');
+  let calls = 0;
+  const runGit = () => { calls += 1; return { status: null, error: Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' }) }; };
+  const instance = { id: 'plugin@market', gitCommitSha: 'c'.repeat(40) };
+  const plugin = { name: 'plugin', source: './plugins/plugin' };
+  const entry = { installLocation: checkout.repository };
+
+  assert.equal(cachedSourceFreshness(instance, plugin, entry, { directory, runGit }), 'unknown');
+  assert.equal(cachedSourceFreshness(instance, plugin, entry, { directory, runGit }), 'unknown');
+  assert.equal(calls, 2, 'each start retries git because a timeout proves nothing');
+});
+
+test('SQ-481: hook-mode audit caches doctor; the full /loadout-doctor audit keeps running it live', (t) => {
+  const root = probeCacheDirectory(t);
+  const log = path.join(root, 'doctor.log');
+  const installPath = fakeGatewayInstall(root, 'gw', log);
+  const stateDirectory = path.join(root, 'state');
+  const options = (projectOnly) => fixture({
+    currentProject: root,
+    projectOnly,
+    env: { CLAUDE_CONFIG_DIR: path.join(root, 'config'), QUARTERMASTER_STATE_DIR: stateDirectory },
+    registry: { plugins: { 'model-gateway@loadout': [{ scope: 'project', projectPath: root, installPath, version: '1.0.0' }] } },
+    manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
+    checkGateway: undefined,
+  });
+  const spawns = () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).length;
+
+  audit(options(false));
+  audit(options(false));
+  assert.equal(spawns(), 2, 'the full audit runs doctor live (once per install, SQ-472) on every call');
+  assert.equal(fs.existsSync(path.join(stateDirectory, 'probe-cache')), false, 'and never touches the probe cache');
+
+  audit(options(true));
+  audit(options(true));
+  assert.equal(spawns(), 3, 'hook mode runs doctor once, then serves the cache');
 });
