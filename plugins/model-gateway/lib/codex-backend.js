@@ -39,13 +39,16 @@
 // minted under one Codex account is foreign to every other one and is dropped
 // rather than replayed into it. The proxy's own format,
 //   ccp:codex:v1:<base64url(reasoning id)>:<encrypted_content>
-// (reasoning_signature.rs) is decoded too, so sessions that began on the proxy
-// keep their reasoning across the cutover; it names no account, so it is
-// accepted as is. Any other signature (Anthropic's own, a malformed or
-// oversized one) drops its thinking block: forwarding an unverifiable blob
-// gets 400 invalid_encrypted_content. If the backend still answers
-// invalid_encrypted_content (a proxy-era blob minted under another login),
-// forwardCodex retries once with every reasoning item removed.
+// (reasoning_signature.rs) names no account, and the proxy minted it under
+// ~/.config/claude-code-proxy's login whichever tree it served, so it is
+// dropped too: work/personal separation (US-9) means no ciphertext this tree's
+// pinned account did not mint ever reaches its endpoint, and SQ-477 showed a
+// turn works, and its cache holds, without the reasoning items. Any other
+// signature (Anthropic's own, an untagged, malformed or oversized one) drops
+// its thinking block the same way. Every reasoning item in a request is
+// therefore this account's own; if the backend still answers
+// invalid_encrypted_content, forwardCodex retries once with every reasoning
+// item removed, so the retry carries strictly less than the first attempt.
 //
 // Response. A 2xx stream is held, unwritten, until its first output item, so a
 // failure the backend reports before any output still gets a real HTTP status:
@@ -62,11 +65,14 @@ const http = require('node:http');
 const https = require('node:https');
 const { StringDecoder } = require('node:string_decoder');
 const codexAuth = require('./codex-auth.js');
+const { CODEX_ULTRAFAST_MODELS } = require('./runtime.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
 
 const CODEX_ENDPOINT = 'https://chatgpt.com/backend-api/codex/responses';
 const CODEX_ENDPOINT_ENV = 'CODEX_GATEWAY_CODEX_ENDPOINT';
-const ULTRAFAST_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6.1-sol']);
+// One list for the catalog's -ultrafast rows and this file's 400 refusal, so
+// the two cannot drift (runtime.js, from the proxy's model_allowlist.rs).
+const ULTRAFAST_MODELS = CODEX_ULTRAFAST_MODELS;
 const FULL_LANE_WEB_SEARCH_MODELS = Object.freeze({ 'gpt-5.6-luna': 'gpt-5.6-sol', 'gpt-6-luna': 'gpt-6-sol' });
 const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
 const SIGNATURE_PREFIX = 'mgw:codex:v1:';
@@ -153,10 +159,9 @@ function decodeReasoningSignature(signature, { accountId } = {}) {
     if (separator < 0 || rest.slice(0, separator) !== accountTag(accountId)) return null;
     rest = rest.slice(separator + 1);
     source = 'gateway';
-  } else if (signature.startsWith(PROXY_SIGNATURE_PREFIX)) {
-    rest = signature.slice(PROXY_SIGNATURE_PREFIX.length);
-    source = 'proxy';
   } else {
+    // Untagged material, the proxy's ccp:codex:v1 included: no account vouches
+    // for it, so it is never replayed (see the header).
     return null;
   }
   const separator = rest.indexOf(':');
@@ -1233,14 +1238,54 @@ async function forwardCodex(req, res, options = {}) {
     const allowRetry = !retried && requestBody.input.some((item) => item.type === 'reasoning');
     const outcome = await attempt(requestBody, allowRetry);
     if (!outcome?.retry) return;
-    // A reasoning blob this account cannot verify (a proxy-era signature minted
-    // under another login): replay the turn without any reasoning items.
+    // Codex could not verify one of this account's own reasoning blobs (every
+    // foreign or untagged one was dropped in translateRequest). Replay the turn
+    // without any reasoning items: the retry body is the first body minus
+    // material, never plus, so it cannot carry anything the first did not.
     retried = true;
     requestBody = { ...requestBody, input: requestBody.input.filter((item) => item.type !== 'reasoning') };
   }
 }
 
+// ---------------------------------------------------------------------------
+// count_tokens
+// ---------------------------------------------------------------------------
+
+// Codex has no count_tokens endpoint, and a Codex request must never reach
+// Anthropic, so the request worker answers /v1/messages/count_tokens for a Codex
+// model locally with this estimate. It is tokenizer-free and errs HIGH, because
+// Claude Code compacts on it and an underestimate overflows the window instead:
+// one token per COUNT_TOKENS_BYTES_PER_TOKEN UTF-8 bytes of the JSON the request
+// carries (system, messages, tools, tool_choice), against the ~4 characters per
+// token of typical English and code, with JSON quoting and escapes inflating
+// the byte count further. An image is not counted by its base64 text (a 1 MB
+// screenshot would read as ~350k tokens) but as COUNT_TOKENS_PER_IMAGE, above
+// the ~1,600 tokens a full-size image costs on Anthropic's own models.
+const COUNT_TOKENS_BYTES_PER_TOKEN = 3;
+const COUNT_TOKENS_PER_IMAGE = 2000;
+
+function estimateInputTokens(payload) {
+  let images = 0;
+  const counted = {
+    system: payload?.system ?? null,
+    messages: Array.isArray(payload?.messages) ? payload.messages : [],
+    tools: Array.isArray(payload?.tools) ? payload.tools : [],
+    tool_choice: payload?.tool_choice ?? null,
+  };
+  const text = JSON.stringify(counted, (key, value) => {
+    if (value && typeof value === 'object' && value.type === 'image') {
+      images += 1;
+      return { type: 'image' };
+    }
+    return value;
+  });
+  return Math.ceil(Buffer.byteLength(text) / COUNT_TOKENS_BYTES_PER_TOKEN) + images * COUNT_TOKENS_PER_IMAGE;
+}
+
 module.exports = {
+  COUNT_TOKENS_BYTES_PER_TOKEN,
+  COUNT_TOKENS_PER_IMAGE,
+  estimateInputTokens,
   CODEX_ENDPOINT,
   CODEX_ENDPOINT_ENV,
   PROXY_SIGNATURE_PREFIX,

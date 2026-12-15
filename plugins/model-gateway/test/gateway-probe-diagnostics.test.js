@@ -202,6 +202,7 @@ test('probeSucceeded and probeFailureReason read both the detail record and the 
 
 test('readiness tells an operator why /v1/models did not answer, not just that it did not', async () => {
   const readiness = await gateway.getCodexReadiness({
+    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
     binaryPresent: true,
     probeProxyModels: async () => ({ ok: false, reason: 'ECONNREFUSED: connect ECONNREFUSED 127.0.0.1:18765 before any response headers after 1ms' }),
     authStatus: () => true,
@@ -219,6 +220,7 @@ test('readiness tells an operator why /v1/models did not answer, not just that i
 
 test('readiness keeps working for a caller that injects a plain boolean probe', async () => {
   const down = await gateway.getCodexReadiness({
+    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
     binaryPresent: true, probeProxyModels: async () => false, authStatus: () => true, shimHealth: { ok: true },
   });
   assert.equal(down.state, 'proxy-down');
@@ -226,6 +228,7 @@ test('readiness keeps working for a caller that injects a plain boolean probe', 
   assert.match(down.message, /not answering on \/v1\/models\. The running shim supervisor/, 'no reason means no parenthetical');
 
   const up = await gateway.getCodexReadiness({
+    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
     binaryPresent: true, probeProxyModels: async () => true, authStatus: () => true, shimHealth: { ok: true, supervisorVersion: gateway.PLUGIN_VERSION },
   });
   assert.equal(up.checks.proxyModels, true);

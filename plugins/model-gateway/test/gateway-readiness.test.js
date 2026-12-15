@@ -239,3 +239,106 @@ test('upstream blocking only accepts explicit OpenAI evidence', () => {
   assert.equal(gateway.hasOpenAiRejectionEvidence(403, {}, 'forbidden'), false);
   assert.equal(gateway.hasOpenAiRejectionEvidence(500, { 'x-openai-request-id': 'req_1' }, ''), false);
 });
+
+// ---------------------------------------------------------------- US-9 direct mode
+//
+// SQ-489: with the direct Codex backend (the default), readiness never needs
+// claude-code-proxy. It checks the pinned account and its login on disk
+// (verifyCodexAccount), and a failure reports the CodexAccountError state with
+// the exact pin command instead of any proxy-down guidance.
+
+const { CodexAccountError } = require('../lib/codex-auth.js');
+const worker = require('../lib/request-worker.js');
+
+function proxyProbeSpy() {
+  const spy = { calls: 0 };
+  spy.probe = async () => { spy.calls += 1; return { ok: false, reason: 'ECONNREFUSED' }; };
+  spy.auth = () => { spy.calls += 1; return false; };
+  return spy;
+}
+
+const PINNED_ACCOUNT = { codexHome: '/accounts/work/codex', accountId: 'acct-work-1111', email: 'worker@example.test' };
+const refuse = (code, message) => () => { throw new CodexAccountError(code, message); };
+
+for (const [label, getCodexReadiness] of [['CLI', gateway.getCodexReadiness], ['worker', worker.getCodexReadiness]]) {
+  test(`direct-mode readiness (${label}) checks the pinned account, never the proxy`, async () => {
+    const spy = proxyProbeSpy();
+    const common = {
+      backend: 'direct',
+      binaryPresent: false,
+      probeProxyModels: spy.probe,
+      authStatus: spy.auth,
+      shimHealth: { ok: true, supervisorVersion: gateway.PLUGIN_VERSION },
+      foreignOwner: () => null,
+    };
+
+    const ready = await getCodexReadiness({ ...common, verifyAccount: () => PINNED_ACCOUNT });
+    assert.equal(ready.state, 'ready', ready.message);
+    assert.equal(ready.ready, true);
+    assert.equal(ready.checks.backend, 'direct');
+    assert.equal(ready.checks.codexAuth, true);
+    assert.equal(ready.checks.codexAccount.email, PINNED_ACCOUNT.email);
+    assert.equal(ready.checks.proxyModels, null);
+    assert.match(ready.message, /pinned Codex account \(worker@example\.test\)/);
+    assert.match(ready.message, /no claude-code-proxy involved/);
+
+    const unpinned = await getCodexReadiness({ ...common, verifyAccount: refuse('unpinned', 'No Codex account is pinned for this tree (x is missing), so Codex models are unavailable.') });
+    assert.equal(unpinned.ready, false);
+    assert.equal(unpinned.state, 'unpinned');
+    assert.match(unpinned.message, /^Codex dispatch refused: No Codex account is pinned/);
+    assert.match(unpinned.message, /For this tree: `node ".*model-gateway\.js" codex-account set --codex-home \S+`/);
+    assert.match(unpinned.message, /No claude-code-proxy or Anthropic fallback was used\./);
+    assert.doesNotMatch(unpinned.message, /not answering on \/v1\/models|ChatGPT sign-in is required/);
+
+    const mismatch = await getCodexReadiness({ ...common, verifyAccount: refuse('identity-mismatch', 'Codex login at /a is other@example.test (account acct-2), but this tree is pinned to worker@example.test (account acct-1). Refusing to use another account\'s login.') });
+    assert.equal(mismatch.state, 'identity-mismatch');
+    assert.match(mismatch.message, /Refusing to use another account's login/);
+    assert.doesNotMatch(mismatch.message, /codex-account set --codex-home \S+`\./, 'a login problem is fixed by logging in, so no pin command is prescribed');
+
+    const shimDown = await getCodexReadiness({ ...common, shimHealth: null, verifyAccount: () => PINNED_ACCOUNT });
+    assert.equal(shimDown.state, 'shim-down');
+
+    assert.equal(spy.calls, 0, 'neither the proxy /v1/models probe nor the proxy auth check ran');
+  });
+}
+
+test('direct-mode readiness ignores a proxy-era upstream-blocked marker it can never clear', async (t) => {
+  const environment = gatewayTestEnvironment(t);
+  const script = `
+    const gateway = require(${JSON.stringify(CLI)});
+    gateway.setUpstreamBlocked({ statusCode: 429, evidence: 'headers:x-openai-request-id' });
+    gateway.getCodexReadiness({
+      backend: 'direct',
+      shimHealth: { ok: true, supervisorVersion: gateway.PLUGIN_VERSION },
+      foreignOwner: () => null,
+      verifyAccount: () => (${JSON.stringify(PINNED_ACCOUNT)}),
+    }).then((readiness) => process.stdout.write(JSON.stringify(readiness)));
+  `;
+  const readiness = await new Promise((resolve, reject) => {
+    const child = spawnGatewayProcess(t, process.execPath, ['-e', script], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('exit', (code) => code === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(`exit ${code}: ${stderr}`)));
+  });
+  assert.equal(readiness.state, 'ready');
+  assert.equal(readiness.upstreamBlocked, null);
+});
+
+test('proxy-mode guidance says the proxy is only there because of the switch', async () => {
+  const down = await gateway.getCodexReadiness({
+    backend: 'proxy', binaryPresent: true, probeProxyModels: async () => false, authStatus: () => true, shimHealth: { ok: true },
+  });
+  assert.equal(down.state, 'proxy-down');
+  assert.equal(down.checks.backend, 'proxy');
+  assert.match(down.message, /CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy/);
+});
+
+test('the direct catalog carries providers.codex even when the tree advertises no Codex rows', () => {
+  const readiness = { ready: false, state: 'unpinned', message: 'Codex dispatch refused: No Codex account is pinned.' };
+  const catalog = gateway.buildCatalog([], readiness, { reportProviders: ['codex'] });
+  assert.deepEqual(catalog.models, []);
+  assert.deepEqual(catalog.providers.codex, { ready: false, state: 'unpinned', message: readiness.message });
+});

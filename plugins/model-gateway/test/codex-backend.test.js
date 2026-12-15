@@ -156,6 +156,22 @@ function forward(t, payload, upstream, extra = {}) {
   return codex.forwardCodex(null, res, options).then(() => ({ res, box }));
 }
 
+// The SQ-477 captures were taken through claude-code-proxy, so their replayed
+// thinking carries the proxy's untagged ccp:codex:v1 signature. The direct
+// backend drops untagged material (US-9 account separation); in a direct-mode
+// session the previous turn's signature is one this gateway minted for the
+// same account. Re-mint them that way, so the captured bodies still pin the
+// replay byte for byte.
+function remintProxySignatures(payload, accountId) {
+  return JSON.parse(JSON.stringify(payload), (key, value) => {
+    if (key !== 'signature' || typeof value !== 'string' || !value.startsWith(codex.PROXY_SIGNATURE_PREFIX)) return value;
+    const rest = value.slice(codex.PROXY_SIGNATURE_PREFIX.length);
+    const separator = rest.indexOf(':');
+    const id = Buffer.from(rest.slice(0, separator), 'base64url').toString('utf8');
+    return codex.encodeReasoningSignature({ id, encryptedContent: rest.slice(separator + 1) }, { accountId });
+  });
+}
+
 const SIMPLE = {
   model: 'claude-gpt-6-astra',
   stream: true,
@@ -171,7 +187,8 @@ const SIMPLE = {
 for (const [label, entry] of Object.entries(DRIVER.requests)) {
   test(`translateRequest reproduces the captured ${label} body byte for byte (${entry.capture})`, () => {
     const capture = readCapture(entry.capture);
-    const body = codex.translateRequest(entry.payload, entry.model, { sessionId: DRIVER.sessionId, accountId: DRIVER.accountId });
+    const payload = remintProxySignatures(entry.payload, DRIVER.accountId);
+    const body = codex.translateRequest(payload, entry.model, { sessionId: DRIVER.sessionId, accountId: DRIVER.accountId });
     assert.equal(JSON.stringify(body), JSON.stringify(capture.body));
   });
 }
@@ -221,13 +238,27 @@ test('forwardCodex refuses a disallowed -ultrafast with 400 before reading the l
 // Reasoning signatures
 // ---------------------------------------------------------------------------
 
-test('decodes claude-code-proxy ccp:codex:v1 signatures into replayable reasoning items', () => {
-  const decoded = codex.decodeReasoningSignature('ccp:codex:v1:cnNfY2FwXzg:ENC_CAP_8', { accountId: PINNED.accountId });
-  assert.deepEqual(decoded, { id: 'rs_cap_8', encryptedContent: 'ENC_CAP_8', source: 'proxy' });
+test('drops claude-code-proxy ccp:codex:v1 signatures: they name no account, so they are never replayed', () => {
+  // US-9 account separation: the proxy minted these under its own login for
+  // whichever tree it served, so no tree's pinned account vouches for them.
+  assert.equal(codex.decodeReasoningSignature('ccp:codex:v1:cnNfY2FwXzg:ENC_CAP_8', { accountId: PINNED.accountId }), null);
   const body = codex.translateRequest(DRIVER.requests['tool-turn-2'].payload, 'gpt-6-astra', { accountId: PINNED.accountId });
-  const kinds = body.input.map((item) => item.type);
-  assert.deepEqual(kinds.slice(-3), ['reasoning', 'function_call', 'function_call_output'], 'reasoning is replayed before its function_call');
-  assert.deepEqual(body.input.at(-3), { type: 'reasoning', id: 'rs_cap_8', summary: [], encrypted_content: 'ENC_CAP_8' });
+  assert.equal(body.input.some((item) => item.type === 'reasoning'), false);
+  assert.equal(JSON.stringify(body).includes('ENC_CAP_8'), false, 'proxy-era ciphertext never reaches the endpoint');
+  assert.deepEqual(body.input.map((item) => item.type).slice(-2), ['function_call', 'function_call_output'], 'the rest of the turn is kept');
+
+  const own = codex.translateRequest(remintProxySignatures(DRIVER.requests['tool-turn-2'].payload, PINNED.accountId), 'gpt-6-astra', { accountId: PINNED.accountId });
+  assert.deepEqual(own.input.map((item) => item.type).slice(-3), ['reasoning', 'function_call', 'function_call_output'], 'this account\'s own reasoning is replayed before its function_call');
+  assert.deepEqual(own.input.at(-3), { type: 'reasoning', id: 'rs_cap_8', summary: [], encrypted_content: 'ENC_CAP_8' });
+});
+
+test('the ultrafast allowlist is runtime.js CODEX_ULTRAFAST_MODELS, the one list the catalog uses too', () => {
+  const runtime = require('../lib/runtime.js');
+  assert.equal(codex.ULTRAFAST_MODELS, runtime.CODEX_ULTRAFAST_MODELS, 'the same array, not a copy that can drift');
+  for (const id of runtime.CODEX_ULTRAFAST_MODELS) {
+    assert.ok(runtime.codexTierVariants(id).includes(`${id}-ultrafast`));
+    assert.equal(codex.translateRequest(SIMPLE, `${id}-ultrafast`).service_tier, 'ultrafast');
+  }
 });
 
 test('drops thinking blocks whose signature is foreign, unknown, or malformed', () => {
@@ -568,7 +599,7 @@ test('forwardCodex retries once without reasoning when Codex cannot verify a rep
     { status: 400, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: { type: 'invalid_request_error', code: 'invalid_encrypted_content', message: 'The encrypted content could not be verified.' } }) },
     { body: readFixture('stream-reasoning-text-tool.sse') },
   );
-  const { res } = await forward(t, DRIVER.requests['tool-turn-2'].payload, upstream);
+  const { res } = await forward(t, remintProxySignatures(DRIVER.requests['tool-turn-2'].payload, PINNED.accountId), upstream);
   assert.equal(upstream.calls.length, 2);
   assert.equal(upstream.calls[0].body.input.some((item) => item.type === 'reasoning'), true);
   assert.equal(upstream.calls[1].body.input.some((item) => item.type === 'reasoning'), false);
@@ -580,6 +611,54 @@ test('forwardCodex retries once without reasoning when Codex cannot verify a rep
   const { res: refused } = await forward(t, SIMPLE, noReasoning);
   assert.equal(noReasoning.calls.length, 1, 'nothing to strip, so no retry');
   assert.equal(refused.statusCode, 400);
+});
+
+test('a signature tagged with another account id never leaves the gateway, on the first attempt or the retry', async (t) => {
+  // US-9 separation (SQ-489 requirement): a personal-account signature replayed
+  // into a work-tree session is stripped before the first request, and the
+  // invalid_encrypted_content retry only ever sends less than the first body.
+  const foreign = codex.encodeReasoningSignature({ id: 'rs_personal', encryptedContent: 'ENC_PERSONAL_ACCOUNT' }, { accountId: OTHER.accountId });
+  const own = codex.encodeReasoningSignature({ id: 'rs_work', encryptedContent: 'ENC_WORK_ACCOUNT' }, { accountId: PINNED.accountId });
+  const legacy = 'ccp:codex:v1:cnNfbGVnYWN5:ENC_PROXY_ERA';
+  const payload = {
+    model: 'claude-gpt-6-astra',
+    stream: true,
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'p', signature: foreign }, { type: 'thinking', thinking: 'l', signature: legacy }, { type: 'text', text: 'one' }] },
+      { role: 'user', content: 'again' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'w', signature: own }, { type: 'text', text: 'two' }] },
+      { role: 'user', content: 'and again' },
+    ],
+  };
+  const upstream = fakeUpstream(
+    { status: 400, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ error: { code: 'invalid_encrypted_content', message: 'bad' } }) },
+    { body: readFixture('stream-reasoning-text-tool.sse') },
+  );
+  const { res } = await forward(t, payload, upstream);
+  assert.equal(res.statusCode, 200);
+  assert.equal(upstream.calls.length, 2, 'own reasoning was present, so one retry ran');
+  for (const [index, call] of upstream.calls.entries()) {
+    const sent = JSON.stringify(call.body);
+    assert.equal(sent.includes('ENC_PERSONAL_ACCOUNT'), false, `attempt ${index + 1} carries no other-account ciphertext`);
+    assert.equal(sent.includes('rs_personal'), false, `attempt ${index + 1} carries no other-account reasoning id`);
+    assert.equal(sent.includes('ENC_PROXY_ERA'), false, `attempt ${index + 1} carries no untagged proxy-era ciphertext`);
+  }
+  assert.deepEqual(upstream.calls[0].body.input.filter((item) => item.type === 'reasoning').map((item) => item.id), ['rs_work']);
+  assert.equal(upstream.calls[1].body.input.some((item) => item.type === 'reasoning'), false);
+});
+
+test('estimateInputTokens errs high from UTF-8 bytes and counts an image flat, not by its base64', () => {
+  const text = 'x'.repeat(4000);
+  const estimate = codex.estimateInputTokens({ system: 'You are terse.', messages: [{ role: 'user', content: text }] });
+  assert.ok(estimate >= 4000 / codex.COUNT_TOKENS_BYTES_PER_TOKEN, 'at least one token per three bytes of text');
+  assert.ok(estimate > 4000 / 4, 'above the ~4 characters per token of real text');
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(1024 * 1024) } };
+  const withImage = codex.estimateInputTokens({ messages: [{ role: 'user', content: [image, { type: 'tool_result', tool_use_id: 'x', content: [image] }] }] });
+  assert.ok(withImage >= 2 * codex.COUNT_TOKENS_PER_IMAGE, 'each image, nested ones included, counts the flat estimate');
+  assert.ok(withImage < 2 * codex.COUNT_TOKENS_PER_IMAGE + 200, 'a 1 MB image is not counted as ~350k tokens of base64');
+  const tools = codex.estimateInputTokens({ messages: [], tools: [{ name: 'lookup', description: 'd'.repeat(3000), input_schema: { type: 'object' } }] });
+  assert.ok(tools >= 1000, 'tool definitions count');
 });
 
 test('forwardCodex assembles a non-streaming request into one message', async (t) => {

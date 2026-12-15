@@ -109,6 +109,31 @@ function codexBackendMode(env = process.env) {
 function codexTierVariants(id) {
   return [`${id}-fast`, ...(CODEX_ULTRAFAST_MODELS.includes(id) ? [`${id}-ultrafast`] : [])];
 }
+// The Codex home this account tree should pin, suggested from where the config
+// dir PHYSICALLY lives. agent-accounts lays each account out as
+// ~/.<account>/<tool>, and some trees keep the older ~/.claude-<account> as the
+// real directory with ~/.<account>/claude linking to it, so either physical
+// shape names the account and suggests ~/.<account>/codex (the iarx tree, real
+// at ~/.iarx/claude behind ~/.claude, suggests ~/.iarx/codex; the poindexter
+// tree suggests ~/.poindexter/codex). The path as given is the fallback when
+// the physical one names no account. Anything else gets no suggestion (null)
+// and the caller prints a <dir> placeholder. Only ever a suggestion for the
+// user to run: nothing pins it automatically, and ~/.codex is never suggested
+// (the pin refuses it).
+function accountFromConfigPath(home, dir) {
+  const relative = path.relative(home, dir);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  const parts = relative.split(path.sep);
+  if (parts.length === 2 && parts[1] === 'claude' && /^\.[A-Za-z0-9][A-Za-z0-9_-]*$/.test(parts[0])) return parts[0].slice(1);
+  const legacy = parts.length === 1 && parts[0].match(/^\.claude-([A-Za-z0-9][A-Za-z0-9_-]*)$/);
+  return legacy ? legacy[1] : null;
+}
+
+function suggestedCodexHome({ configDir = CLAUDE_CONFIG_DIR, homedir = os.homedir() } = {}) {
+  const account = accountFromConfigPath(physicalConfigDir(homedir), physicalConfigDir(configDir))
+    || accountFromConfigPath(path.resolve(homedir), path.resolve(configDir));
+  return account ? path.join(homedir, `.${account}`, 'codex') : null;
+}
 const LEGACY_CODEX_PREFIX = 'claude-codex-';
 const DISPATCH_MODEL_ID = 'claude-codex-auto';
 const GROK_ENDPOINT = process.env.CODEX_GATEWAY_GROK_ENDPOINT || grokBackend.GROK_ENDPOINT;
@@ -348,6 +373,11 @@ const CLAUDE_BIN = process.env.CODEX_GATEWAY_CLAUDE_BIN || 'claude';
 const LEGACY_ENV_BLOCK = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '950000' };
 const GATEWAY_MODELS_CACHE = path.join(CLAUDE_CONFIG_DIR, 'cache', 'gateway-models.json');
 const CLI_PATH = path.join(__dirname, '..', 'bin', 'model-gateway.js');
+// The exact pin command for this tree, for refusals and setup to print. The
+// Codex home is this tree's suggestion when it has one, else a placeholder.
+function codexAccountSetCommand({ cliPath = CLI_PATH, ...options } = {}) {
+  return `node "${cliPath}" codex-account set --codex-home ${suggestedCodexHome(options) || '<dir>'}`;
+}
 
 function gatewayDiscoveryModels(models) {
   if (!Array.isArray(models)) return [];
@@ -463,6 +493,7 @@ module.exports = {
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexBackendMode, codexTierVariants, registerCodexCacheWindows,
+  codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,
   readGatewayDiscoveryCache, resolveGatewayModelPolicy, resolveNewestInstalledCliPath,

@@ -212,6 +212,15 @@ function testSocketPath(home) {
   return path.join(home, 'gateway.sock');
 }
 
+// isolatedOverrides win over everything; a null value deletes the key.
+function applyIsolatedOverrides(environment, isolatedOverrides = {}) {
+  for (const [key, value] of Object.entries(isolatedOverrides || {})) {
+    if (value === null) delete environment[key];
+    else environment[key] = value;
+  }
+  return environment;
+}
+
 function createGatewayTestEnvironment(overrides = {}, isolatedOverrides = {}) {
   const suppliedHome = overrides.HOME || overrides.USERPROFILE;
   const home = suppliedHome && suppliedHome !== process.env.HOME && suppliedHome !== process.env.USERPROFILE
@@ -262,11 +271,20 @@ function createGatewayTestEnvironment(overrides = {}, isolatedOverrides = {}) {
     // an idle host pays nothing. A test that exercises the timeout refusal
     // itself lowers this again through isolatedOverrides.
     CODEX_GATEWAY_PROBE_TIMEOUT_MS: FIXTURE_PROBE_TIMEOUT_MS,
+    // US-9: production defaults to the direct Codex backend, but the suites
+    // that spawn a shim against a stub claude-code-proxy (upstream errors,
+    // compaction, context window, usage, telemetry, dispatch, tool handling)
+    // exercise the proxy forward, so fixtures pin the proxy backend. Direct-mode
+    // routing has its own suite, test/codex-routing.test.js, which opts in with
+    // isolatedOverrides { CODEX_GATEWAY_CODEX_BACKEND: null } (null deletes a
+    // key, so the shim sees the production default: unset). SQ-493 removes this
+    // pin together with the proxy.
+    CODEX_GATEWAY_CODEX_BACKEND: 'proxy',
   });
   for (const [key, value] of Object.entries(overrides)) {
     if (!isInheritedGatewayOverride(key, value)) environment[key] = value;
   }
-  for (const [key, value] of Object.entries(isolatedOverrides)) environment[key] = value;
+  applyIsolatedOverrides(environment, isolatedOverrides);
   return { environment, home, ownsHome };
 }
 
@@ -284,7 +302,7 @@ function spawnGatewayProcess(t, command, args, options = {}) {
   const { env: overrides, isolatedOverrides, ...spawnOptions } = options;
   const existingTestEnvironment = gatewayTestEnvironments.get(overrides);
   const environment = existingTestEnvironment
-    ? { ...overrides, ...isolatedOverrides }
+    ? applyIsolatedOverrides({ ...overrides }, isolatedOverrides)
     : gatewayTestEnvironment(t, overrides, isolatedOverrides);
   const child = spawn(command, args, { ...spawnOptions, env: environment });
   if (existingTestEnvironment?.ownsHome) gatewayFixtureProcesses.set(existingTestEnvironment.home, child);
