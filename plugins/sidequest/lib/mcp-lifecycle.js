@@ -98,6 +98,7 @@ function waveAssemblyAck(slug, result) {
     ...result.assembly ? { assembly: result.assembly } : {},
     ...result.invalidated ? { invalidated: result.invalidated } : {},
     ...result.conflicts ? { conflicts: result.conflicts } : {},
+    ...Array.isArray(result.conflictedPaths) ? { conflictedPaths: result.conflictedPaths } : {},
     ...omittedPendingOverlaps.length ? { omittedPendingOverlaps } : {},
     ...result.ok ? {
       deliveryRequired: true,
