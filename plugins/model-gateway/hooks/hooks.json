@@ -1,18 +1,13 @@
 {
-  "description": "model-gateway: keep the local Codex gateway (proxy + shim) alive so sessions routed through it never start against a dead port",
+  "description": "model-gateway: keep the local Codex gateway (proxy + shim) alive so sessions routed through it never start against a dead port. One SessionStart hook returns at once with the last recorded gateway status; the registry breadcrumb and ensure run in one detached child.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/registry-writer.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js\"",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/bin/model-gateway.js\" ensure --quiet",
-            "timeout": 30
           }
         ]
       }
