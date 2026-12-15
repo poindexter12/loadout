@@ -260,6 +260,19 @@ function medianOf(values) {
   return sorted.length % 2 ? sorted[middle] : Math.round((sorted[middle - 1] + sorted[middle]) / 2);
 }
 
+/** "10 s", "1.5 s": a budget as the person who set it in hooks.json wrote it. */
+function secondsLabel(ms) {
+  return `${Math.round(ms / 100) / 10} s`;
+}
+
+/**
+ * A timed-out hook's recorded duration is censored: Claude Code cancelled it at its budget and
+ * wrote the record a near-constant lag later (about 1.5 s on one tree, 0.5 s on another), so the
+ * number is budget plus lag and says nothing about how long the hook would have run. The output
+ * therefore states the budget each timeout hit, and keeps the remainder only as record lag, under a
+ * name nobody can read as runtime. A "median 10.2 s against a 10 s budget" line cannot be built
+ * from it.
+ */
 function hookTimeoutsOf(groups, total) {
   const hooks = [...groups.values()]
     .map((group) => ({
@@ -271,9 +284,11 @@ function hookTimeoutsOf(groups, total) {
       count: group.count,
       sessions: group.sessions.size,
       budgetsMs: [...group.budgets].sort((a, b) => a - b),
-      maxDurationMs: group.maxDurationMs,
-      medianDurationMs: medianOf(group.durations),
-      maxOverBudgetMs: group.maxOverBudgetMs,
+      hitBudget: group.budgets.size
+        ? `hit budget ${[...group.budgets].sort((a, b) => a - b).map(secondsLabel).join(', ')}`
+        : null,
+      medianRecordLagMs: medianOf(group.recordLags),
+      maxRecordLagMs: group.recordLags.reduce((max, lag) => (max === null || lag > max ? lag : max), null),
     }))
     .sort((a, b) => b.count - a.count)
     .slice(0, TOP_LIMIT);
@@ -298,8 +313,9 @@ function emptyTally() {
 /**
  * Single-pass aggregator over every streamed event. Everything it keeps is bounded: counters,
  * top-N maps, and a fixed number of clipped quotes, so the output stays safe to load into context
- * no matter how many transcripts were scanned. The one list that grows is each timed-out hook's
- * durations, one number per timeout, kept so the median is exact; only its summary is output.
+ * no matter how many transcripts were scanned. The lists that grow are each timed-out hook's record
+ * lags, one number per timeout, kept so the median is exact (only its summary is output), and the
+ * set of timeouts already counted, one short key per distinct timeout.
  *
  * `options.env` locates the installed plugin manifests that hook timeouts are attributed against.
  */
@@ -310,6 +326,11 @@ function createSignalCollector(options = {}) {
   let hookRegistrations = null;
   const hookAttributions = new Map();
   const hookTimeoutGroups = new Map();
+  // Resumed and forked transcripts replay their parent's hook attachments, with the original
+  // timestamp and a fresh uuid, and a resume can replay them again inside one file. Counting records
+  // multiplied timeouts about threefold, so a timeout is one (instant, hook, command), wherever and
+  // however often it was written.
+  const seenHookTimeouts = new Set();
   let hookTimeoutTotal = 0;
   const perSession = new Map();
   const corrections = [];
@@ -371,6 +392,12 @@ function createSignalCollector(options = {}) {
           bump(hookErrorsByHook, event.hookName, event.sessionId);
           return;
         case 'hook_timeout': {
+          // Without a timestamp nothing tells a replay from a second timeout, so it is counted.
+          if (event.timestampMs !== null) {
+            const identity = [event.timestampMs, event.hookEvent, event.hookName, event.command ?? ''].join('\u0000');
+            if (seenHookTimeouts.has(identity)) return;
+            seenHookTimeouts.add(identity);
+          }
           hookTimeoutTotal += 1;
           const lookup = [event.hookEvent, event.hookName, event.command, event.timeoutMs].join('\u0000');
           let owner = hookAttributions.get(lookup);
@@ -391,22 +418,16 @@ function createSignalCollector(options = {}) {
             count: 0,
             sessions: new Set(),
             budgets: new Set(),
-            durations: [],
-            maxDurationMs: null,
-            maxOverBudgetMs: null,
+            recordLags: [],
           };
           hookTimeoutGroups.set(key, group);
           group.count += 1;
           if (event.sessionId) group.sessions.add(event.sessionId);
           bump(group.hookNames, event.hookName, event.sessionId);
           if (Number.isFinite(event.timeoutMs)) group.budgets.add(event.timeoutMs);
-          if (Number.isFinite(event.durationMs)) {
-            group.durations.push(event.durationMs);
-            group.maxDurationMs = Math.max(group.maxDurationMs ?? event.durationMs, event.durationMs);
-            if (Number.isFinite(event.timeoutMs)) {
-              const over = event.durationMs - event.timeoutMs;
-              group.maxOverBudgetMs = Math.max(group.maxOverBudgetMs ?? over, over);
-            }
+          // Only the part past the budget is kept: the rest is the budget, not a measurement.
+          if (Number.isFinite(event.durationMs) && Number.isFinite(event.timeoutMs)) {
+            group.recordLags.push(event.durationMs - event.timeoutMs);
           }
           return;
         }
