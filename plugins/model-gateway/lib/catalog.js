@@ -23,12 +23,15 @@
 
 const crypto = require('node:crypto');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { CodexAccountError, codexModelsFromCache, verifyCodexAccount } = require('./codex-auth.js');
 const grokBackend = require('./grok-backend.js');
 const { codexBaseFromId } = require('./pins.js');
 const {
-  DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
-  codexContextWindow, gatewayAdvertisedWindow, gatewayClientModelId, resolveGatewayModelPolicy,
+  CODEX_FAMILY_RE, DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
+  codexBackendMode, codexContextWindow, codexTierVariants, gatewayAdvertisedWindow, gatewayClientModelId,
+  registerCodexCacheWindows, resolveGatewayModelPolicy,
 } = require('./runtime.js');
 
 const CATALOG_PATH = path.join(STATE, 'catalog.json');
@@ -192,7 +195,87 @@ function providerCatalogReadiness(provider, readiness) {
   return unavailableProviderReadiness(provider);
 }
 
-function buildCatalog(ids, readiness = null) {
+// ------------------------------------------------------------ direct Codex roster
+//
+// In direct mode (US-9) the Codex ids this tree advertises, on the shim's
+// /v1/models and so in catalog.json, are the models the tree's PINNED account
+// last fetched into its own models_cache.json: listed models in the server's
+// priority order, each followed by its tier variants (codexTierVariants: -fast
+// always, -ultrafast only where allowlisted, the same rule the direct backend
+// enforces). Hidden models (visibility "hide") are KEPT: "hide" only keeps a
+// model out of the Codex CLI's own picker, the backend still serves it, and the
+// board's route table pins slugs for some of them (codex-gpt-5-6-sol), so
+// dropping them would break routed slugs at cutover. Non-gpt ids stay out: the
+// router could not claim them back, and an advertised id the router misses
+// would be sent to api.anthropic.com.
+//
+// When the pin is missing or the login on disk is another account, the roster
+// is EMPTY and the readiness says why, with the CodexAccountError code as its
+// state. There is deliberately no fallback: not the proxy roster, not
+// models.json, not DEFAULT_MODELS. Rows from another source are rows this
+// tree's account did not vouch for.
+//
+// Proxy mode returns null: the caller keeps today's proxy-roster path.
+function codexCatalogRoster({
+  mode = codexBackendMode(),
+  statePath = STATE,
+  homedir = os.homedir(),
+  verifyAccount = verifyCodexAccount,
+  readModels = codexModelsFromCache,
+} = {}) {
+  if (mode === 'proxy') return null;
+  let account;
+  let models;
+  try {
+    account = verifyAccount(statePath, { homedir });
+    models = readModels({ codexHome: account.codexHome, homedir });
+  } catch (error) {
+    registerCodexCacheWindows([]);
+    const known = error instanceof CodexAccountError && typeof error.code === 'string' && error.code;
+    return {
+      mode,
+      ids: [],
+      models: [],
+      readiness: {
+        ready: false,
+        state: known ? error.code : 'unavailable',
+        message: error instanceof Error && error.message ? error.message : 'The pinned Codex account could not be read.',
+      },
+    };
+  }
+  const listed = (Array.isArray(models) ? models : [])
+    .filter((model) => typeof model?.id === 'string' && CODEX_FAMILY_RE.test(model.id));
+  registerCodexCacheWindows(listed);
+  if (!listed.length) {
+    const cachePath = path.join(account.codexHome, 'models_cache.json');
+    return {
+      mode,
+      ids: [],
+      models: [],
+      readiness: {
+        ready: false,
+        state: 'models-cache-empty',
+        message: `The pinned Codex account (${account.email}) has no listable gpt-* models in ${cachePath}. Run \`CODEX_HOME=${account.codexHome} codex\` once so the Codex CLI fetches its model list.`,
+      },
+    };
+  }
+  return {
+    mode,
+    ids: listed.flatMap((model) => [model.id, ...codexTierVariants(model.id)]),
+    models: listed,
+    readiness: {
+      ready: true,
+      state: 'ready',
+      message: `Codex models are listed from the pinned account's (${account.email}) models_cache.json; requests use that login only.`,
+    },
+  };
+}
+
+// `reportProviders` names providers whose readiness the catalog carries even
+// with no rows, so a direct-mode tree whose Codex account is unpinned or
+// mismatched still tells sidequest WHY Codex is absent (providers.codex with
+// ready false) instead of silently dropping the provider.
+function buildCatalog(ids, readiness = null, { reportProviders = [] } = {}) {
   const used = new Set();
   const models = ids
     .map((id) => ({ id, details: modelCatalogDetails(id) }))
@@ -207,7 +290,7 @@ function buildCatalog(ids, readiness = null) {
       provider: details.provider,
     }));
   const providers = Object.fromEntries(
-    [...new Set(models.map((model) => model.provider))].map((provider) => [provider, providerCatalogReadiness(provider, readiness)]),
+    [...new Set([...models.map((model) => model.provider), ...reportProviders])].map((provider) => [provider, providerCatalogReadiness(provider, readiness)]),
   );
   return {
     schemaVersion: CATALOG_SCHEMA_VERSION,
@@ -226,6 +309,7 @@ module.exports = {
   CATALOG_STALE_MS,
   buildCatalog,
   catalogReadiness,
+  codexCatalogRoster,
   displayName,
   gatewayModel,
   getGrokReadiness,
