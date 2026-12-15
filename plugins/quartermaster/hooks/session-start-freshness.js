@@ -15,8 +15,9 @@ const {
   readJson: readJsonFrom,
   reportLoadedPluginVersion,
 } = require('./freshness-helpers.js');
-const { localGatewayCheck, parseGatewayDoctorOutput } = require('../lib/gateway-health.js');
+const { cachedGatewayCheck, localGatewayCheck, parseGatewayDoctorOutput } = require('../lib/gateway-health.js');
 const { pluginsDir } = require('../lib/paths.js');
+const { cachedProbe, digest, probeCacheDirectory } = require('../lib/probe-cache.js');
 
 const CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MIN_CLAUDE_CODE_VERSION = '2.1.0';
@@ -178,7 +179,11 @@ function sourcePath(source) {
   return relative && !relative.startsWith(`..${path.sep}`) && relative !== '..' ? relative.replace(/\\/g, '/') : null;
 }
 
-function sourceFreshness(instance, plugin, entry, runGit = (args) => childProcess.spawnSync('git', args, { encoding: 'utf8', timeout: 1000, windowsHide: true })) {
+function runGitDefault(args) {
+  return childProcess.spawnSync('git', args, { encoding: 'utf8', timeout: 1000, windowsHide: true });
+}
+
+function sourceFreshness(instance, plugin, entry, runGit = runGitDefault) {
   const source = sourcePath(plugin?.source);
   if (!instance?.gitCommitSha || !source || !entry?.installLocation) return 'unknown';
   try {
@@ -191,6 +196,62 @@ function sourceFreshness(instance, plugin, entry, runGit = (args) => childProces
     // The cache is only evidence when its local git data can prove freshness.
   }
   return 'unknown';
+}
+
+// Resolves a checkout's HEAD commit from its files, without spawning git. Returns null for anything it cannot
+// read plainly (a linked worktree, a reftable repo, an unborn branch), and the caller then runs git live.
+function gitHead(repository, fileSystem = fs) {
+  if (typeof repository !== 'string' || !repository) return null;
+  const gitDirectory = path.join(repository, '.git');
+  const read = (file) => {
+    try {
+      return fileSystem.readFileSync(file, 'utf8').trim();
+    } catch (_) {
+      return null;
+    }
+  };
+  const isCommit = (value) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(value || '');
+  const head = read(path.join(gitDirectory, 'HEAD'));
+  if (isCommit(head)) return head;
+  const ref = head?.match(/^ref:\s*(refs\/\S+)$/)?.[1];
+  if (!ref || ref.split('/').includes('..')) return null;
+  const loose = read(path.join(gitDirectory, ...ref.split('/')));
+  if (isCommit(loose)) return loose;
+  const packed = read(path.join(gitDirectory, 'packed-refs'));
+  const line = packed?.split(/\r?\n/).find((candidate) => candidate.endsWith(` ${ref}`));
+  const sha = line?.split(' ')[0];
+  return isCommit(sha) ? sha : null;
+}
+
+// The two git probes answer a pure function of (installed commit, checkout HEAD, source path), so the cache is
+// content-addressed: an entry for the same commits is right forever and needs no TTL, and any marketplace update
+// moves HEAD and is a miss. A miss runs git live rather than serving the previous HEAD's answer, because the start
+// right after a marketplace update is exactly when "fresh" turns into "behind", and that is the answer this check
+// exists to give. A probe that errored (timeout, git missing) is not stored, so it cannot pin "unknown".
+function cachedSourceFreshness(instance, plugin, entry, { directory, runGit = runGitDefault, fileSystem = fs } = {}) {
+  const source = sourcePath(plugin?.source);
+  const head = directory && source && instance?.gitCommitSha ? gitHead(entry?.installLocation, fileSystem) : null;
+  if (!head) return sourceFreshness(instance, plugin, entry, runGit);
+  let errored = false;
+  const guardedRunGit = (args) => {
+    try {
+      const result = runGit(args);
+      if (result?.error) errored = true;
+      return result;
+    } catch (error) {
+      errored = true;
+      throw error;
+    }
+  };
+  return cachedProbe({
+    directory,
+    name: `git-freshness-${digest([path.resolve(entry.installLocation), instance.id, source].join('\0'))}`,
+    key: `${instance.gitCommitSha}:${head}`,
+    ttlMs: Infinity,
+    live: () => sourceFreshness(instance, plugin, entry, guardedRunGit),
+    cacheable: () => !errored,
+    fileSystem,
+  }).value;
 }
 
 function installedFreshness(instances, marketplaces, now, manifestFor, gitFreshness = sourceFreshness, updates = []) {
@@ -432,8 +493,18 @@ function audit(options = {}) {
   const now = options.now ?? Date.now();
   const instances = pluginInstances(registry);
   const manifestFor = options.manifestFor || ((_name, entry) => marketplaceManifest(entry));
-  const gitFreshness = options.gitFreshness || sourceFreshness;
-  const checkGateway = oncePerGatewayInstall(options.checkGateway || localGatewayCheck);
+  // The SessionStart hook (projectOnly) reads its git and doctor probes through the probe cache (SQ-481), so a
+  // warm start spawns neither. The full audit behind /loadout-doctor is an explicit request for a live report and
+  // keeps running both live. options.probeCache names a cache directory, or false to bypass it.
+  const probeCache = options.probeCache === false
+    ? null
+    : options.probeCache || (projectOnly ? probeCacheDirectory(env) : null);
+  const gitFreshness = options.gitFreshness || (probeCache
+    ? (instance, plugin, entry) => cachedSourceFreshness(instance, plugin, entry, { directory: probeCache })
+    : sourceFreshness);
+  const checkGateway = oncePerGatewayInstall(options.checkGateway || (probeCache
+    ? (gateway) => cachedGatewayCheck(gateway, { directory: probeCache, spawn: options.spawn })
+    : localGatewayCheck));
   const boards = options.boards || sidequestBoards(home);
   const mappings = projectOnly ? { mappings: [], problems: [] } : boardMappings(boards, instances, home);
   const updates = [];
@@ -584,6 +655,7 @@ module.exports = {
   audit,
   autoUpdateEnabled,
   boardMappings,
+  cachedSourceFreshness,
   compareVersions,
   compressedUpdates,
   createDebouncer,
@@ -591,6 +663,7 @@ module.exports = {
   finding,
   findingText,
   gatewayFreshness,
+  gitHead,
   installedFreshness,
   loadedPluginVersion,
   mapMaintenance,

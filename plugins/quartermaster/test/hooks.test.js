@@ -10,41 +10,18 @@ const test = require('node:test');
 const { hooks } = require('../hooks/hooks.json');
 const { recordSessionTally } = require('../lib/state.js');
 
-test('keeps startup-only and startup-or-resume hooks separate with SessionStart headroom', () => {
+// US-10/SQ-480: one node process per event. The startup-only handlers branch on the payload's source inside
+// session-start.js, so the single registration matches startup|resume and nothing else.
+test('registers one SessionStart entrypoint and one SessionEnd process', () => {
   assert.deepEqual(hooks, {
     SessionStart: [
-      {
-        matcher: 'startup',
-        hooks: [
-          {
-            type: 'command',
-            command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start-auto-allowlist.js"',
-            timeout: 10,
-          },
-          {
-            type: 'command',
-            command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start-nudge.js"',
-            timeout: 10,
-          },
-        ],
-      },
       {
         matcher: 'startup|resume',
         hooks: [
           {
             type: 'command',
-            command: 'node --no-warnings "${CLAUDE_PLUGIN_ROOT}/hooks/session-start-freshness.js"',
-            timeout: 7,
-          },
-          {
-            type: 'command',
-            command: 'node --no-warnings "${CLAUDE_PLUGIN_ROOT}/hooks/billing-path-check.js"',
-            timeout: 5,
-          },
-          {
-            type: 'command',
-            command: 'node --no-warnings "${CLAUDE_PLUGIN_ROOT}/hooks/marketplace-freshness-cache.js"',
-            timeout: 3,
+            command: 'node --no-warnings "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js"',
+            timeout: 12,
           },
         ],
       },
@@ -55,7 +32,7 @@ test('keeps startup-only and startup-or-resume hooks separate with SessionStart 
           {
             type: 'command',
             command: 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-end-tally.js"',
-            timeout: 30,
+            timeout: 5,
           },
         ],
       },

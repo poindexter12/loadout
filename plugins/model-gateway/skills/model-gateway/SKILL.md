@@ -42,8 +42,11 @@ A plugin reload alone does not reload settings or the picker cache. Do not tell 
 The SessionStart hook injects a one-line nudge while the gateway is in any half-configured
 state; act on it. The user sees that same line in the transcript, because a state only they can fix used to
 reach the model alone. Anything routine stays out of it, and the hook always exits 0 so the line survives:
-run `ensure` yourself when you need an exit code. SessionStart waits at most 12 seconds for a newly started
-gateway, then leaves its supervisor to finish in the background so it stays inside Claude Code's hook budget. `setup` is one-shot and idempotent: it downloads the claude-code-proxy binary
+run `ensure` yourself when you need an exit code or a current answer. The hook returns at once: it hands the
+registry breadcrumb and `ensure --quiet` to one detached background process (skipped while another `ensure`
+holds its lock), so the line you see is the status that previous check recorded for this project, marked with
+its check time. A project with no recorded status falls back to `ensure.lastResult.json`, and only when that
+was a failure or "not set up". `setup` is one-shot and idempotent: it downloads the claude-code-proxy binary
 (sha256-verified) and starts everything. Re-running it later is also the upgrade path. A newer cached Model Gateway version replaces an older sibling version from the same marketplace and plugin name. A different marketplace, plugin name, or non-cache install stays foreign and is refused.
 
 ```bash
@@ -177,7 +180,7 @@ reversible workaround:
 ```bash
 ... status      # what's running
 ... doctor      # binary, auth, ports, model count, settings wiring
-... ensure      # start whatever is down (SessionStart hook runs this with --quiet)
+... ensure      # start whatever is down (SessionStart runs it --quiet in a detached child)
 ... stop
 ... env --remove   # unwire Claude Code (do this BEFORE uninstalling the plugin)
 ```
@@ -237,7 +240,7 @@ that owns it, or set the port overrides for this account.
   or `stop` after process inspection is available; do not kill an unconfirmed listener or bypass the
   refusal with a direct `/drain` or `/restart` request. Confirmed older cache siblings may be replaced;
   a foreign install must be managed through its own install.
-- **Two `ensure` invocations overlap** (e.g. two SessionStart hooks firing close together): `ensure`
+- **Two `ensure` invocations overlap** (e.g. two sessions starting close together): `ensure`
   claims an exclusive `ensure.lock` in the gateway state dir before deciding recovery is needed. A
   second, concurrent `ensure` waits briefly for the first to finish and reports its actual outcome
   rather than independently observing the same symptom and starting its own recovery; a lock left by

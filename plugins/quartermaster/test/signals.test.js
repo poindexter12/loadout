@@ -58,7 +58,12 @@ function commandHook(command, timeout, matcher) {
   return { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command, ...(timeout ? { timeout } : {}) }] };
 }
 
+// Every timed-out record gets its own instant: the collector treats two records of one command at
+// one instant as a replay of the same timeout, which is what resumed transcripts write.
+let hookClockMs = Date.parse('2026-08-01T10:00:00Z');
+
 function hookTimedOut(hookName, command, durationMs, timeoutMs, extra = {}) {
+  hookClockMs += 1000;
   return {
     type: 'attachment',
     attachment: {
@@ -72,7 +77,7 @@ function hookTimedOut(hookName, command, durationMs, timeoutMs, extra = {}) {
       timedOut: true,
       ...extra,
     },
-    timestamp: '2026-08-01T10:00:00Z',
+    timestamp: new Date(hookClockMs).toISOString(),
   };
 }
 
@@ -179,13 +184,14 @@ test('hook timeouts keep command, duration and budget, attributed to the plugin 
     count: 3,
     sessions: 1,
     budgetsMs: [1000],
-    maxDurationMs: 1189,
-    medianDurationMs: 1100,
-    maxOverBudgetMs: 189,
+    hitBudget: 'hit budget 1 s',
+    medianRecordLagMs: 100,
+    maxRecordLagMs: 189,
   });
   assert.equal(hooks[1].plugin, 'quartermaster@loadout');
-  assert.equal(hooks[1].medianDurationMs, 5025);
-  assert.equal(hooks[1].maxOverBudgetMs, 25);
+  assert.equal(hooks[1].hitBudget, 'hit budget 5 s');
+  assert.equal(hooks[1].medianRecordLagMs, 25);
+  assert.equal(hooks[1].maxRecordLagMs, 25);
 });
 
 test('a hook command two installed plugins both register is reported ambiguous, never assigned to one', async () => {
@@ -205,7 +211,7 @@ test('a hook command two installed plugins both register is reported ambiguous, 
   assert.equal(shared.plugin, null);
   assert.deepEqual(shared.candidates, ['model-gateway@loadout', 'sidequest@loadout']);
   assert.equal(shared.count, 2);
-  assert.equal(shared.medianDurationMs, 10300);
+  assert.equal(shared.medianRecordLagMs, 300);
   assert.equal(ensure.plugin, 'observability@loadout');
   assert.equal(ensure.candidates, undefined);
 });
@@ -235,6 +241,7 @@ test('a shared hook name resolves to one plugin when the event, matcher or recor
   assert.deepEqual(Object.keys(byPlugin).sort(), ['model-gateway@loadout', 'sidequest@loadout']);
   assert.deepEqual(byPlugin['model-gateway@loadout'].hookNames, { 'SessionStart:startup': 1, 'PreToolUse:Bash': 1 });
   assert.deepEqual(byPlugin['model-gateway@loadout'].budgetsMs, [5000, 10000]);
+  assert.equal(byPlugin['model-gateway@loadout'].hitBudget, 'hit budget 5 s, 10 s');
   assert.deepEqual(byPlugin['sidequest@loadout'].hookNames, { Stop: 1 });
 });
 
@@ -271,9 +278,82 @@ test('hooks no installed plugin registers stay apart by command, and records wit
     ['unattributed', null, other, 1],
     ['unrecorded', null, null, 1],
   ]);
-  assert.equal(hooks[0].maxOverBudgetMs, 260);
+  assert.equal(hooks[0].maxRecordLagMs, 260);
   assert.deepEqual(hooks[2].budgetsMs, []);
-  assert.equal(hooks[2].maxDurationMs, null);
+  assert.equal(hooks[2].hitBudget, null);
+  assert.equal(hooks[2].medianRecordLagMs, null);
+});
+
+const SESSION_START = 'node "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.js"';
+const REPLAY_FIXTURES = path.join(__dirname, 'fixtures', 'hook-timeout-replay');
+
+test('a resumed transcript replaying its parent hook timeouts counts each timeout once, reported as the budget it hit', async () => {
+  const env = pluginHome({
+    'observability@loadout': { SessionStart: [commandHook(ENSURE, 2)] },
+    'sidequest@loadout': { SessionStart: [commandHook(SESSION_START, 10)] },
+  });
+  const collector = createSignalCollector({ env });
+  // The child replays the parent's two timeouts on resume, then replays its own resume timeout again.
+  await streamTranscript({ scope: 'main', file: path.join(REPLAY_FIXTURES, 'parent.jsonl'), sessionId: 'parent-1' }, collector);
+  await streamTranscript({ scope: 'main', file: path.join(REPLAY_FIXTURES, 'child.jsonl'), sessionId: 'child-1' }, collector);
+  const { total, hooks } = collector.finish().friction.hookTimeouts;
+
+  assert.equal(total, 3, 'eight timed-out records, three distinct timeouts');
+  assert.deepEqual(hooks, [
+    {
+      plugin: 'sidequest@loadout',
+      attribution: 'plugin',
+      command: SESSION_START,
+      hookNames: { 'SessionStart:startup': 1, 'SessionStart:resume': 1 },
+      count: 2,
+      sessions: 2,
+      budgetsMs: [10000],
+      hitBudget: 'hit budget 10 s',
+      medianRecordLagMs: 1507,
+      maxRecordLagMs: 1507,
+    },
+    {
+      plugin: 'observability@loadout',
+      attribution: 'plugin',
+      command: ENSURE,
+      hookNames: { 'SessionStart:startup': 1 },
+      count: 1,
+      sessions: 1,
+      budgetsMs: [2000],
+      hitBudget: 'hit budget 2 s',
+      medianRecordLagMs: 1507,
+      maxRecordLagMs: 1507,
+    },
+  ]);
+  // A timed-out duration is the budget plus Claude Code's record lag, never the hook's runtime, so
+  // nothing in the output may read as one ("median 10.2 s" against a 10 s budget).
+  for (const hook of hooks) {
+    assert.deepEqual(Object.keys(hook).filter((key) => /duration/i.test(key)), []);
+  }
+});
+
+test('timeouts are told apart by instant and command, and records without a timestamp are never merged', async () => {
+  const at = (timestamp, command) => ({ ...hookTimedOut('SessionStart:startup', command, 5100, 5000), timestamp });
+  const untimed = (command) => {
+    const record = hookTimedOut('SessionStart:startup', command, 5100, 5000);
+    delete record.timestamp;
+    return record;
+  };
+  const signals = await collect([
+    at('2026-08-02T09:00:00.000Z', GSD_MONITOR),
+    // Same instant, different command: two hooks of one burst, both real.
+    at('2026-08-02T09:00:00.000Z', FRESHNESS),
+    // Same command, a later instant: a second real timeout.
+    at('2026-08-02T09:00:00.001Z', GSD_MONITOR),
+    // Exact replay of the first record.
+    at('2026-08-02T09:00:00.000Z', GSD_MONITOR),
+    // Nothing to tell these apart from a replay, so each is counted.
+    untimed(GSD_MONITOR),
+    untimed(GSD_MONITOR),
+  ]);
+  const { total, hooks } = signals.friction.hookTimeouts;
+  assert.equal(total, 5);
+  assert.deepEqual(hooks.map((hook) => [hook.command, hook.count]), [[GSD_MONITOR, 4], [FRESHNESS, 1]]);
 });
 
 test('normalizeCommand reduces to recognizable headlines', () => {
