@@ -42,12 +42,14 @@ const {
   syncGatewayDiscoveryCache,
   STATE, LOGS, BIN_DIR, WIRING_CONFIG_PATH, SHIM_FAILURE_PATH, CODEX_UPSTREAM_BLOCK_PATH, PLUGIN_VERSION,
   PROXY_BIN, REPO, MIN_PROXY_VERSION, REQUEST_ROUTE_LOG_PATH,
+  codexAccountSetCommand, codexBackendMode, suggestedCodexHome,
 } = require('./runtime.js');
+const { CodexAccountError, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
 const {
-  CATALOG_PATH, CATALOG_SCHEMA_VERSION, CATALOG_STALE_MS, buildCatalog, catalogReadiness, getGrokReadiness,
+  CATALOG_PATH, CATALOG_SCHEMA_VERSION, CATALOG_STALE_MS, buildCatalog, catalogReadiness, codexCatalogRoster, getGrokReadiness,
   modelCatalogDetails, readJsonFile,
 } = require('./catalog.js');
 
@@ -99,9 +101,14 @@ const LEGACY_ENV_BLOCK = {
 
 const USAGE = `usage: model-gateway.js <command>
 
-  setup            download the claude-code-proxy binary (v-latest) into ${BIN_DIR}
-  login [--device] run the ChatGPT OAuth flow (--device for headless device-code)
-  start | stop     start/stop the proxy + shim (detached, logs in ${LOGS})
+  setup            start the shim and wire Claude Code; with CODEX_GATEWAY_CODEX_BACKEND=proxy
+                   it also downloads the claude-code-proxy binary (v-latest) into ${BIN_DIR}
+  codex-account set --codex-home <dir> | codex-account show
+                   pin (or show) the Codex login this tree uses: <dir>/auth.json, from
+                   \`CODEX_HOME=<dir> codex login\`. Required by the default direct backend;
+                   ~/.codex is refused. Nothing pins automatically.
+  login [--device] proxy backend only: run the ChatGPT OAuth flow (--device for headless device-code)
+  start | stop     start/stop the shim, plus the proxy on the proxy backend (detached, logs in ${LOGS})
   ensure [--quiet] start whatever isn't running; used by the SessionStart hook
                    lifecycle changes require confirmed listener ownership;
                    unknown listeners are untouched: restore process inspection, retry
@@ -131,6 +138,12 @@ const USAGE = `usage: model-gateway.js <command>
   remote-control <enable|disable|doctor>
                    manage the opt-in hosts-file compatibility mode
   serve-shim       (internal) run the router in the foreground
+
+  Codex backend (CODEX_GATEWAY_CODEX_BACKEND):
+    unset or direct  Codex requests go straight to the ChatGPT Codex backend with this
+                     tree's pinned login (codex-account set); models come from that
+                     login's models_cache.json; claude-code-proxy is never started.
+    proxy            one-release escape hatch: route Codex through claude-code-proxy.
 
   Request route logging (on by default; set CODEX_GATEWAY_REQUEST_LOG=0 to opt out):
     CODEX_GATEWAY_REQUEST_LOG=0
@@ -314,7 +327,8 @@ const {
 // parsing have one copy, in request-worker.js; this module imports (and
 // re-exports) them instead of keeping copies that drift (SQ-35).
 const {
-  clearUpstreamBlocked, DispatchSessionRouteCache, dispatchModelFromRawBody, dispatchRouteFromMessages,
+  clearUpstreamBlocked, codexAccountCheck, codexReadinessMessage, directCodexReadiness, DispatchSessionRouteCache,
+  dispatchModelFromRawBody, dispatchRouteFromMessages,
   effectiveCodexSentryPolicy, fetchShimHealth, hasOpenAiRejectionEvidence, noteCodexRequestSuccess,
   noteCodexUpstreamRejection, readinessState, readUpstreamBlocked, runWorker, servingShimVersion,
   setUpstreamBlocked,
@@ -373,12 +387,12 @@ function isAuthed() {
 }
 
 const CODEX_READINESS_MESSAGES = {
-  'binary-missing': () => `Codex dispatch refused: claude-code-proxy is missing. Run \`node "${CLI_PATH}" setup\`, then retry. No Anthropic fallback was used.`,
-  'auth-missing': () => `Codex dispatch refused: ChatGPT sign-in is required. Run \`node "${CLI_PATH}" login\`, finish browser OAuth, then run \`node "${CLI_PATH}" setup\` and retry. Credentials live in \`~/.config/claude-code-proxy/\`.`,
+  'binary-missing': () => `Codex dispatch refused: claude-code-proxy is missing. Run \`node "${CLI_PATH}" setup\`, then retry. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
+  'auth-missing': () => `Codex dispatch refused: ChatGPT sign-in is required. Run \`node "${CLI_PATH}" login\`, finish browser OAuth, then run \`node "${CLI_PATH}" setup\` and retry. Credentials live in \`~/.config/claude-code-proxy/\`. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
   // The probe reason is the whole point of SQ-63: "not answering" alone sends an
   // operator to a log file to guess, while "no answer within 2000ms" and
   // "ECONNREFUSED" point at two different problems.
-  'proxy-down': (checks) => `Codex dispatch refused: claude-code-proxy is not answering on /v1/models${checks?.proxyModelsReason ? ` (${checks.proxyModelsReason})` : ''}. The running shim supervisor retries recovery with bounded backoff; check ${path.join(LOGS, 'guardian.log')} if it does not recover. No Anthropic fallback was used.`,
+  'proxy-down': (checks) => `Codex dispatch refused: claude-code-proxy is not answering on /v1/models${checks?.proxyModelsReason ? ` (${checks.proxyModelsReason})` : ''}. The running shim supervisor retries recovery with bounded backoff; check ${path.join(LOGS, 'guardian.log')} if it does not recover. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
   'shim-down': () => `Codex dispatch refused: the model-gateway shim is down. Run \`node "${CLI_PATH}" ensure\`, then retry. No Anthropic fallback was used.`,
   // SQ-175: a port held by another install root (usually another Claude account's
   // gateway) used to fall through to serving-version-mismatch, which prescribed an
@@ -392,14 +406,21 @@ const CODEX_READINESS_MESSAGES = {
 // private byte-identical copy whose `catch { return false; }` made a timeout, a
 // refused connection and a non-200 status indistinguishable (SQ-63).
 
+// Direct mode (US-9) checks the pinned Codex account instead of the proxy; see
+// directCodexReadiness in lib/request-worker.js, which this shares.
 async function getCodexReadiness({
+  backend = codexBackendMode(),
   binaryPresent = fs.existsSync(PROXY_BIN),
   probeProxyModels = proxyModelsProbe,
   authStatus = isAuthed,
   shimHealth = undefined,
   fetchHealth = fetchShimHealth,
   foreignOwner = foreignShimOwner,
+  verifyAccount = undefined,
 } = {}) {
+  if (backend === 'direct') {
+    return directCodexReadiness({ binaryPresent, shimHealth, fetchHealth, foreignOwner, verifyAccount, messages: CODEX_READINESS_MESSAGES });
+  }
   const proxyBinary = Boolean(binaryPresent);
   const [proxyProbe, health] = await Promise.all([
     proxyBinary ? probeProxyModels() : false,
@@ -412,6 +433,7 @@ async function getCodexReadiness({
   const shimRunning = Boolean(health?.ok);
   const servingVersion = servingShimVersion(health);
   const checks = {
+    backend: 'proxy',
     proxyBinary,
     proxyModels,
     proxyModelsReason: proxyModels ? null : probeFailureReason(proxyProbe),
@@ -429,9 +451,7 @@ async function getCodexReadiness({
   return {
     ready: state === 'ready',
     state,
-    message: state === 'ready'
-      ? 'Codex readiness confirms local binary, /v1/models, authentication, shim, and serving-version checks. It does not prove a streaming request will succeed.'
-      : CODEX_READINESS_MESSAGES[state](checks),
+    message: codexReadinessMessage(state, checks, CODEX_READINESS_MESSAGES),
     checks,
     upstreamBlocked,
     health,
@@ -663,12 +683,9 @@ async function wiredProjectsCommand({
   return reportProjectWiring({ enablement, shimRunning, pruneWiredProjects });
 }
 
-async function setup({ enablement = gatewayPluginEnablement(), stillWired = projectsStillWired } = {}) {
-  if (!enablement.enabled) {
-    log(disabledSetupMessage(enablement, stillWired()));
-    return { skipped: 'plugin-disabled', enablement };
-  }
-  mkdirs();
+// Downloads the latest claude-code-proxy release and swaps it in. Proxy mode only
+// (US-9): a direct-mode setup neither downloads nor restarts the proxy.
+async function installLatestProxy() {
   sweepOldProxyBinaries();
   const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
   const plat = process.platform === 'darwin' ? 'darwin' : 'linux';
@@ -717,6 +734,18 @@ async function setup({ enablement = gatewayPluginEnablement(), stillWired = proj
   } else {
     log('model-gateway: proxy unchanged; keeping its authenticated process running.');
   }
+  return stage;
+}
+
+async function setup({ enablement = gatewayPluginEnablement(), stillWired = projectsStillWired, backend = codexBackendMode() } = {}) {
+  if (!enablement.enabled) {
+    log(disabledSetupMessage(enablement, stillWired()));
+    return { skipped: 'plugin-disabled', enablement };
+  }
+  mkdirs();
+  const directCodex = backend === 'direct';
+  const stage = directCodex ? null : await installLatestProxy();
+  if (directCodex) log('codex backend: direct (the ChatGPT Codex backend with this tree\'s pinned Codex login; no claude-code-proxy download or ChatGPT proxy login is needed)');
   const supervisorRestart = await restartShimIfOutdated({ operation: 'setup' });
   const restartOutcome = supervisorRestartOutcome(supervisorRestart);
   if (restartOutcome.fatal) die(restartOutcome.message);
@@ -725,20 +754,32 @@ async function setup({ enablement = gatewayPluginEnablement(), stillWired = proj
     const restarting = await restartWorkerWithDrain();
     if (!restarting.ok) die(`could not restart shim worker: ${restarting.reason}`);
   }
-  fs.rmSync(stage, { recursive: true, force: true });
-
-  const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', windowsHide: true });
-  log(`installed: ${(v.stdout || v.stderr || '').trim() || PROXY_BIN}`);
+  if (stage) {
+    fs.rmSync(stage, { recursive: true, force: true });
+    const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', windowsHide: true });
+    log(`installed: ${(v.stdout || v.stderr || '').trim() || PROXY_BIN}`);
+  }
 
   // one-shot: start everything, and finish the wiring when auth already works
-  const r = await startAll({ lifecycleOperation: 'setup' });
+  const r = await startAll({ lifecycleOperation: 'setup', backend });
   if (!r.ok) die(r.reason);
   clearUpstreamBlocked();
-  if (!isAuthed()) {
+  if (directCodex) {
+    // The pinned account is the only Codex login this tree may use. Unpinned,
+    // setup prints this tree's exact `codex-account set` command and stops
+    // before wiring, as the proxy path does without a ChatGPT login.
+    const check = codexAccountCheck();
+    if (!check.ok) {
+      for (const line of directSetupAccountLines(check)) log(line);
+      return;
+    }
+    log(`Codex account: ${check.email} (account ${check.accountId}), Codex home ${check.codexHome}`);
+  } else if (!isAuthed()) {
     log(`next: node "${CLI_PATH}" login   (ChatGPT browser sign-in), then setup again to wire Claude Code`);
     return;
+  } else {
+    log('ChatGPT auth: valid');
   }
-  log('ChatGPT auth: valid');
   await refreshDetectedPins({ force: true });
   const { mode } = await resolveIntendedMode();
   if (isWired()) {
@@ -885,10 +926,12 @@ function spawnReparented(name, command, cmdArgs, env, { launch = spawnSync, fall
   return pid;
 }
 
-// Claude Code runs the SessionStart `ensure` hook with a 30s timeout (hooks/hooks.json)
-// and kills it when that expires. Quiet ensure stops waiting on its own, early enough
-// to report its outcome and release the ensure lock itself, however much of the
-// budget the lock wait and health probes already spent.
+// SessionStart no longer runs `ensure --quiet` under a 30s hook timeout: since SQ-483
+// a single hooks/session-start.js hook launches it in a detached child and returns at
+// once. HOOK_BUDGET_MS is kept as the quiet run's own bound: quiet ensure still stops
+// waiting early enough to report its outcome and release the ensure lock itself,
+// however much of the budget the lock wait and health probes already spent, so a
+// SessionStart-launched ensure can never hold the lock for an interactive run's wait.
 const HOOK_BUDGET_MS = 25000;
 const MIN_QUIET_STARTUP_WAIT_MS = 1000;
 function quietStartupWaitMsWithinHookBudget({ elapsedMs = process.uptime() * 1000 } = {}) {
@@ -1032,14 +1075,20 @@ async function stopIncumbentForRecovery({ quiet, operation, incumbentPid, stopSu
   };
 }
 
+// The proxy answer the startup wait needs. Direct mode (US-9) never starts or
+// requires claude-code-proxy, so there it always answers yes and only the shim
+// decides; the proxy supervision itself stays until SQ-493 removes it.
+const directModeProxyAnswer = async () => true;
+
 async function startAll({
   quiet = false,
   lifecycleOperation = null,
   resolveOwner = resolvePortOwner,
+  backend = codexBackendMode(),
   proxyExists = () => fs.existsSync(PROXY_BIN),
   probeShimHealth = fetchShimHealth,
   shimReady = shimHealthy,
-  proxyAnswers = proxyModelsProbe,
+  proxyAnswers = backend === 'direct' ? directModeProxyAnswer : proxyModelsProbe,
   confirmDown = confirmProbeDown,
   isPortBound = portListening,
   // A number, or a function read when the wait begins, so a hook-bound caller can
@@ -1055,7 +1104,7 @@ async function startAll({
   const owner = await resolveOwner(PUBLIC_SHIM_PORT);
   const reason = portOwnerRefusal(owner, PUBLIC_SHIM_PORT);
   if (reason) return { ok: false, reason };
-  if (!proxyExists()) return { ok: false, reason: 'proxy binary missing (run setup)' };
+  if (backend !== 'direct' && !proxyExists()) return { ok: false, reason: 'proxy binary missing (run setup)' };
   let recoveryAttempted = false;
   const finishRecovery = (result) => {
     if (recoveryAttempted && lifecycleOperation) {
@@ -1293,12 +1342,22 @@ async function resolveIntendedMode() {
 async function statusReport({ readiness = null } = {}) {
   const codex = readiness || await getCodexReadiness();
   const { checks, health } = codex;
-  log(`proxy (claude-code-proxy) on :${PROXY_PORT}: ${checks.proxyModels ? 'answering /v1/models' : 'DOWN'}`);
+  const directCodex = checks.backend === 'direct';
+  if (directCodex) {
+    // US-9: the proxy is not part of a direct-mode tree, so its health is not
+    // reported here and never blocks Codex.
+    log('codex backend: direct (ChatGPT Codex backend with this tree\'s pinned login; claude-code-proxy is not used. CODEX_GATEWAY_CODEX_BACKEND=proxy switches back for one release)');
+  } else {
+    log('codex backend: proxy (CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it for the direct backend)');
+    log(`proxy (claude-code-proxy) on :${PROXY_PORT}: ${checks.proxyModels ? 'answering /v1/models' : 'DOWN'}`);
+  }
   if (checks.shimRunning) {
     log(`models advertised to Claude Code: ${health?.models ?? 'unavailable'}`);
-    log(health?.proxyRecovery
-      ? 'proxy recovery: shim supervisor probes /v1/models and restarts a proxy that stays unavailable across consecutive checks, with bounded backoff'
-      : 'proxy recovery: unavailable until the shim supervisor is refreshed');
+    if (!directCodex) {
+      log(health?.proxyRecovery
+        ? 'proxy recovery: shim supervisor probes /v1/models and restarts a proxy that stays unavailable across consecutive checks, with bounded backoff'
+        : 'proxy recovery: unavailable until the shim supervisor is refreshed');
+    }
   }
   log(`shim (model router) on :${SHIM_PORT}: ${checks.shimRunning ? `running${checks.servingVersion ? ` (serving ${checks.servingVersion})` : ' (serving version unavailable)'}` : 'DOWN'}`);
   const foreignOwner = foreignPortOwner(PUBLIC_SHIM_PORT);
@@ -1644,11 +1703,15 @@ async function doctor({
 } = {}) {
   recordedGatewayPids();
   const readiness = suppliedReadiness || await getCodexReadiness();
-  log(`binary: ${readiness.checks.proxyBinary ? PROXY_BIN : 'MISSING (run setup)'}`);
-  if (readiness.checks.proxyBinary) {
-    const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-    log(`version: ${(v.stdout || v.stderr || '').trim()}`);
-    log(`codex auth: ${readiness.checks.codexAuth ? 'authenticated' : 'MISSING'}`);
+  if (readiness.checks.backend === 'direct') {
+    for (const line of codexAccountReportLines({ check: readiness.checks.codexAccount })) log(line);
+  } else {
+    log(`binary: ${readiness.checks.proxyBinary ? PROXY_BIN : 'MISSING (run setup)'}`);
+    if (readiness.checks.proxyBinary) {
+      const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+      log(`version: ${(v.stdout || v.stderr || '').trim()}`);
+      log(`codex auth: ${readiness.checks.codexAuth ? 'authenticated' : 'MISSING'}`);
+    }
   }
   try {
     grokBackend.readGrokAuth();
@@ -1763,6 +1826,108 @@ async function doctor({
 // file: $CLAUDE_CONFIG_DIR/model-gateway/catalog.json. Shape is a frozen contract
 // (see plugins/sidequest/lib/discovery.js) — don't change it casually.
 
+// ----------------------------------------------------------- codex account
+//
+// US-9: in direct mode the Codex login a tree uses is decided by one file,
+// $STATE/codex-account.json, written only by `codex-account set`. Nothing pins
+// automatically and nothing falls back: not CODEX_HOME, not ~/.codex, not the
+// proxy's login. These are the doctor lines and the two subcommands.
+
+// Doctor's account lines. `check` is readiness.checks.codexAccount (the pin
+// plus the identity check against the live auth.json); the pin is re-read on
+// its own so a tree whose login no longer matches still shows what it is
+// pinned to.
+function codexAccountReportLines({ check, readPin = () => readCodexAccount(), setCommand = codexAccountSetCommand() } = {}) {
+  const lines = [];
+  let pin = null;
+  let pinError = null;
+  try { pin = readPin(); } catch (error) { pinError = error; }
+  if (pin) {
+    lines.push(`codex account: pinned to ${pin.email} (account ${pin.accountId}), Codex home ${pin.codexHome}`);
+  } else {
+    lines.push(`codex account: NOT PINNED: ${pinError?.message || 'the pin could not be read'}`);
+    lines.push(`codex account: pin this tree with \`${setCommand}\` (after \`CODEX_HOME=<that dir> codex login\` with the account this tree should use)`);
+  }
+  if (check?.ok) {
+    lines.push(`codex login: ${path.join(check.codexHome, 'auth.json')} is the pinned identity (${check.email})`);
+  } else if (pin) {
+    lines.push(`codex login: REFUSED (${check?.state || 'unavailable'}): ${check?.message || 'the login could not be checked'}`);
+  }
+  return lines;
+}
+
+function codexAccountUsage() {
+  return `usage: model-gateway.js codex-account set --codex-home <dir> | codex-account show\n  for this tree: ${codexAccountSetCommand()}`;
+}
+
+// `codex-account set --codex-home <dir>` pins the login in <dir>/auth.json to
+// this tree; `codex-account show` prints the pin and whether the live login
+// still matches it. `set` refuses ~/.codex (physically), an auth.json without
+// both an account id and an id_token email, and an internally inconsistent one.
+async function codexAccountCommand({
+  argv = args,
+  statePath = STATE,
+  pin = pinCodexAccount,
+  verify = verifyCodexAccount,
+  readPin = readCodexAccount,
+  write = log,
+  fail = die,
+} = {}) {
+  const [action, ...rest] = argv;
+  if (action === 'set') {
+    const index = rest.indexOf('--codex-home');
+    const inline = rest.find((value) => value.startsWith('--codex-home='));
+    const codexHome = inline ? inline.slice('--codex-home='.length) : (index >= 0 ? rest[index + 1] : null);
+    if (!codexHome || codexHome.startsWith('--')) return fail(`codex-account set needs --codex-home <dir>.\n${codexAccountUsage()}`);
+    let pinned;
+    try {
+      pinned = pin({ statePath, codexHome });
+    } catch (error) {
+      return fail(`codex-account set refused: ${error.message}`);
+    }
+    write(`codex account pinned for this tree: ${pinned.email} (account ${pinned.accountId}), Codex home ${path.resolve(codexHome)}`);
+    write(`pin file: ${path.join(statePath, 'codex-account.json')}. Codex requests from this tree now use only that login; run \`node "${CLI_PATH}" ensure\` (or wait up to a minute) for the model list to refresh.`);
+    return { pinned };
+  }
+  if (action === 'show') {
+    let account;
+    try {
+      account = readPin(statePath);
+    } catch (error) {
+      write(`codex account: not pinned: ${error.message}`);
+      write(`for this tree: ${codexAccountSetCommand()}`);
+      process.exitCode = 1;
+      return { account: null };
+    }
+    write(`codex account: ${account.email} (account ${account.accountId})`);
+    write(`codex home: ${account.codexHome}`);
+    try {
+      verify(statePath);
+      write('live login: matches the pin');
+    } catch (error) {
+      write(`live login: REFUSED (${error instanceof CodexAccountError ? error.code : 'unavailable'}): ${error.message}`);
+      process.exitCode = 1;
+    }
+    return { account };
+  }
+  return fail(codexAccountUsage());
+}
+
+// What setup prints, and does instead of wiring, on a direct-mode tree whose
+// Codex account is not usable. Never pins: the suggestion is a command for the
+// user. Pure so tests can pin the wording.
+function directSetupAccountLines(check, { setCommand = codexAccountSetCommand(), suggested = suggestedCodexHome() } = {}) {
+  const lines = [`Codex account: ${check?.message || 'not usable'}`];
+  if (['unpinned', 'invalid-pin', 'default-home-refused'].includes(check?.state)) {
+    const home = suggested || '<dir>';
+    lines.push(`next: log in with the account this tree should use (\`CODEX_HOME=${home} codex login\`), then pin it: ${setCommand}`);
+    lines.push('model-gateway never pins an account by itself and never uses ~/.codex.');
+  } else {
+    lines.push('next: log in again with the pinned account (the line above names the Codex home), or re-pin with codex-account set; then run setup again.');
+  }
+  return lines;
+}
+
 function catalogSchemaVersion(catalog) {
   if (!catalog || typeof catalog !== 'object') return null;
   const version = catalog.schemaVersion ?? catalog.schema;
@@ -1861,13 +2026,18 @@ async function reportGatewayDiscoveryCache() {
   }
 }
 
-async function writeCatalog() {
+async function writeCatalog({ backend = codexBackendMode() } = {}) {
   const shimModels = await fetchShimModels();
   writeGatewayDiscoveryCache(shimModels);
   const ids = shimModels.map((model) => model.id).filter((id) => modelCatalogDetails(id) != null);
-  if (!ids.length) return null;
-  const readiness = await getCodexReadiness();
-  const catalog = buildCatalog(ids, readiness);
+  // Direct mode (US-9) writes the catalog even with no rows at all: an unpinned
+  // or mismatched tree still tells sidequest WHY Codex is absent, through
+  // providers.codex (ready false, the CodexAccountError state), instead of
+  // leaving a catalog that says nothing.
+  const direct = backend === 'direct';
+  if (!ids.length && !direct) return null;
+  const readiness = await getCodexReadiness({ backend });
+  const catalog = buildCatalog(ids, readiness, direct ? { reportProviders: ['codex'] } : {});
   mkdirs();
   return writeCatalogFile(CATALOG_PATH, catalog);
 }
@@ -2201,9 +2371,13 @@ function runShim() {
     try { fs.rmSync(SHIM_FAILURE_PATH); } catch {}
     console.log(`model-gateway shim supervisor listening on 127.0.0.1:${publicShimPort}`);
     startWorker();
-    monitorProxy();
-    proxyRecoveryTimer = setInterval(monitorProxy, recoveryIntervalMs);
-    proxyRecoveryTimer.unref();
+    // US-9: the direct Codex backend needs no claude-code-proxy, so the
+    // supervisor neither starts nor watches one (SQ-493 deletes this branch).
+    if (codexBackendMode() === 'proxy') {
+      monitorProxy();
+      proxyRecoveryTimer = setInterval(monitorProxy, recoveryIntervalMs);
+      proxyRecoveryTimer.unref();
+    }
     // SQ-239: the relay to the worker pools keep-alive sockets in the global agent;
     // drop the idle ones after a sleep or suspend, and leave a lifecycle record so a
     // post-wake incident can be lined up against the gap.
@@ -2248,6 +2422,9 @@ function runShim() {
 
 
 function sessionStartWiringNotice({ readiness, effectiveWiring, projectWirings }) {
+  if (readiness.checks.backend === 'direct' && !readiness.checks.codexAuth) {
+    return `model-gateway is running but this tree has no usable Codex account, so Codex models are unavailable: ${readiness.message} Offer to pin the user's Codex login for this tree (never ~/.codex). See the model-gateway skill.`;
+  }
   if (!readiness.checks.codexAuth) {
     return 'model-gateway is running but not signed in to ChatGPT. Offer to run its login (browser sign-in), then setup to finish wiring. See the model-gateway skill.';
   }
@@ -2279,6 +2456,13 @@ function loginSuccessMessage({ wired = isWired(), health = null } = {}) {
 const commands = {
   setup: () => setup(),
   login: async () => {
+    if (codexBackendMode() === 'direct') {
+      // US-9: the direct backend uses the Codex CLI's own login in a dedicated
+      // Codex home, pinned per tree; the proxy's ChatGPT OAuth is not involved.
+      const home = suggestedCodexHome() || '<dir>';
+      log(`codex backend: direct. Log in with the Codex CLI into this tree's own Codex home (never ~/.codex): \`CODEX_HOME=${home} codex login\`, then pin it: ${codexAccountSetCommand()}`);
+      return;
+    }
     if (!fs.existsSync(PROXY_BIN)) die('proxy binary missing, run setup first');
     const mode = flag('--device') ? 'device' : 'login';
     const result = spawnSync(PROXY_BIN, ['codex', 'auth', mode], { stdio: 'inherit', windowsHide: true });
@@ -2353,7 +2537,10 @@ const commands = {
     sweepOversizedLogs();
     const wired = isWired();
     const initialReadiness = await getCodexReadiness();
-    if (!initialReadiness.checks.proxyBinary) {
+    // US-9: the direct Codex backend has no proxy binary to install, so a tree
+    // without one is not "not set up"; Codex readiness below reports the pin.
+    const directCodex = initialReadiness.checks.backend === 'direct';
+    if (!directCodex && !initialReadiness.checks.proxyBinary) {
       if (wired) {
         noticeForUser(initialReadiness.message, { toStderr: true });
         finish(1, initialReadiness.message);
@@ -2361,7 +2548,7 @@ const commands = {
       noticeForUser('model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user\'s ChatGPT/Codex models in the /model picker. See the model-gateway skill.');
       finish(0, 'model-gateway is installed but not set up.');
     }
-    await restartProxyIfOutdated({ quiet });
+    if (!directCodex) await restartProxyIfOutdated({ quiet });
     // startAll()'s port-ownership resolution exists to gate lifecycle
     // *mutation* (SQ-23: never kill/replace a listener whose owner can't be
     // confirmed) and, by design, runs unconditionally before anything else
@@ -2417,7 +2604,7 @@ const commands = {
       noticeForUser(readiness.message, { toStderr: true });
       finish(1, readiness.message);
     }
-    warnIfProxyOutdated();
+    if (!directCodex) warnIfProxyOutdated();
     const effectiveWiring = effectiveBaseUrl();
     if (!wired) {
       noticeForUser(sessionStartWiringNotice({
@@ -2450,6 +2637,7 @@ const commands = {
   pin: () => pinCommand(),
   env: () => envCommand(),
   doctor: (options) => doctor(options),
+  'codex-account': (options) => codexAccountCommand(options),
   'wired-projects': (options) => wiredProjectsCommand(options),
   'remote-control': () => remoteControlCommand(),
   'serve-shim': () => runShim(),
@@ -2526,6 +2714,10 @@ module.exports = {
   PLUGIN_VERSION,
   MIN_PROXY_VERSION,
   getCodexReadiness,
+  codexAccountCommand,
+  codexAccountReportLines,
+  directSetupAccountLines,
+  writeCatalog,
   catalogReadiness,
   getGrokReadiness,
   setUpstreamBlocked,
