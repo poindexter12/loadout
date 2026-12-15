@@ -4,7 +4,15 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { readStdin, stringField } from './shared/input.js';
 import { runtimeModule } from './shared/paths.js';
-import { worktreeSetupDeadlineMs } from '../lib/hook-timeouts.js';
+import { worktreeCreateHookTimeoutMs, worktreeSetupDeadlineMs } from '../lib/hook-timeouts.js';
+
+// SQ-498. The store waits up to 30s for a held ticket file lock. That fits this hook's 120s deadline, but tie
+// it to the deadline anyway, so a binding that cannot get its lock reports `dispatch_binding_busy` while the
+// hook still has time to say so, never a kill. lib/store/locks reads this key at each acquisition.
+Reflect.set(globalThis, Symbol.for('sidequest.ticket-lock-wait-policy'), Object.freeze({
+  label: 'worktree-create',
+  waitMs: Math.max(1_000, Math.floor(worktreeCreateHookTimeoutMs() / 4)),
+}));
 
 const leaseKernel = require(runtimeModule('kernel/worktree')) as {
   canonicalPath: (value: string) => string;
@@ -101,6 +109,7 @@ function createWorktree(binding: CreationBinding, name: string): boolean {
 interface CreationBinding {
   ok: boolean;
   reason?: string;
+  detail?: string;
   ref?: string;
   baseline?: string;
   repository?: string;
@@ -282,7 +291,11 @@ async function createWorktreeMain(): Promise<void> {
   };
   const binding = bindCreation(cwdRepositoryFor(cwd), sessionId, name, worktrees.namedWorktreePath);
   if (!binding.ok || !binding.ref || !binding.baseline || !binding.repository || !binding.worktree) {
-    throw refuseCreation(binding.reason || 'dispatch binding is incomplete', sessionId, null);
+    const reason = `${binding.reason || 'dispatch binding is incomplete'}${binding.detail ? ` (${binding.detail})` : ''}`;
+    // A busy binding bound nothing, and its dispatch is still launched for a retry of this same spawn. The
+    // session-keyed rollback below would instead retire whichever sibling spawn sits between bind and create.
+    if (binding.reason === 'dispatch_binding_busy') throw new Error(`worktree lease refused creation: ${reason}`);
+    throw refuseCreation(reason, sessionId, null);
   }
   const boundCreation: CreationBinding & Required<Pick<CreationBinding, 'ref' | 'baseline' | 'repository' | 'worktree'>> = {
     ...binding,

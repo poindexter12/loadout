@@ -2838,6 +2838,7 @@ function bindDispatchWorktreeCreation(slug?: any, sessionId?: any, worktree?: an
       expectedRevision: state.worktreeObservedRevision || null,
     };
   }
+  const busy: string[] = [];
   for (const candidate of listTickets(slug)) {
     if (!dispatchCreationCandidate(dispatchState(candidate), normalizedSessionId)) continue;
     const result = withTicketLock(slug, candidate.id, () => {
@@ -2855,8 +2856,39 @@ function bindDispatchWorktreeCreation(slug?: any, sessionId?: any, worktree?: an
       return { ok: true, ref: ticket.ref, baseline, repository, worktree: boundWorktree };
     });
     if (result?.ok) return result;
+    if (result?.reason === 'busy') busy.push(candidate.ref);
   }
-  return { ok: false, reason: 'dispatch_binding_unavailable' };
+  // SQ-498: a launched dispatch whose ticket lock could not be had is not "unavailable". Saying so sent the
+  // orchestrator to re-dispatch work that a retry of the same spawn would have bound.
+  if (busy.length) {
+    return {
+      ok: false,
+      reason: 'dispatch_binding_busy',
+      detail: `${busy.join(', ')} launched for this session, but another Sidequest process held its ticket lock past the wait, so the binding timed out. Retry the same spawn; the dispatch is still launched and unbound`,
+    };
+  }
+  const detail = worktreeCreationMissDetail(slug, normalizedSessionId);
+  return detail ? { ok: false, reason: 'dispatch_binding_unavailable', detail } : { ok: false, reason: 'dispatch_binding_unavailable' };
+}
+
+// SQ-498. Why WorktreeCreate found nothing to bind on this board, from the session's own non-terminal isolated
+// dispatches. A bare `dispatch_binding_unavailable` gave the orchestrator no next step; the commonest miss is a
+// dispatch still `prepared`, which means the Agent PreToolUse hook never recorded its launch.
+function worktreeCreationMissDetail(slug?: any, sessionId?: any) {
+  const notes: string[] = [];
+  for (const candidate of listTickets(slug)) {
+    const state = dispatchState(candidate);
+    if (!state || state.terminalAt || state.sharedTree !== false) continue;
+    const owner = String(state.sessionId || state.preparedBy?.sessionId || '');
+    if (owner !== sessionId) continue;
+    if (state.outcome === 'prepared') {
+      notes.push(`${candidate.ref} is still prepared: the Agent PreToolUse hook never recorded its launch (it timed out, was killed, or refused), so re-run dispatch for ${candidate.ref} and spawn the returned spec`);
+    } else if (state.outcome === 'launched' && state.worktree) {
+      notes.push(`${candidate.ref} is already bound to another worktree (${state.worktree})`);
+    }
+    if (notes.length >= 3) break;
+  }
+  return notes.join('; ');
 }
 
 // WorktreeCreate carries only the session id, the session cwd, and a name. An

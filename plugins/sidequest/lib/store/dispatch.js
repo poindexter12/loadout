@@ -2219,6 +2219,7 @@ function createDispatch(dependencies) {
         expectedRevision: state.worktreeObservedRevision || null
       };
     }
+    const busy = [];
     for (const candidate of listTickets(slug)) {
       if (!dispatchCreationCandidate(dispatchState(candidate), normalizedSessionId)) continue;
       const result = withTicketLock(slug, candidate.id, () => {
@@ -2236,8 +2237,33 @@ function createDispatch(dependencies) {
         return { ok: true, ref: ticket.ref, baseline, repository, worktree: boundWorktree };
       });
       if (result?.ok) return result;
+      if (result?.reason === "busy") busy.push(candidate.ref);
     }
-    return { ok: false, reason: "dispatch_binding_unavailable" };
+    if (busy.length) {
+      return {
+        ok: false,
+        reason: "dispatch_binding_busy",
+        detail: `${busy.join(", ")} launched for this session, but another Sidequest process held its ticket lock past the wait, so the binding timed out. Retry the same spawn; the dispatch is still launched and unbound`
+      };
+    }
+    const detail = worktreeCreationMissDetail(slug, normalizedSessionId);
+    return detail ? { ok: false, reason: "dispatch_binding_unavailable", detail } : { ok: false, reason: "dispatch_binding_unavailable" };
+  }
+  function worktreeCreationMissDetail(slug, sessionId) {
+    const notes = [];
+    for (const candidate of listTickets(slug)) {
+      const state = dispatchState(candidate);
+      if (!state || state.terminalAt || state.sharedTree !== false) continue;
+      const owner = String(state.sessionId || state.preparedBy?.sessionId || "");
+      if (owner !== sessionId) continue;
+      if (state.outcome === "prepared") {
+        notes.push(`${candidate.ref} is still prepared: the Agent PreToolUse hook never recorded its launch (it timed out, was killed, or refused), so re-run dispatch for ${candidate.ref} and spawn the returned spec`);
+      } else if (state.outcome === "launched" && state.worktree) {
+        notes.push(`${candidate.ref} is already bound to another worktree (${state.worktree})`);
+      }
+      if (notes.length >= 3) break;
+    }
+    return notes.join("; ");
   }
   function dispatchWorktreeCreationBoards(sessionId, excludeSlug, worktreeFor) {
     const normalizedSessionId = String(sessionId || "").trim();
