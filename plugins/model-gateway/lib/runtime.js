@@ -86,6 +86,29 @@ const PREFIX = 'claude-';
 const GROK_PREFIX = 'claude-grok-';
 const GEMINI_PREFIX = 'claude-gemini-';
 const CODEX_FAMILY_RE = /^gpt-/;
+// Local service-tier suffixes on a Codex id. `-fast` asks for the `priority`
+// tier and is offered on every model; `-ultrafast` asks for `ultrafast` and is
+// offered only on CODEX_ULTRAFAST_MODELS. The window policy of a suffixed id is
+// its base model's, so both are stripped before a policy lookup.
+const CODEX_TIER_SUFFIX_RE = /-(?:ultra)?fast$/;
+// The models that offer the `ultrafast` service tier, copied from
+// claude-code-proxy src/providers/codex/translate/model_allowlist.rs
+// ULTRAFAST_MODELS. models_cache.json does not record the tier (every model
+// lists `priority` only), so this list is the one rule for both the catalog's
+// `-ultrafast` rows and the direct backend's 400 refusal (US-9).
+const CODEX_ULTRAFAST_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6.1-sol']);
+// US-9 switch: `direct` calls the ChatGPT Codex backend with this tree's pinned
+// login and lists models from that login's models_cache.json; `proxy` is the
+// one-release escape hatch back to claude-code-proxy. Anything else is direct,
+// because the proxy path is the cross-account leak the switch exists to close.
+function codexBackendMode(env = process.env) {
+  return String(env.CODEX_GATEWAY_CODEX_BACKEND || '').trim().toLowerCase() === 'proxy' ? 'proxy' : 'direct';
+}
+// The tier-suffixed ids advertised next to a Codex base id, in the order the
+// proxy roster listed them: `-fast` always, then `-ultrafast` when allowlisted.
+function codexTierVariants(id) {
+  return [`${id}-fast`, ...(CODEX_ULTRAFAST_MODELS.includes(id) ? [`${id}-ultrafast`] : [])];
+}
 const LEGACY_CODEX_PREFIX = 'claude-codex-';
 const DISPATCH_MODEL_ID = 'claude-codex-auto';
 const GROK_ENDPOINT = process.env.CODEX_GATEWAY_GROK_ENDPOINT || grokBackend.GROK_ENDPOINT;
@@ -208,15 +231,54 @@ function gatewayBackendModelId(id) {
 }
 
 function codexContextWindowModelId(id) {
-  const baseId = gatewayBackendModelId(id).replace(/-fast$/, '');
+  const baseId = gatewayBackendModelId(id).replace(CODEX_TIER_SUFFIX_RE, '');
   return baseId || 'default';
+}
+
+// Per-model windows from the pinned account's models_cache.json, registered by
+// the direct-mode catalog (lib/catalog.js codexCatalogRoster). Empty in proxy
+// mode and until a direct roster has been read, so those paths resolve exactly
+// as before. Replaced whole on every registration: a model that left the cache
+// stops overriding the default.
+let codexCacheWindows = new Map();
+
+// A cache window is preferred over MODEL_WINDOW_POLICY.default, never over a
+// measured row: the default is a guess for any gpt-* id, while the cache is
+// what the backend itself says about this model. max_context_window is the
+// window the backend serves (context_window is only the Codex CLI's default
+// working budget, 272k on 1M-class models), and the measured 5.6 rows accepted
+// 920012 tokens against a cached max of 872000, so it is the conservative read.
+function registerCodexCacheWindows(models) {
+  const next = new Map();
+  for (const model of Array.isArray(models) ? models : []) {
+    const window = Number(model?.maxContextWindow ?? model?.contextWindow);
+    // The request worker's sentry compacts 40k below the backend window and
+    // refuses a window at or under that, so a smaller cached value (a units
+    // slip, not a real model) stays on the default instead of breaking it.
+    if (typeof model?.id === 'string' && Number.isFinite(window) && window > 40000) next.set(model.id, window);
+  }
+  codexCacheWindows = next;
+  return next.size;
+}
+
+function codexCachePolicy(policyId) {
+  const window = codexCacheWindows.get(policyId);
+  if (!window) return null;
+  return {
+    ...MODEL_WINDOW_POLICY.default,
+    backendId: policyId,
+    backendWindow: window,
+    measurement: 'unmeasured; window from the pinned account\'s models_cache.json',
+    pickerAliasTemplate: window > CODEX_UNKNOWN_MODEL_WINDOW ? 'claude-{backendId}[1m]' : 'claude-{backendId}',
+    advertisedWindow: window,
+  };
 }
 
 function resolveGatewayModelPolicy(id) {
   const backendId = gatewayBackendModelId(id);
-  const policyId = backendId.startsWith('gpt-') ? backendId.replace(/-fast$/, '') : backendId;
+  const policyId = backendId.startsWith('gpt-') ? backendId.replace(CODEX_TIER_SUFFIX_RE, '') : backendId;
   const policy = MODEL_WINDOW_POLICY[policyId]
-    || (backendId.startsWith('gpt-') ? MODEL_WINDOW_POLICY.default : null)
+    || (backendId.startsWith('gpt-') ? codexCachePolicy(policyId) || MODEL_WINDOW_POLICY.default : null)
     || (backendId.startsWith('gemini-') ? MODEL_WINDOW_POLICY.geminiDefault : null)
     || (typeof id === 'string' && id.startsWith(PREFIX) && !id.startsWith(LEGACY_CODEX_PREFIX)
       ? MODEL_WINDOW_POLICY.anthropic
@@ -400,6 +462,7 @@ module.exports = {
   PROXY_PORT, PUBLIC_SHIM_PORT, REPO, REQUEST_ROUTE_LOG, REQUEST_ROUTE_LOG_PATH, LIFECYCLE_LOG_PATH,
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
+  CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexBackendMode, codexTierVariants, registerCodexCacheWindows,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,
   readGatewayDiscoveryCache, resolveGatewayModelPolicy, resolveNewestInstalledCliPath,

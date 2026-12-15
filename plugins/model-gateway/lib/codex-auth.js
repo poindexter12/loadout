@@ -217,6 +217,17 @@ function readCodexAccount(statePath = defaultStatePath(), { homedir = os.homedir
   return account;
 }
 
+// The pin plus the identity check, without touching the network or the token's
+// expiry: what the catalog needs before it lists this tree's models. Throws the
+// same CodexAccountError codes as a token load (unpinned, invalid-pin,
+// default-home-refused, auth-missing, auth-invalid, identity-mismatch), so a
+// tree whose login is not the pinned account advertises no Codex rows at all.
+function verifyCodexAccount(statePath = defaultStatePath(), { homedir = os.homedir() } = {}) {
+  const account = readCodexAccount(statePath, { homedir });
+  loadPinnedAuth(account);
+  return account;
+}
+
 function pinCodexAccount({ statePath = defaultStatePath(), codexHome, homedir = os.homedir() } = {}) {
   if (typeof codexHome !== 'string' || !codexHome) {
     throw new CodexAccountError('invalid-pin', `A Codex home is required: \`${SETUP_COMMAND}\`.`);
@@ -433,4 +444,5 @@ module.exports = {
   pinCodexAccount,
   readCodexAccount,
   refreshCodexAuth,
+  verifyCodexAccount,
 };
