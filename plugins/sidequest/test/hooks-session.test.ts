@@ -1,6 +1,7 @@
 'use strict';
 // SQ-137: one topic shard of the former hooks.test.ts, split so the runner can spread its tests
 // across workers. Shared setup and helpers live in ./_hooks-fixture.ts; the tests are moved unchanged.
+import * as http from 'node:http';
 import {
   test,
   assert,
@@ -874,6 +875,225 @@ test('US-8 Q6: SessionEnd detaches a held park the session registry no longer li
   assert.strictEqual(ticket.park?.mode, 'released');
   assert.strictEqual(ticket.park?.detach, 'session_ended');
   assert.ok(!ticket.claim || !ticket.claim.by, 'the held claim is released');
+});
+
+// ------------------------------------------------------------------ SQ-485: SessionStart/SessionEnd exec fan-out
+//
+// Every node process on these paths pays node startup and, under an Endpoint Security stall, ~15 s (SQ-478). These
+// pin the three cuts: no synchronous model-gateway probe from a hook's board open, the registry breadcrumb handled
+// in-process with a detached writer only when stale, and no audit child on a resume that already has a fresh report.
+
+// The /v1/models fixture is an in-process server bound to port 0, so it needs no child node process and no
+// wall-clock wait for one to start (SQ-485 rework: a 15 s startup cap failed under EDR load). Hooks therefore run
+// through sq485Spawn, which keeps this event loop free while a hook (or its detached child) probes. Each request
+// appends one line to `log`, so the test counts probes rather than infers them.
+async function sq485ModelServer(t: { after(fn: () => void): void }, log: string): Promise<string> {
+  const server = http.createServer((req, res) => {
+    fs.appendFileSync(log, `v1/models ${req.url}\n`);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [] }));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
+// spawnSync's asynchronous twin: the in-process /v1/models server must keep answering while the child runs.
+function sq485Spawn(script: string, options: { input?: string; env: NodeJS.ProcessEnv; timeout: number }) {
+  return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, [script], { env: options.env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    child.stdout!.on('data', (chunk: Buffer) => { stdout += String(chunk); });
+    child.stderr!.on('data', (chunk: Buffer) => { stderr += String(chunk); });
+    const timer = setTimeout(() => child.kill(), options.timeout);
+    child.once('error', (error: Error) => { clearTimeout(timer); reject(error); });
+    child.once('close', (status: number | null) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+    child.stdin!.end(options.input ?? '');
+  });
+}
+
+// A board home with a registered project, plus a Claude home whose installed model-gateway records every
+// `catalog --refresh` it is asked for and whose stored catalog is stale, so a board open that refreshes the routing
+// seeds would reach both probes: the gateway refresh and the ANTHROPIC_BASE_URL /v1/models fetch.
+async function sq485ProbeFixture(t: { after(fn: () => void): void }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sq485-probes-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'board-home');
+  const cwd = path.join(root, 'project');
+  const claudeHome = path.join(root, 'claude');
+  const registryHome = path.join(root, 'registry-home');
+  const probes = path.join(root, 'probes.log');
+  const gateway = path.join(root, 'gateway');
+  for (const directory of [home, cwd, registryHome, path.join(gateway, 'bin'), path.join(claudeHome, 'plugins'), path.join(claudeHome, 'model-gateway')]) {
+    fs.mkdirSync(directory, { recursive: true });
+  }
+  registerProject(home, cwd);
+  fs.writeFileSync(path.join(gateway, 'bin', 'model-gateway.js'),
+    `require('fs').appendFileSync(${JSON.stringify(probes)}, 'model-gateway ' + process.argv.slice(2).join(' ') + '\\n');`);
+  fs.writeFileSync(path.join(claudeHome, 'plugins', 'installed_plugins.json'), JSON.stringify({
+    plugins: { 'model-gateway@loadout': [{ installPath: gateway, version: '9.9.9' }] },
+  }));
+  fs.writeFileSync(path.join(claudeHome, 'model-gateway', 'catalog.json'), JSON.stringify({
+    schemaVersion: 4, updatedAt: '2020-01-01T00:00:00.000Z', models: [], providers: {},
+  }));
+  const baseUrl = await sq485ModelServer(t, probes);
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    SIDEQUEST_HOME: home,
+    SIDEQUEST_CLAUDE_HOME: claudeHome,
+    SIDEQUEST_REGISTRY_HOME: registryHome,
+    CLAUDE_PLUGIN_ROOT: path.join(__dirname, '..'),
+    CLAUDE_PROJECT_DIR: cwd,
+    ANTHROPIC_BASE_URL: baseUrl,
+    // Wait for the audit and sweep children too, so their board opens are inside the assertion.
+    SIDEQUEST_AUDIT_DEADLINE_MS: '60000',
+    SIDEQUEST_SWEEP_DEADLINE_MS: '60000',
+  };
+  // The suite pins discovery to an empty directory, which would hide the installed gateway from discovery.
+  delete env.SIDEQUEST_DISCOVERY_DIRS;
+  const cache = path.join(home, 'hook-state', 'gateway-discovery.json');
+  const run = async (script: string, payload: Record<string, unknown>) => {
+    const result = await sq485Spawn(script, {
+      input: JSON.stringify({ cwd, transcript_path: path.join(root, 'none.jsonl'), ...payload }),
+      env,
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, `${path.basename(script)}: ${result.stderr}`);
+    return result.stdout;
+  };
+  const probeLines = () => (fs.existsSync(probes) ? fs.readFileSync(probes, 'utf8').trim().split('\n').filter(Boolean) : []);
+  return { root, home, cwd, registryHome, baseUrl, cache, run, probeLines };
+}
+
+test('SQ-485: SessionStart and SessionEnd open the board without a synchronous model-gateway probe', async (t: any) => {
+  const fx = await sq485ProbeFixture(t);
+  // A fresh persisted /v1/models answer, so a deferred reader has nothing to revalidate either: any request the
+  // server sees, and any gateway refresh, came from a hook (or its audit/sweep child) probing synchronously.
+  fs.mkdirSync(path.dirname(fx.cache), { recursive: true });
+  fs.writeFileSync(fx.cache, JSON.stringify({ http: { [fx.baseUrl]: { at: Date.now(), models: [] } } }));
+
+  const started = await fx.run(SESSION, { session_id: 'sq485-probe-start', source: 'startup' });
+  assert.match(started, /sidequest \(active\)/);
+  await fx.run(SESSION, { session_id: 'sq485-probe-start', source: 'resume' });
+  await fx.run(SESSION_END, { session_id: 'sq485-probe-start', reason: 'other' });
+
+  assert.deepEqual(fx.probeLines(), [], 'no hook process may spawn model-gateway catalog --refresh or fetch /v1/models');
+});
+
+test('SQ-485: a hook answers /v1/models from the persisted cache and revalidates it in one detached child', async (t: any) => {
+  const fx = await sq485ProbeFixture(t);
+  const discoveryPath = require.resolve('../lib/discovery.js');
+  const script = path.join(fx.root, 'deferred-reader.js');
+  // A deferred process (what every hook is): reads the persisted answer, never probes inline.
+  fs.writeFileSync(script, [
+    "Reflect.set(globalThis, Symbol.for('sidequest.defer-gateway-probes'), true);",
+    `const discovery = require(${JSON.stringify(discoveryPath)});`,
+    "process.stdout.write(JSON.stringify(discovery.discoverExternalModels().map((m) => m.slug)));",
+  ].join('\n'));
+  const read = async () => {
+    const result = await sq485Spawn(script, {
+      env: { ...process.env, SIDEQUEST_HOME: fx.home, SIDEQUEST_CLAUDE_HOME: path.join(fx.root, 'claude'), ANTHROPIC_BASE_URL: fx.baseUrl, SIDEQUEST_DISCOVERY_DIRS: '' },
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const row = { slug: 'codex-gpt-5-6', id: 'gpt-5.6', label: 'GPT 5.6', provider: 'codex', source: 'anthropic-base-url' };
+  fs.mkdirSync(path.dirname(fx.cache), { recursive: true });
+
+  // Fresh: served from the cache, no request, no revalidation.
+  fs.writeFileSync(fx.cache, JSON.stringify({ http: { [fx.baseUrl]: { at: Date.now(), models: [row] } } }));
+  assert.deepEqual(await read(), ['codex-gpt-5-6']);
+  assert.deepEqual(fx.probeLines(), []);
+  assert.equal(fs.existsSync(`${fx.cache}.lock`), false, 'a fresh answer starts no revalidation');
+
+  // Stale: still answered from the cache now, while one detached child re-probes and persists what it saw.
+  const staleAt = Date.now() - 6 * 60 * 1000;
+  fs.writeFileSync(fx.cache, JSON.stringify({ http: { [fx.baseUrl]: { at: staleAt, models: [row] } } }));
+  assert.deepEqual(await read(), ['codex-gpt-5-6']);
+  const deadline = Date.now() + 30_000;
+  let persisted: any = null;
+  while (Date.now() < deadline) {
+    persisted = JSON.parse(fs.readFileSync(fx.cache, 'utf8')).http[fx.baseUrl];
+    if (persisted.at !== staleAt && !fs.existsSync(`${fx.cache}.lock`)) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.notEqual(persisted.at, staleAt, 'the detached revalidation rewrote the cache');
+  assert.deepEqual(persisted.models, [], 'it persisted exactly what the endpoint served');
+  assert.deepEqual(fx.probeLines(), ['v1/models /v1/models'], 'one /v1/models request, and no gateway catalog refresh');
+  assert.equal(fs.existsSync(`${fx.cache}.lock`), false, 'the revalidation drops its single-flight lock');
+
+  // A live lock (another hook's revalidation in flight) starts no second one.
+  fs.writeFileSync(fx.cache, JSON.stringify({ http: { [fx.baseUrl]: { at: staleAt, models: [row] } } }));
+  fs.writeFileSync(`${fx.cache}.lock`, String(Date.now()));
+  assert.deepEqual(await read(), ['codex-gpt-5-6']);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(fx.probeLines().length, 1, 'single-flight: no revalidation while one holds the lock');
+});
+
+test('SQ-485: SessionStart keeps the registry breadcrumb current in-process and writes it only when stale', async (t: any) => {
+  const fx = await sq485ProbeFixture(t);
+  const breadcrumbs = require('../hooks/registry-writer.js');
+  const file = breadcrumbs.registryPath(fx.registryHome);
+
+  await fx.run(SESSION, { session_id: 'sq485-breadcrumb', source: 'startup' });
+  await waitForPath(file);
+  const deadline = Date.now() + 30_000;
+  while (fs.existsSync(breadcrumbs.writerLockPath(fx.registryHome)) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(fs.existsSync(breadcrumbs.writerLockPath(fx.registryHome)), false, 'the detached writer drops its lock');
+  assert.equal(breadcrumbs.breadcrumbCurrent({ home: fx.registryHome, root: path.join(__dirname, '..') }), true);
+  const written = fs.statSync(file).mtimeMs;
+
+  // Current: one file read, no writer.
+  assert.equal(breadcrumbs.ensureBreadcrumbDetached({ home: fx.registryHome, root: path.join(__dirname, '..') }), 'current');
+  await fx.run(SESSION, { session_id: 'sq485-breadcrumb', source: 'resume' });
+  assert.equal(fs.statSync(file).mtimeMs, written, 'a current breadcrumb is not rewritten');
+
+  // Stale while another start's writer holds a live lock: single-flight, nothing spawned.
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, name: 'sidequest', version: '0.0.1', root: '/elsewhere', capabilities: [] }));
+  fs.writeFileSync(breadcrumbs.writerLockPath(fx.registryHome), '1');
+  assert.equal(breadcrumbs.ensureBreadcrumbDetached({ home: fx.registryHome, root: path.join(__dirname, '..') }), 'in-flight');
+  // A dead writer's lock goes stale and the next start takes it over.
+  const old = (Date.now() - 60_000) / 1000;
+  fs.utimesSync(breadcrumbs.writerLockPath(fx.registryHome), old, old);
+  assert.equal(breadcrumbs.ensureBreadcrumbDetached({ home: fx.registryHome, root: path.join(__dirname, '..') }), 'spawned');
+  while (!breadcrumbs.breadcrumbCurrent({ home: fx.registryHome, root: path.join(__dirname, '..') }) && Date.now() < deadline + 30_000) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.equal(breadcrumbs.breadcrumbCurrent({ home: fx.registryHome, root: path.join(__dirname, '..') }), true);
+});
+
+test('SQ-485: a resume with a fresh audit report surfaces it and starts no audit child', async (t: any) => {
+  const fx = await sq485ProbeFixture(t);
+  const report = path.join(fx.home, 'audit-reports', `${crypto.createHash('sha1').update(path.resolve(fx.cwd)).digest('hex').slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(report), { recursive: true });
+  const summary = 'sidequest audit: 3 untracked issues. Run `sidequest audit` for detail.';
+  const finishedAt = new Date().toISOString();
+  fs.writeFileSync(report, JSON.stringify({ summary, finishedAt, surfacedAt: finishedAt }));
+
+  const resumed = await fx.run(SESSION, { session_id: 'sq485-audit', source: 'resume' });
+  assert.match(resumed, /sidequest audit: 3 untracked issues/, 'the fresh report is the answer for this resume');
+  const after = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.equal(after.finishedAt, finishedAt, 'no audit child ran: the report is the one the last start left');
+  assert.equal(after.summary, summary);
+
+  // A stale report is not trusted: the resume runs the audit again (and, under the 60 s test budget, waits for it).
+  const staleAt = new Date(Date.now() - 11 * 60 * 1000).toISOString();
+  fs.writeFileSync(report, JSON.stringify({ summary, finishedAt: staleAt, surfacedAt: staleAt }));
+  await fx.run(SESSION, { session_id: 'sq485-audit', source: 'resume' });
+  assert.notEqual(JSON.parse(fs.readFileSync(report, 'utf8')).finishedAt, staleAt, 'a stale report starts a fresh audit');
+
+  // Startup is unchanged: it always audits.
+  const fresh = new Date().toISOString();
+  fs.writeFileSync(report, JSON.stringify({ summary, finishedAt: fresh, surfacedAt: fresh }));
+  await fx.run(SESSION, { session_id: 'sq485-audit-startup', source: 'startup' });
+  assert.notEqual(JSON.parse(fs.readFileSync(report, 'utf8')).finishedAt, fresh, 'startup audits even with a fresh report');
 });
 
 export {};

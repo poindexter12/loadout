@@ -376,6 +376,7 @@ async function sweepWorktrees(data, includeKnownProjects) {
 
 // src/hooks/sweep-worktrees.ts
 installSweepWorkerBudget();
+Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
 function argument(name) {
   const index = process.argv.indexOf(`--${name}`);
   return index >= 0 ? String(process.argv[index + 1] || "") : "";

@@ -49,7 +49,7 @@ const { preferredWorktreeIntegrationTarget, agentWorktreePath, agentWorktreeCand
 const { canonicalPath, checkoutInstanceIdentity, checkoutLayout, createWorktreeLease, worktreeResumeDecision, isCanonicalRegisteredWorktree } = require('./kernel/worktree.js');
 const { reviewLockMessage } = require('./kernel/review-binding.js');
 const { migrateIfNeeded } = require('./migrate.js');
-const { catalogStateFingerprint, configuredExternalModelProvider, discoverExternalModels, providerReadiness } = require('./discovery.js');
+const { catalogStateFingerprint, configuredExternalModelProvider, discoverExternalModels, gatewayProbesDeferred, providerReadiness } = require('./discovery.js');
 const telemetry = require('./telemetry.js');
 const { forcedClaimReleaseGuidance, negativeControlRecoveryGuidance, routingDisabledMessage } = require('./refusal-guidance.js');
 const { canonicalPreparedDispatchExecutor, normalizePreparedDispatch } = require('./prepared-dispatch.js');
@@ -1585,6 +1585,14 @@ const {
 let refreshingRoutingProfileSeeds = false;
 const routingProfileSeedStates = new Map<string, string>();
 
+// SQ-485: the catalog-state seed refresh below is the only thing on the open path that reaches model-gateway, and
+// in a fresh process it always runs: discovery spawns `model-gateway catalog --refresh` for a stale catalog and a
+// `node -e fetch` probe of ANTHROPIC_BASE_URL, two synchronous children (~90-160 ms each, ~15 s each under an
+// Endpoint Security stall, SQ-478). Every hook is a fresh process that only reads the board, so it paid both on
+// every event. A process that declared gateway probes deferred (discovery.ts DEFER_GATEWAY_PROBES_KEY, set by
+// hooks/shared/sqlite-budget.ts for every hook) skips this refresh; the MCP server and the CLI still refresh on
+// open and whenever the catalog fingerprint moves, so the persisted seed routes a hook reads stay current.
+
 // Gateway slugs the seed profiles' own stored rows already pin. See starterGatewayCapabilitiesFor
 // (category-defaults.ts) for why they count as installed whatever live readiness says right now: without
 // them a readiness dip rewrites every Codex seed route to its default Claude route, and a dispatch in that
@@ -1760,7 +1768,7 @@ function database() {
     dbByHome.set(root, handle);
   }
   refreshReadonlyCategorySeedsForDataVersion(handle);
-  if (!refreshingRoutingProfileSeeds) {
+  if (!refreshingRoutingProfileSeeds && !gatewayProbesDeferred()) {
     refreshingRoutingProfileSeeds = true;
     try {
       refreshRoutingProfileSeedsForCatalogState(handle, root);

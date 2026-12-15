@@ -1,8 +1,21 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveClaudeHome } from './claude-home.js';
+import { resolveClaudeHome, resolveSidequestHome } from './claude-home.js';
+
+// SQ-485: a short-lived process that must not block on model-gateway (every Sidequest hook, the sweep worker and
+// the audit report) sets this key before its first board read. Discovery then never spawns a probe in that
+// process: the stored gateway catalog is used as-is (no `model-gateway catalog --refresh`), and the
+// ANTHROPIC_BASE_URL /v1/models answer comes from the cache a probing process last persisted, revalidated by a
+// detached single-flight child when it is older than its window. Those two synchronous children cost ~90-160 ms
+// each per hook, and ~15 s each under an Endpoint Security stall (SQ-478). lib/store.js reads the same key to skip
+// its open-time routing seed refresh.
+export const DEFER_GATEWAY_PROBES_KEY = Symbol.for('sidequest.defer-gateway-probes');
+
+export function gatewayProbesDeferred(): boolean {
+  return Reflect.get(globalThis, DEFER_GATEWAY_PROBES_KEY) === true;
+}
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,31}$/;
 
@@ -150,6 +163,7 @@ const gatewayRefreshAttempts = new Map<string, { at: number; refreshed: boolean 
 // file it left behind is current. Attempts are remembered per catalog file, so readiness and model listing
 // share one child process rather than spawning one each.
 function refreshGatewayCatalog(catalogPath: string): CatalogData | null {
+  if (gatewayProbesDeferred()) return null;
   const attempt = gatewayRefreshAttempts.get(catalogPath);
   const window = attempt?.refreshed ? CATALOG_STALE_MS : REFRESH_RETRY_MS;
   if (!attempt || Date.now() - attempt.at > window) {
@@ -309,13 +323,112 @@ function httpExternalModels(): ExternalModel[] {
   const cached = httpModelCache && httpModelCache.baseUrl === baseUrl ? httpModelCache : null;
   const window = cached?.models ? CATALOG_STALE_MS : REFRESH_RETRY_MS;
   if (cached && Date.now() - cached.at <= window) return cached.models ?? [];
+  if (gatewayProbesDeferred()) {
+    const persisted = persistedHttpModels(baseUrl);
+    if (!persisted || Date.now() - persisted.at > (persisted.models ? CATALOG_STALE_MS : REFRESH_RETRY_MS)) {
+      revalidateHttpModelsDetached(baseUrl);
+    }
+    const usable = persisted && Date.now() - persisted.at <= PERSISTED_HTTP_MODELS_MAX_AGE_MS ? persisted.models : null;
+    httpModelCache = { baseUrl, at: Date.now(), models: usable };
+    return usable ?? [];
+  }
   const rows = fetchModelRows(baseUrl);
   const used = new Set<string>();
   const models = rows
     ? rows.map((row) => httpModelFromRow(row, used)).filter((model): model is ExternalModel => model !== null)
     : null;
   httpModelCache = { baseUrl, at: Date.now(), models };
+  persistHttpModels(baseUrl, models);
   return models ?? [];
+}
+
+// ------------------------------------------------- cross-process /v1/models cache (SQ-485)
+//
+// Every probing process records what the endpoint answered, stamped with when, so a deferred process (a hook)
+// can answer from it without spawning. Probing processes never read it: the CLI and the MCP server keep the exact
+// per-process windows above. A deferred process trusts an entry for up to a day, so a SessionStart after an idle
+// night still lists the routes the endpoint last served rather than none; past its window it also starts one
+// detached revalidation (lock-guarded, so concurrent hooks start one between them) whose answer the next event
+// reads. A missing or unreadable file reads as "never probed", never as an error.
+const PERSISTED_HTTP_MODELS_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const REVALIDATE_LOCK_STALE_MS = 60 * 1000;
+
+interface PersistedHttpModels { at: number; models: ExternalModel[] | null }
+
+export function discoveryCacheFile(): string {
+  return path.join(resolveSidequestHome(), 'hook-state', 'gateway-discovery.json');
+}
+
+function persistedHttpModels(baseUrl: string): PersistedHttpModels | null {
+  const data = readJsonSafe(discoveryCacheFile());
+  const entry = isRecord(data) && isRecord(data.http) ? data.http[baseUrl] : null;
+  if (!isRecord(entry) || typeof entry.at !== 'number' || !Number.isFinite(entry.at)) return null;
+  if (entry.models === null) return { at: entry.at, models: null };
+  if (!Array.isArray(entry.models)) return null;
+  const models = entry.models.filter((model): model is ExternalModel => isRecord(model)
+    && ['slug', 'id', 'label', 'provider', 'source'].every((key) => typeof model[key] === 'string'));
+  return { at: entry.at, models };
+}
+
+function persistHttpModels(baseUrl: string, models: ExternalModel[] | null): void {
+  const file = discoveryCacheFile();
+  const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    const current = readJsonSafe(file);
+    const http = isRecord(current) && isRecord(current.http) ? { ...current.http } : {};
+    http[baseUrl] = { at: Date.now(), models };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(temporary, JSON.stringify({ http }) + '\n');
+    fs.renameSync(temporary, file);
+  } catch {
+    // Advisory: a failed write only means the next deferred reader revalidates.
+  } finally {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* already renamed or never written */ }
+  }
+}
+
+function acquireRevalidateLock(lockFile: string): boolean {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+      fs.writeFileSync(lockFile, String(Date.now()), { flag: 'wx' });
+      return true;
+    } catch (error) {
+      if (!isRecord(error) || error.code !== 'EEXIST') return false;
+      try {
+        if (Date.now() - fs.statSync(lockFile).mtimeMs <= REVALIDATE_LOCK_STALE_MS) return false;
+        fs.rmSync(lockFile, { force: true });
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+// Detached, stdio ignored and unref'd, so the hook never waits on it and it never writes to the session's stdout.
+// The child is a normal (non-deferred) process: it probes once, persists the answer, and drops the lock.
+const REVALIDATE_SCRIPT = 'const [m,l]=process.argv.slice(1);try{require(m).revalidatePersistedHttpModels()}'
+  + "finally{try{require('node:fs').rmSync(l,{force:true})}catch{}}";
+
+function revalidateHttpModelsDetached(baseUrl: string): void {
+  const lockFile = `${discoveryCacheFile()}.lock`;
+  if (!acquireRevalidateLock(lockFile)) return;
+  try {
+    const child = spawn(process.execPath, ['-e', REVALIDATE_SCRIPT, __filename, lockFile], {
+      detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ANTHROPIC_BASE_URL: baseUrl },
+    });
+    child.on('error', () => { try { fs.rmSync(lockFile, { force: true }); } catch { /* best effort */ } });
+    child.unref();
+  } catch {
+    try { fs.rmSync(lockFile, { force: true }); } catch { /* best effort */ }
+  }
+}
+
+/** Probe ANTHROPIC_BASE_URL now and persist the answer. The detached revalidation child's entry point. */
+export function revalidatePersistedHttpModels(): void {
+  httpModelCache = null;
+  httpExternalModels();
 }
 
 // Readiness for a provider whose rows came off the endpoint. There is no
@@ -402,7 +515,7 @@ export function providerReadiness(provider: string): ProviderReadiness | null {
 function currentCatalog(catalogPath: string, schemas: ReadonlySet<number>): CatalogData | null {
   const storedCatalog = readCatalogSafe(catalogPath);
   const usable = usableCatalog(storedCatalog, schemas);
-  if (usable || !isRecord(storedCatalog)) return usable;
+  if (usable || !isRecord(storedCatalog) || gatewayProbesDeferred()) return usable;
   return usableCatalog(refreshGatewayCatalog(catalogPath), schemas);
 }
 

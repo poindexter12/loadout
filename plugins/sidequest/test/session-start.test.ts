@@ -162,6 +162,29 @@ test('the sweep worker budget replaces the server lock policy with one bounded w
   }
 });
 
+// SQ-485 rework: the worker defers gateway probes from its own entrypoint. Its exported budget helper must not,
+// because the flag is process-global: a caller that installed the budget in-process (as the test above does) then
+// opened every later board without the routing seed refresh, and the next test's worker had no pins to report.
+test('installing the sweep worker budget leaves its caller free to refresh routing seeds', () => {
+  const DEFER_KEY = Symbol.for('sidequest.defer-gateway-probes');
+  const previousPolicy = Reflect.get(globalThis, BUSY_POLICY_KEY);
+  const previousDefer = Reflect.get(globalThis, DEFER_KEY);
+  try {
+    Reflect.deleteProperty(globalThis, DEFER_KEY);
+    handoff.installSweepWorkerBudget();
+    assert.equal(Reflect.get(globalThis, DEFER_KEY), undefined,
+      'installSweepWorkerBudget must not defer gateway probes for the process that calls it');
+    const worker = fs.readFileSync(path.join(PLUGIN_ROOT, 'hooks', 'sweep-worktrees.js'), 'utf8');
+    assert.match(worker, /Symbol\.for\(['"]sidequest\.defer-gateway-probes['"]\),\s*true\)/,
+      'the detached sweep worker entrypoint still defers its own gateway probes');
+  } finally {
+    if (previousPolicy === undefined) Reflect.deleteProperty(globalThis, BUSY_POLICY_KEY);
+    else Reflect.set(globalThis, BUSY_POLICY_KEY, previousPolicy);
+    if (previousDefer === undefined) Reflect.deleteProperty(globalThis, DEFER_KEY);
+    else Reflect.set(globalThis, DEFER_KEY, previousDefer);
+  }
+});
+
 test('session-start returns without waiting on its sweep, and the sweep reports on the next start', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'sq-session-start-detach-home-'));
   const gateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sq-session-start-gate-'));

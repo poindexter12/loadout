@@ -80,6 +80,7 @@ test('SQ-389: the scrub removes every inherited SIDEQUEST_* knob and keeps the o
     SIDEQUEST_HOST_SLEEP_DETECTION: '0',
     SIDEQUEST_CLAUDE_HOME: '/live/claude',
     SIDEQUEST_DISCOVERY_DIRS: '/live/discovery',
+    SIDEQUEST_REGISTRY_HOME: '/live/registry-home',
     SIDEQUEST_FULL_SUITE_PHASE_BUDGET_MS: '5400000',
     SIDEQUEST_COMPACTION_POLICY: 'pin',
     SIDEQUEST_CLAIM_TTL_MIN: '5',
