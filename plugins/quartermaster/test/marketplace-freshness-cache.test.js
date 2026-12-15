@@ -8,9 +8,13 @@ const test = require('node:test');
 const {
   CACHE_MAX_AGE_MS,
   cacheFile,
+  DETACHED_FLAG,
   cacheIsCurrent,
+  lockFile,
   readCache,
   refreshCache,
+  refreshInBackground,
+  refreshSingleFlight,
 } = require('../hooks/marketplace-freshness-cache.js');
 
 function environmentFor(home) {
@@ -89,6 +93,69 @@ test('records a failed remote request as unavailable for the cache lifetime', as
     assert.equal(cache.unavailable, true);
     assert.equal(cache.manifest, undefined);
     assert.equal(cacheIsCurrent(cache, 1_000 + CACHE_MAX_AGE_MS - 1), true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// SQ-480: SessionStart never waits on the network for this cache. A current cache costs no process; a stale one
+// starts one detached refresh, and concurrent refreshes collapse to one through the lock.
+test('a current cache starts no background refresh', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-freshness-'));
+  try {
+    const environment = environmentFor(home);
+    fs.mkdirSync(path.dirname(cacheFile(environment)), { recursive: true });
+    fs.writeFileSync(cacheFile(environment), JSON.stringify({ checkedAt: new Date(1_000).toISOString(), manifest: { plugins: [] } }));
+    const detached = [];
+    assert.equal(refreshInBackground({ environment, now: 1_001, detach: (...args) => { detached.push(args); return true; } }), false);
+    assert.deepEqual(detached, []);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a stale cache starts one detached refresh of this script', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-freshness-'));
+  try {
+    const environment = environmentFor(home);
+    const detached = [];
+    assert.equal(refreshInBackground({ environment, now: 1_000, detach: (...args) => { detached.push(args); return true; } }), true);
+    assert.equal(detached.length, 1);
+    const [script, args, options] = detached[0];
+    assert.equal(script, path.join(__dirname, '..', 'hooks', 'marketplace-freshness-cache.js'));
+    assert.deepEqual(args, [DETACHED_FLAG]);
+    assert.equal(options.env, environment);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a refresh already in flight makes another one a no-op', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-freshness-'));
+  try {
+    const environment = environmentFor(home);
+    fs.mkdirSync(path.dirname(lockFile(environment)), { recursive: true });
+    fs.writeFileSync(lockFile(environment), 'other refresh\n');
+    const result = await refreshSingleFlight({
+      environment,
+      requestManifest: async () => { throw new Error('must not request while another refresh holds the lock'); },
+    });
+    assert.equal(result, null);
+    assert.equal(readCache(fs, environment), null);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a single-flight refresh writes the cache and releases its lock', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'marketplace-freshness-'));
+  try {
+    const environment = environmentFor(home);
+    const manifest = { plugins: [{ name: 'quartermaster', version: '1.0.0' }] };
+    const result = await refreshSingleFlight({ environment, now: Date.now(), requestManifest: async () => manifest });
+    assert.deepEqual(result.manifest, manifest);
+    assert.deepEqual(readCache(fs, environment).manifest, manifest);
+    assert.equal(fs.existsSync(lockFile(environment)), false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

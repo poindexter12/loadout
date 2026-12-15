@@ -58,20 +58,32 @@ function resupplyNudge(projectDir) {
   return `quartermaster: ${status.unanalyzedSessions} sessions since the last resupply, with ${status.frictionEvents} friction events recorded (permission denials, interrupts, corrections; refusals from gates that do not apply to this project are excluded). The Stop-time offer will hold one real pause open so you briefly offer the user a focused optimization round for their development system, setup, tooling, or workflow. Run the quartermaster resupply skill after they say yes, or automatically if they have explicitly given standing permission for these rounds. Nothing has been analyzed yet, and each recommendation still needs separate approval unless their standing permission also covers that exact class of change.`;
 }
 
-function main() {
-  const data = readStdin();
-  if (data.source && data.source !== 'startup') return;
-  const projectDir = process.env.CLAUDE_PROJECT_DIR || data.cwd || process.cwd();
+/**
+ * The startup-only charter and resupply nudge as one additionalContext string, or '' when there is
+ * nothing to say. session-start.js runs this in-process; main() keeps the standalone hook contract.
+ */
+function nudgeContext(data = {}, environment = process.env) {
+  if (data.source && data.source !== 'startup') return '';
+  const projectDir = environment.CLAUDE_PROJECT_DIR || data.cwd || process.cwd();
 
   const parts = [];
   if (!seededSelfImprovementRuleExists(projectDir)) parts.push(CAPABILITY_CHARTER);
   const nudge = resupplyNudge(projectDir);
   if (nudge) parts.push(nudge);
-  if (parts.length) emit(parts.join('\n\n'));
+  return parts.join('\n\n');
 }
 
-try {
-  main();
-} catch {
-  process.exit(0);
+function main() {
+  const context = nudgeContext(readStdin());
+  if (context) emit(context);
 }
+
+if (require.main === module) {
+  try {
+    main();
+  } catch {
+    process.exit(0);
+  }
+}
+
+module.exports = { CAPABILITY_CHARTER, nudgeContext };

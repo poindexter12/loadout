@@ -5,10 +5,14 @@ const fs = require('node:fs');
 const https = require('node:https');
 const path = require('node:path');
 const { claudeDir } = require('../lib/paths.js');
+const { detachNode, tryLock } = require('./lib/detach.js');
 
 const CACHE_MAX_AGE_MS = 60 * 60 * 1000;
 const MARKETPLACE_URL = 'https://raw.githubusercontent.com/poindexter12/loadout/main/.claude-plugin/marketplace.json';
 const REQUEST_TIMEOUT_MS = 5_000;
+// A refresh holds the lock for at most one request; a lock this old belongs to a child that died.
+const LOCK_STALE_MS = 30_000;
+const DETACHED_FLAG = '--detached';
 
 function cacheFile(environment = process.env) {
   return path.join(claudeDir(environment), 'loadout', 'marketplace-freshness.json');
@@ -80,21 +84,63 @@ async function refreshCache(options = {}) {
   }
 }
 
-async function main() {
-  process.stdout.write(`${JSON.stringify({ async: true, asyncTimeout: REQUEST_TIMEOUT_MS + 1_000 })}\n`);
-  await refreshCache();
+function lockFile(environment = process.env) {
+  return `${cacheFile(environment)}.lock`;
 }
 
-if (require.main === module) main();
+/**
+ * Single-flight refresh for the detached child: when another child already holds the lock, or the
+ * cache turned current while this one was starting, it does nothing. Returns the cache it left, or null
+ * when it skipped.
+ */
+async function refreshSingleFlight(options = {}) {
+  const now = options.now ?? Date.now();
+  if (cacheIsCurrent(readCache(options.fileSystem, options.environment), now)) return null;
+  let release;
+  try {
+    release = tryLock(lockFile(options.environment), { staleMs: LOCK_STALE_MS });
+  } catch {
+    return null;
+  }
+  if (!release) return null;
+  try {
+    return await refreshCache(options);
+  } finally {
+    release();
+  }
+}
+
+/**
+ * SessionStart side: the cache produces no session context, so the hook never waits on the network.
+ * A current cache costs one file read and no process; a stale one starts a detached refresh and
+ * returns at once (US-10 detach rule).
+ */
+function refreshInBackground(options = {}) {
+  const now = options.now ?? Date.now();
+  if (cacheIsCurrent(readCache(options.fileSystem, options.environment), now)) return false;
+  return (options.detach || detachNode)(__filename, [DETACHED_FLAG], { env: options.environment });
+}
+
+async function main() {
+  // The detached child, and any direct run, refresh silently: nothing here writes session output.
+  await refreshSingleFlight();
+}
+
+if (require.main === module) main().catch(() => {});
 
 module.exports = {
   CACHE_MAX_AGE_MS,
+  DETACHED_FLAG,
+  LOCK_STALE_MS,
   MARKETPLACE_URL,
   REQUEST_TIMEOUT_MS,
   cacheFile,
   cacheIsCurrent,
+  lockFile,
   readCache,
   refreshCache,
+  refreshInBackground,
+  refreshSingleFlight,
   requestManifest,
   writeCache,
 };
