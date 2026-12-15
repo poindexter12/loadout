@@ -17,6 +17,7 @@ export const sandboxOwnedEnvironmentVariables: readonly string[] = [
   'SIDEQUEST_HOME',
   'SIDEQUEST_AGENTS_DIR',
   'SIDEQUEST_HOST_SLEEP_DETECTION',
+  'SIDEQUEST_REGISTRY_HOME',
   // Pinned by scripts/test-full.mjs for the functional phase it spawns.
   'SIDEQUEST_CLAUDE_HOME',
   'SIDEQUEST_DISCOVERY_DIRS',

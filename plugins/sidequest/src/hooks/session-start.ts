@@ -9,6 +9,7 @@ import { initializeCompactionState, isPrimarySession, isReplacementCompaction } 
 import { runSweep } from './shared/sweep-handoff.js';
 import { runAuditHandoff } from './shared/audit-handoff.js';
 import { registerSweepSession } from './shared/worktree-sweep.js';
+import { ensureBreadcrumbDetached } from './shared/registry-breadcrumb.js';
 import { projectSlugFor, questionSummaryLine, routedOpenQuestions } from './shared/questions.js';
 import { diagnosticWorktreeWarning } from './diagnostic-worktree-warning.js';
 import { reportLoadedSidequestVersion, sidequestReloadWarning } from '../lib/plugin-freshness.js';
@@ -191,6 +192,10 @@ function emit(context: string, notice: string, initialUserMessage = ''): void {
 }
 
 async function main(): Promise<void> {
+  // SQ-485: the registry breadcrumb used to be a second SessionStart node process (registry-writer.js). It adds no
+  // context, so it is checked here and, only when stale, written by a detached single-flight child. Before stdin, so
+  // a start with an unreadable payload still keeps the breadcrumb current, as the separate hook did.
+  try { ensureBreadcrumbDetached(); } catch (_) {}
   const data = readStdin();
   if (!data) return;
   const sessionId = stringField(data, 'session_id', 'sessionId') || process.env.CLAUDE_CODE_SESSION_ID || '';

@@ -50,6 +50,10 @@ function failOpen(error) {
   process.exit(0);
 }
 installBudget(failOpen);
+deferGatewayProbes();
+function deferGatewayProbes() {
+  Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
+}
 
 // src/lib/exec-names.ts
 var EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);

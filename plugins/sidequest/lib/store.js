@@ -21,7 +21,7 @@ const { preferredWorktreeIntegrationTarget, agentWorktreePath, agentWorktreeCand
 const { canonicalPath, checkoutInstanceIdentity, checkoutLayout, createWorktreeLease, worktreeResumeDecision, isCanonicalRegisteredWorktree } = require("./kernel/worktree.js");
 const { reviewLockMessage } = require("./kernel/review-binding.js");
 const { migrateIfNeeded } = require("./migrate.js");
-const { catalogStateFingerprint, configuredExternalModelProvider, discoverExternalModels, providerReadiness } = require("./discovery.js");
+const { catalogStateFingerprint, configuredExternalModelProvider, discoverExternalModels, gatewayProbesDeferred, providerReadiness } = require("./discovery.js");
 const telemetry = require("./telemetry.js");
 const { forcedClaimReleaseGuidance, negativeControlRecoveryGuidance, routingDisabledMessage } = require("./refusal-guidance.js");
 const { canonicalPreparedDispatchExecutor, normalizePreparedDispatch } = require("./prepared-dispatch.js");
@@ -1688,7 +1688,7 @@ function database() {
     dbByHome.set(root, handle);
   }
   refreshReadonlyCategorySeedsForDataVersion(handle);
-  if (!refreshingRoutingProfileSeeds) {
+  if (!refreshingRoutingProfileSeeds && !gatewayProbesDeferred()) {
     refreshingRoutingProfileSeeds = true;
     try {
       refreshRoutingProfileSeedsForCatalogState(handle, root);

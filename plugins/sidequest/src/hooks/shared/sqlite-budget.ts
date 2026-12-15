@@ -78,6 +78,17 @@ function boardBusy(error: unknown): boolean {
 }
 
 installBudget(failOpen);
+deferGatewayProbes();
+
+/**
+ * SQ-485: a hook process never spawns a synchronous model-gateway probe. Without this every hook's first board
+ * read ran the routing seed refresh, which spawned `model-gateway catalog --refresh` and a `node -e fetch` of
+ * /v1/models (~90-160 ms each, ~15 s each under an Endpoint Security stall). lib/store.js then skips that refresh
+ * and lib/discovery.js answers from the stored catalog and its persisted /v1/models cache (DEFER_GATEWAY_PROBES_KEY).
+ */
+export function deferGatewayProbes(): void {
+  Reflect.set(globalThis, Symbol.for('sidequest.defer-gateway-probes'), true);
+}
 
 /**
  * Switch this hook to fail closed when the board lock budget runs out: it writes this hook's own deny, which

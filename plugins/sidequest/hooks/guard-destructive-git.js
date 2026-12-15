@@ -80,6 +80,10 @@ function boardBusy(error) {
   return boardBusy(Reflect.get(error, "cause"));
 }
 installBudget(failOpen);
+deferGatewayProbes();
+function deferGatewayProbes() {
+  Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.defer-gateway-probes"), true);
+}
 function failClosedOnBoardBusy(hookEventName = "PreToolUse") {
   failClosedEvent = hookEventName;
   installBudget(failClosed);
