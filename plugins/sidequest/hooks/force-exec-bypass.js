@@ -31,6 +31,9 @@ var failClosedEvent = null;
 function hookName() {
   return import_node_path.default.basename(process.argv[1] || "hook", ".js");
 }
+var TICKET_LOCK_WAIT_POLICY_KEY = /* @__PURE__ */ Symbol.for("sidequest.ticket-lock-wait-policy");
+var HOOK_TICKET_LOCK_WAIT_MS = 4e3;
+Reflect.set(globalThis, TICKET_LOCK_WAIT_POLICY_KEY, Object.freeze({ label: "hook", waitMs: HOOK_TICKET_LOCK_WAIT_MS }));
 function installBudget(onExhausted) {
   Reflect.set(globalThis, SQLITE_BUSY_POLICY_KEY, Object.freeze({
     label: "hook",
@@ -635,6 +638,20 @@ function dispatchAgentName(input) {
   if (refs.length !== 1 || dispatched.length && !launch) return null;
   return dispatchLaunchName(refs[0]);
 }
+function launchRecordRefusal(ref, recorded) {
+  if (recorded?.ok) return null;
+  const reason = recorded?.reason || "no_result";
+  if (reason === "prepared_compatibility_stale") {
+    return recorded?.message || `${ref}'s prepared dispatch was retired because its Sidequest install snapshot is stale.`;
+  }
+  if (reason === "busy") {
+    return `${ref}'s launch could not be recorded (busy): another Sidequest process holds ${ref}'s ticket lock. The spawn did not run and the dispatch is still prepared, so retry this same spawn in a few seconds; if it keeps failing, a long-running Sidequest writer is holding that lock.`;
+  }
+  if (reason === "not_prepared") {
+    return `${ref}'s launch could not be recorded (not_prepared): this spawn's token or executor no longer matches ${ref}'s prepared dispatch, because a later dispatch superseded the token or the attempt was retired. Re-run dispatch and spawn the spec it returns unchanged.`;
+  }
+  return `${ref}'s launch could not be recorded (${reason}). The spawn did not run; re-run dispatch and spawn the spec it returns unchanged.`;
+}
 function recordAuthoritativeLaunch(input, type, agentName) {
   const toolInput = toolInputOf(input);
   if (!toolInput) return null;
@@ -654,12 +671,13 @@ function recordAuthoritativeLaunch(input, type, agentName) {
         sessionId,
         agentName: agentName || toolInput.name
       });
-      if (recorded?.reason === "prepared_compatibility_stale") {
-        refusals.push(recorded.message || `${launch.ref}'s prepared dispatch was retired because its Sidequest install snapshot is stale.`);
-      }
+      const refusal = launchRecordRefusal(launch.ref, recorded);
+      if (refusal) refusals.push(refusal);
     }
   } catch (error) {
     refuseWhenBoardBusy(error);
+    const message = error instanceof Error ? error.message : String(error);
+    refusals.push(`the launch of ${launches.map((launch) => launch.ref).join(", ")} could not be recorded: ${message}. The spawn did not run; retry it, or re-run dispatch if it keeps failing.`);
   }
   return refusals.length ? `sidequest: ${refusals.join(" ")}` : null;
 }
