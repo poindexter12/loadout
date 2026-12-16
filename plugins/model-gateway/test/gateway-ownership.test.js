@@ -129,7 +129,7 @@ for (const state of ['unknown', 'foreign-install']) {
 
   test(`${state} startup refuses before cleanup, replacement or health HTTP`, async (t) => {
     // Startup's only allowed action here is the injected ownership resolution.
-    t.mock.method(fs, 'existsSync', () => assert.fail('startup must refuse before checking/installing the proxy'));
+    t.mock.method(fs, 'existsSync', () => assert.fail('startup must refuse before touching the filesystem'));
     const result = await gateway.startAll({
       resolveOwner: async () => ({ state, pid: 42, installRoot: '/foreign/model-gateway' }),
     });
@@ -150,60 +150,6 @@ test('unknown stopAll is retryable and preserves records until an unbound retry'
   state = 'unowned';
   assert.equal((await safe.stopAll({ resolveOwner, report: () => {} })).ok, true);
   assert.ok(removed > 0, 'the later unbound stop may clean records');
-});
-
-for (const missing of [null, undefined, { pid: 42, command: '' }]) {
-  test(`second recovery inspection ${JSON.stringify(missing)} does not permanently halt later recovery`, async () => {
-    let clock = 0;
-    let confirmed = false;
-    let started = 0;
-    const stopped = [];
-    const recovery = supervision.createProxyRecovery({
-      proxyBinary: 'fixture-proxy', probe: async () => started > 0, listening: async () => true,
-      owner: async () => 42, ownsProxy: async () => confirmed,
-      inspectProcess: async () => missing,
-      stop: async (pid) => stopped.push(pid), waitForRelease: async () => true,
-      start: async () => { started += 1; }, binaryExists: () => true,
-      now: () => clock, report: () => {}, probeFailureThreshold: 1,
-    });
-    assert.equal((await recovery.recover()).state, 'owner-unknown');
-    assert.deepEqual(stopped, []);
-    assert.equal(started, 0);
-    assert.equal((await recovery.recover()).state, 'backing-off');
-    confirmed = true; clock = 1000;
-    assert.equal((await recovery.recover()).state, 'recovered');
-    assert.deepEqual(stopped, [42]);
-    assert.equal(started, 1);
-  });
-}
-
-test('default proxy ownership remains retryable after null process inspection', async () => {
-  let clock = 0;
-  let available = false;
-  let started = false;
-  const proxyBinary = path.join(supervision.gatewayInstallRoot(), 'fixture-proxy');
-  const processes = new Map([[42, { pid: 42, parentPid: process.pid, command: `${proxyBinary} serve` }]]);
-  const recovery = supervision.createProxyRecovery({
-    proxyBinary, probe: async () => started, listening: async () => true,
-    owner: async () => 42, inspectProcess: async () => available ? processes.get(42) : null,
-    processTable: async () => processes, stop: async () => {}, waitForRelease: async () => true,
-    start: async () => { started = true; }, binaryExists: () => true,
-    now: () => clock, report: () => {}, probeFailureThreshold: 1,
-  });
-  assert.equal((await recovery.recover()).state, 'owner-unknown');
-  available = true; clock = 1000;
-  assert.equal((await recovery.recover()).state, 'recovered');
-});
-
-test('genuinely foreign proxy refuses both initial and subsequent recovery attempts', async () => {
-  const recovery = supervision.createProxyRecovery({
-    probe: async () => false, listening: async () => true, owner: async () => 42,
-    ownsProxy: async () => false, inspectProcess: async () => ({ command: 'foreign-server' }),
-    stop: async () => assert.fail('foreign signal'), start: async () => assert.fail('foreign replacement'),
-    binaryExists: () => true, now: () => 0, report: () => {}, probeFailureThreshold: 1,
-  });
-  assert.equal((await recovery.recover()).state, 'foreign-port-owner');
-  assert.equal((await recovery.recover()).state, 'foreign-port-owner');
 });
 
 test('Linux async discovery keeps the no-lsof /proc fallback and its deadline', async () => {

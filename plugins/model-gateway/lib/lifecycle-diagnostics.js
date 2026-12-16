@@ -3,7 +3,7 @@
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
-const { CLAUDE_CONFIG_DIR, DEFAULT_GATEWAY_PORTS, LIFECYCLE_LOG_PATH, PROXY_PORT, PUBLIC_SHIM_PORT } = require('./runtime.js');
+const { CLAUDE_CONFIG_DIR, DEFAULT_GATEWAY_PORTS, LIFECYCLE_LOG_PATH, PUBLIC_SHIM_PORT } = require('./runtime.js');
 
 const MAX_RECORDS = 200;
 const PARENT_COMMAND_MAX_CHARS = 300;
@@ -39,8 +39,8 @@ function callerProvenance() {
   return {
     home: process.env.HOME || null,
     configDir: CLAUDE_CONFIG_DIR,
-    derivedPorts: { shim: DEFAULT_GATEWAY_PORTS.shim, proxy: DEFAULT_GATEWAY_PORTS.proxy },
-    ports: { shim: PUBLIC_SHIM_PORT, proxy: PROXY_PORT },
+    derivedPorts: { shim: DEFAULT_GATEWAY_PORTS.shim },
+    ports: { shim: PUBLIC_SHIM_PORT },
     ppid: process.ppid,
     parentCommand: cachedParentCommand,
   };

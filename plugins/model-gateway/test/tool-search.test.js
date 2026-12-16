@@ -5,7 +5,7 @@ const { spawn } = require('node:child_process');
 const http = require('node:http');
 const path = require('node:path');
 const test = require('node:test');
-const { spawnGatewayProcess } = require('./support.js');
+const { codexSse, spawnGatewayProcess } = require('./support.js');
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 
@@ -71,24 +71,28 @@ function tool(name, deferLoading) {
   return definition;
 }
 
+// The tools a Responses request carries: top-level `tools`, or in the lite
+// form some Codex models use, an `additional_tools` input item.
+function codexTools(body) {
+  return body.tools || body.input.find((item) => item.type === 'additional_tools')?.tools || [];
+}
+
 test('Codex tool search resolves references while Anthropic passthrough stays byte-identical', async (t) => {
   let shimPort;
   const forwardedToCodex = [];
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
+  // A stand-in Codex backend: forwardedToCodex holds the Responses requests the
+  // direct backend sent it (support.js pins the fixture login for serve-shim).
+  const codex = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
       forwardedToCodex.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-sol', content: [] }));
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(codexSse({ model: 'gpt-5.6-sol' }));
     });
   });
-  const proxyPort = await new Promise((resolve) => proxy.listen(0, '127.0.0.1', () => resolve(proxy.address().port)));
-  t.after(() => proxy.close());
+  const codexPort = await new Promise((resolve) => codex.listen(0, '127.0.0.1', () => resolve(codex.address().port)));
+  t.after(() => codex.close());
 
   let forwardedToAnthropic;
   const anthropic = http.createServer((req, res) => {
@@ -109,7 +113,7 @@ test('Codex tool search resolves references while Anthropic passthrough stays by
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${codexPort}/backend-api/codex/responses`,
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
@@ -136,8 +140,8 @@ test('Codex tool search resolves references while Anthropic passthrough stays by
     tools,
   });
   assert.equal((await request(shimPort, '/v1/messages', initial)).status, 200);
-  assert.deepEqual(forwardedToCodex[0].tools.map(({ name }) => name), ['ToolSearch', 'Bash']);
-  assert.equal(forwardedToCodex[0].tools.some((entry) => 'defer_loading' in entry), false);
+  assert.deepEqual(codexTools(forwardedToCodex[0]).map(({ name }) => name), ['ToolSearch', 'Bash']);
+  assert.equal(codexTools(forwardedToCodex[0]).some((entry) => 'defer_loading' in entry), false);
 
   const followUpBody = {
     model: 'claude-gpt-5.6-sol',
@@ -164,16 +168,19 @@ test('Codex tool search resolves references while Anthropic passthrough stays by
   };
   const followUp = JSON.stringify(followUpBody);
   assert.equal((await request(shimPort, '/v1/messages', followUp)).status, 200);
-  assert.deepEqual(forwardedToCodex[1].tools.map(({ name }) => name), [
+  assert.deepEqual(codexTools(forwardedToCodex[1]).map(({ name }) => name), [
     'ToolSearch',
     'Bash',
     'mcp__sidequest_board__list',
   ]);
-  assert.equal(forwardedToCodex[1].tools.some((entry) => 'defer_loading' in entry), false);
-  assert.deepEqual(forwardedToCodex[1].messages[2].content[0].content, [
-    { type: 'text', text: 'Found one tool' },
-    { type: 'text', text: 'Tool reference: mcp__sidequest_board__list' },
-  ]);
+  assert.equal(codexTools(forwardedToCodex[1]).some((entry) => 'defer_loading' in entry), false);
+  // The tool_result reaches Codex as the ToolSearch call's output, with the
+  // tool_reference rewritten to text.
+  const searchOutput = forwardedToCodex[1].input.find((item) => item.type === 'function_call_output' && item.call_id === 'search-1');
+  assert.ok(searchOutput, JSON.stringify(forwardedToCodex[1].input));
+  const outputText = JSON.stringify(searchOutput.output);
+  assert.match(outputText, /Found one tool/);
+  assert.match(outputText, /Tool reference: mcp__sidequest_board__list/);
   assert.equal(JSON.stringify(forwardedToCodex[1]).includes('tool_reference'), false);
 
   const anthropicRaw = JSON.stringify({ ...followUpBody, model: 'claude-opus-4-8[1m]' }, null, 2);

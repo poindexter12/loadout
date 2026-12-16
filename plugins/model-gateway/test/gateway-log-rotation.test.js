@@ -1,12 +1,13 @@
 'use strict';
 
-// SQ-31: the gateway's append-only logs (proxy.log, guardian.log,
-// request-routes.jsonl) grew without any cap, and the route log created its
+// SQ-31: the gateway's append-only logs (guardian.log, request-routes.jsonl,
+// and proxy.log until SQ-493 removed claude-code-proxy) grew without any cap, and the route log created its
 // directory on every single request. These cover the size cap swept from
 // `ensure` and the hoisted directory creation.
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -36,7 +37,7 @@ test('the rotation cap is a const of 10MB', () => {
 
 test('rotates an oversized log into a single .1 predecessor and truncates in place', (t) => {
   const directory = temporaryDirectory(t);
-  const filePath = writeLog(directory, 'proxy.log', 40, 'o');
+  const filePath = writeLog(directory, 'app.log', 40, 'o');
   // The real writers (spawnSupervisedProxy, spawnDetached) hold the log open
   // in append mode for their whole lifetime. Rotation has to leave that fd
   // writing into the live file, not into the predecessor.
@@ -57,7 +58,7 @@ test('rotates an oversized log into a single .1 predecessor and truncates in pla
 
 test('leaves a log at or under the cap alone', (t) => {
   const directory = temporaryDirectory(t);
-  const filePath = writeLog(directory, 'proxy.log', 10, 'o');
+  const filePath = writeLog(directory, 'app.log', 10, 'o');
 
   assert.equal(commands.rotateOversizedLog(filePath, { capBytes: 10 }), null);
 
@@ -84,13 +85,13 @@ test('keeps at most one predecessor across repeated rotations', (t) => {
 test('an absent log is not an error', (t) => {
   const directory = temporaryDirectory(t);
 
-  assert.equal(commands.rotateOversizedLog(path.join(directory, 'proxy.log'), { capBytes: 10 }), null);
+  assert.equal(commands.rotateOversizedLog(path.join(directory, 'app.log'), { capBytes: 10 }), null);
   assert.deepEqual(fs.readdirSync(directory), []);
 });
 
 test('a failed copy reports and leaves the oversized log untouched', (t) => {
   const directory = temporaryDirectory(t);
-  const filePath = writeLog(directory, 'proxy.log', 40, 'o');
+  const filePath = writeLog(directory, 'app.log', 40, 'o');
   const reported = [];
   const fsImpl = {
     ...fs,
@@ -107,25 +108,25 @@ test('a failed copy reports and leaves the oversized log untouched', (t) => {
   assert.equal(fs.readFileSync(filePath, 'utf8'), 'o'.repeat(40));
   assert.equal(fs.existsSync(`${filePath}.1`), false);
   assert.equal(reported.length, 1);
-  assert.match(reported[0], /could not rotate .*proxy\.log: EROFS/);
+  assert.match(reported[0], /could not rotate .*app\.log: EROFS/);
 });
 
-test('rotatableLogPaths covers the three logs this plugin owns and dedupes', () => {
+test('rotatableLogPaths covers the two logs this plugin owns and dedupes', () => {
   const paths = commands.rotatableLogPaths({ directory: '/logs', routeLogPath: '/logs/request-routes.jsonl' });
 
-  assert.deepEqual(paths, ['/logs/proxy.log', '/logs/guardian.log', '/logs/request-routes.jsonl']);
-  assert.deepEqual(commands.ROTATED_LOG_NAMES, ['proxy.log', 'guardian.log']);
+  assert.deepEqual(paths, ['/logs/guardian.log', '/logs/request-routes.jsonl']);
+  // SQ-493: proxy.log is no longer written; retireLegacyProxy deletes a leftover one.
+  assert.deepEqual(commands.ROTATED_LOG_NAMES, ['guardian.log']);
 });
 
 test('rotatableLogPaths follows an overridden route-log path outside the logs directory', () => {
   const paths = commands.rotatableLogPaths({ directory: '/logs', routeLogPath: '/elsewhere/routes.jsonl' });
 
-  assert.deepEqual(paths, ['/logs/proxy.log', '/logs/guardian.log', '/elsewhere/routes.jsonl']);
+  assert.deepEqual(paths, ['/logs/guardian.log', '/elsewhere/routes.jsonl']);
 });
 
 test('the ensure-time sweep rotates every oversized log and skips the small ones', (t) => {
   const directory = temporaryDirectory(t);
-  writeLog(directory, 'proxy.log', 40, 'p');
   writeLog(directory, 'guardian.log', 40, 'g');
   writeLog(directory, 'request-routes.jsonl', 5, 'r');
   writeLog(directory, 'shim.log', 40, 's');
@@ -136,8 +137,7 @@ test('the ensure-time sweep rotates every oversized log and skips the small ones
     capBytes: 10,
   });
 
-  assert.deepEqual(rotated.map((entry) => path.basename(entry.path)), ['proxy.log', 'guardian.log']);
-  assert.equal(fs.statSync(path.join(directory, 'proxy.log')).size, 0);
+  assert.deepEqual(rotated.map((entry) => path.basename(entry.path)), ['guardian.log']);
   assert.equal(fs.statSync(path.join(directory, 'guardian.log')).size, 0);
   assert.equal(fs.readFileSync(path.join(directory, 'guardian.log.1'), 'utf8'), 'g'.repeat(40));
   // request-routes.jsonl is under the cap; shim.log and lifecycle.jsonl are
@@ -163,7 +163,7 @@ test('the sweep rotates an oversized route log', (t) => {
 
 // The sweep is only worth anything if `ensure` actually runs it, so this drives
 // the real CLI the way a hook does rather than calling the helper again.
-test('ensure sweeps an oversized gateway log', (t) => {
+test('ensure sweeps an oversized gateway log', async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-ensure-rotation-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = path.join(root, 'home');
@@ -176,28 +176,34 @@ test('ensure sweeps an oversized gateway log', (t) => {
   );
   const logs = path.join(home, '.claude', 'model-gateway', 'logs');
   fs.mkdirSync(logs, { recursive: true });
-  const proxyLog = path.join(logs, 'proxy.log');
+  const guardianLog = path.join(logs, 'guardian.log');
   const shimLog = path.join(logs, 'shim.log');
   // A literal, not the exported const: this test has to fail on a tree with no
   // rotation at all, which is exactly a tree where that const does not exist.
   const oversizedBytes = 11 * 1024 * 1024;
-  fs.writeFileSync(proxyLog, 'o'.repeat(oversizedBytes));
+  fs.writeFileSync(guardianLog, 'o'.repeat(oversizedBytes));
   fs.writeFileSync(shimLog, 's'.repeat(1024));
   const { ANTHROPIC_BASE_URL, ...environment } = process.env;
+  // The gateway port is held by a plain listener that is no gateway, so ensure
+  // sweeps, then refuses the port and starts nothing that could write a log.
+  const holder = http.createServer((request, response) => { response.writeHead(404); response.end(); });
+  await new Promise((resolve) => holder.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => holder.close(resolve)));
+  const port = String(holder.address().port);
 
-  const result = spawnGatewayProcessSync(process.execPath, [CLI, 'ensure'], {
+  const result = spawnGatewayProcessSync(process.execPath, [CLI, 'ensure', '--quiet'], {
     cwd: project,
     encoding: 'utf8',
     timeout: 120000,
-    isolatedOverrides: { CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9', CODEX_GATEWAY_PROXY_PORT: '9' },
+    isolatedOverrides: { CODEX_GATEWAY_PORT: port, CODEX_GATEWAY_WORKER_PORT: port },
     env: { ...environment, HOME: home, USERPROFILE: home },
   });
 
   assert.ifError(result.error);
   const output = `${result.stdout}${result.stderr}`;
   assert.equal(result.status, 0, output);
-  assert.equal(fs.statSync(proxyLog).size, 0, output);
-  assert.equal(fs.readFileSync(`${proxyLog}.1`, 'utf8').length, oversizedBytes);
+  assert.equal(fs.statSync(guardianLog).size, 0, output);
+  assert.equal(fs.readFileSync(`${guardianLog}.1`, 'utf8').length, oversizedBytes);
   assert.equal(fs.statSync(shimLog).size, 1024, 'ensure must not rotate a log outside the capped set');
 });
 

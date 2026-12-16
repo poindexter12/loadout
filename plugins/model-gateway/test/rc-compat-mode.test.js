@@ -21,8 +21,6 @@ const { createHostsBypassResolver } = require('../lib/request-worker.js');
 // Linux (32768+) and macOS (49152+) ephemeral ranges instead of a bind/close
 // reservation: no listen(0) elsewhere can be handed this port, and tests in
 // this file run sequentially, each stopping its shim before the next starts.
-// CODEX_GATEWAY_PROXY_PORT is '1' (deliberately unserved) rather than '0',
-// because an outbound request to :0 is retargeted to port 80 (SQ-346).
 const RC_COMPAT_TEST_PORT = 20000 + (process.pid % 5000);
 
 function waitForListeningPort(child) {
@@ -81,7 +79,6 @@ async function spawnShim(t, { compatPort, hostsFile, home, anthropicUpstream, so
       HOME: home,
       USERPROFILE: home,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '1',
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_COMPAT_PORT: String(compatPort),
       CODEX_GATEWAY_HOSTS_FILE: hostsFile,
@@ -588,7 +585,7 @@ test('serve-shim binds a second RC-compatibility listener only when the hosts en
 
   const catalog = await request(compatPort, 'GET', '/v1/models');
   assert.equal(catalog.status, 200);
-  assert.ok(JSON.parse(catalog.body).data.some((model) => model.id === 'claude-gpt-5.6-terra[1m]'));
+  assert.ok(JSON.parse(catalog.body).data.some((model) => model.id === 'claude-gpt-6-astra[1m]'), 'the pinned fixture account advertises its cached Codex rows');
 });
 
 test('serve-shim stays default-only when no hosts entry is present', async (t) => {
@@ -620,7 +617,7 @@ test('serve-shim accepts requests through ANTHROPIC_UNIX_SOCKET', async (t) => {
   assert.equal(health.ok, true);
   const catalog = await requestSocket(socketPath, 'GET', '/v1/models');
   assert.equal(catalog.status, 200);
-  assert.ok(JSON.parse(catalog.body).data.some((model) => model.id === 'claude-gpt-5.6-terra[1m]'));
+  assert.ok(JSON.parse(catalog.body).data.some((model) => model.id === 'claude-gpt-6-astra[1m]'), 'the pinned fixture account advertises its cached Codex rows');
 });
 
 // SQ-25: a socket file orphaned by an unclean worker death (the concurrent

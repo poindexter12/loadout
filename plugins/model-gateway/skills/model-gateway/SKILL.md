@@ -11,8 +11,8 @@ A local shim router this plugin owns gives Claude Code native access to the user
 subscription models. `ANTHROPIC_BASE_URL` points at the shim: requests for `claude-gpt-*` models
 are un-prefixed, translated from the Anthropic Messages API, and sent directly to the ChatGPT Codex
 backend (`https://chatgpt.com/backend-api/codex/responses`) with the Codex CLI login pinned for this
-Claude config tree (see "Codex account" below). claude-code-proxy is used only on the one-release
-`CODEX_GATEWAY_CODEX_BACKEND=proxy` escape hatch. `claude-gemini-*` models are
+Claude config tree (see "Codex account" below). claude-code-proxy is no longer used (SQ-493).
+`claude-gemini-*` models are
 un-prefixed and go to a local antigravity-claude-proxy (installed separately from
 https://github.com/badrisnarayanan/antigravity-claude-proxy or the `antigravity-claude-proxy`
 npm package; default http://127.0.0.1:18766, override
@@ -49,8 +49,12 @@ registry breadcrumb and `ensure --quiet` to one detached background process (ski
 holds its lock), so the line you see is the status that previous check recorded for this project, marked with
 its check time. A project with no recorded status falls back to `ensure.lastResult.json`, and only when that
 was a failure or "not set up". `setup` is one-shot and idempotent: it starts everything and checks the
-pinned Codex account (on the proxy escape hatch it also downloads the sha256-verified claude-code-proxy
-binary). Re-running it later is also the upgrade path. A newer cached Model Gateway version replaces an older sibling version from the same marketplace and plugin name. A different marketplace, plugin name, or non-cache install stays foreign and is refused.
+pinned Codex account. Re-running it later is also the upgrade path. After an update from a proxy-based
+version it stops the claude-code-proxy that tree's old gateway started (only through the gateway's own pid
+record and binary path, never by port, so another tool's proxy such as muximus's keeps running), removes
+the downloaded binary and leftovers in `$CLAUDE_CONFIG_DIR/model-gateway/`, prints what it removed, and
+says it left `~/.config/claude-code-proxy` alone (claude-code-proxy's own login; do not delete it for the
+user). A newer cached Model Gateway version replaces an older sibling version from the same marketplace and plugin name. A different marketplace, plugin name, or non-cache install stays foreign and is refused.
 
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/bin/model-gateway.js" setup
@@ -84,19 +88,14 @@ Restart remains necessary to surface new rows in `/model`: Claude Code reads the
 session start. `/reload-plugins` does not reload it. Restoring or refreshing auth on an already-wired
 install needs no restart of the current Claude Code process: the shim reads the pinned `auth.json` on
 every token load, so once the user logs in again with the pinned account (`CODEX_HOME=<dir> codex login`),
-the next request routes through cleanly. Settings, discovery-cache, plugin, or model-row changes do need a full restart of the affected project process. Keep these two recovery paths separate. On the proxy escape hatch only, the shim supervisor also probes the proxy's `/v1/models` endpoint
-while it runs, restarting a proxy that stays unavailable across consecutive checks with single-flight bounded
-backoff. A proxy that misses a single probe while it still holds its port is left alone, so a slow answer never
-costs a live request. It leaves a healthy proxy alone. Recovery output remains in `$CLAUDE_CONFIG_DIR/model-gateway/logs/guardian.log`; bounded lifecycle records in
-`$CLAUDE_CONFIG_DIR/model-gateway/logs/lifecycle.jsonl` identify supervisor, worker, and proxy PIDs, orderly
+the next request routes through cleanly. Settings, discovery-cache, plugin, or model-row changes do need a full restart of the affected project process. Keep these two recovery paths separate. Recovery output remains in `$CLAUDE_CONFIG_DIR/model-gateway/logs/guardian.log`; bounded lifecycle records in
+`$CLAUDE_CONFIG_DIR/model-gateway/logs/lifecycle.jsonl` identify supervisor and worker PIDs, orderly
 stop/restart requests, observed exits, and recovery outcomes. Use `doctor` to print the evidence path and
 the last observed exit. An OS termination or force-killed supervisor may leave no final record, so treat an
 absent exit record as absence of evidence, not a clean shutdown. Cleanup kills recorded PIDs only when the
 live command still identifies this install and the record matches its command or start time. A stale record is
 deleted without stopping its reused PID; `doctor` prints `stale pid
-file guardian: PID <pid> is now <command>`. Proxy recovery stops a listener using the shared proxy binary only
-when the live process tree proves it descends from the recovering supervisor. A matching shared binary alone
-never proves ownership. This matters when an agent is mid-orchestration
+file guardian: PID <pid> is now <command>`. This matters when an agent is mid-orchestration
 (e.g. dispatching Codex subagents through the gateway): do not tell the user to restart Claude Code just to
 bring auth back, or you kill the session that was about to use it.
 
@@ -116,7 +115,7 @@ To pin a tree:
    tree gets a `<dir>` placeholder, so ask the user which directory to use. Confirm with the user which
    account belongs in this tree.
 2. The user runs `CODEX_HOME=<dir> codex login` themselves; it opens a browser (suggest
-   `! CODEX_HOME=<dir> codex login` for a real TTY). `model-gateway login` does not do this in direct mode:
+   `! CODEX_HOME=<dir> codex login` for a real TTY). `model-gateway login` does not do this:
    it only prints the same two commands.
 3. Run `node "${CLAUDE_PLUGIN_ROOT}/bin/model-gateway.js" codex-account set --codex-home <dir>`. It prints
    `codex account pinned for this tree: <email> (account <id>), Codex home <dir>`. Read the email back to
@@ -136,7 +135,7 @@ same code as its state.
 
 The shim checks the identity on every token load and after every refresh. An unpinned tree or a
 mismatched login is refused with HTTP 401 before anything is sent to Codex, with the guidance in the
-message. No refusal falls back to another login, the proxy, or Anthropic. While a tree is not usable, no Codex rows are advertised. Codes and the fix for each:
+message. No refusal falls back to another login or to Anthropic. While a tree is not usable, no Codex rows are advertised. Codes and the fix for each:
 
 - `unpinned`, `invalid-pin`: pin the tree as above.
 - `identity-mismatch`: the login in the pinned Codex home is now a different account (the message names
@@ -151,13 +150,7 @@ New Codex models come from the pinned login's `models_cache.json`, which the Cod
 runs. To pick up a newly released model, the user runs `CODEX_HOME=<dir> codex` once; the shim rereads the
 cache within a minute (or at once on `ensure`), and a full Claude Code restart shows the row in `/model`.
 
-**Escape hatch.** `CODEX_GATEWAY_CODEX_BACKEND=proxy` routes Codex through claude-code-proxy for one more
-release: `setup` downloads it, `login` (browser OAuth; `--device` for headless) signs it in with the login in
-`~/.config/claude-code-proxy/`, and the supervisor watches it. That login is shared by every tree, which is
-the cross-account leak the direct backend exists to close, so suggest it only when the user asks or the
-direct backend is broken. The variable must be in the environment of Claude Code and the gateway commands;
-restart the gateway (`stop`, then `setup`) after changing it. `status` and `doctor` print
-`codex backend: direct (...)` or `codex backend: proxy (...)`, so check that line before diagnosing.
+`CODEX_GATEWAY_CODEX_BACKEND` no longer exists: there is no proxy backend to switch to.
 
 ## Selecting models
 
@@ -252,23 +245,21 @@ reversible workaround:
 `doctor` prints the full model-window table: backend and picker ids, backend and advertised windows,
 Claude Code's resolved client window and compaction point, sentry mode and trigger, and the measurement
 date. It includes Codex, Grok, and native Claude pin rows. Its model-id check is useful for stale shim ids,
-but a `PASS` does not prove every supported model is present. On the direct backend a missing model
+but a `PASS` does not prove every supported model is present. A missing model
 means the pinned login's `models_cache.json` does not list it: have the user run `CODEX_HOME=<dir> codex`
-once, then fully restart Claude Code. On the proxy escape hatch, a proxy from 0.1.14 through 0.1.35 can
-omit GPT-6 Astra while this check passes; Astra requires claude-code-proxy 0.1.36 or newer, so rerun
-`setup` to fetch the latest release. A `models.json` edit cannot add a Codex row. A `FAIL` naming missing and extra ids means the shim is stale even when its version
+once, then fully restart Claude Code. A `models.json` edit cannot add a Codex row. A `FAIL` naming missing and extra ids means the shim is stale even when its version
 matches: restart it through the normal `ensure` or `setup` path, then restart Claude Code sessions so the
 picker re-discovers the rows.
 
 Logs live in `$CLAUDE_CONFIG_DIR/model-gateway/logs/`. `guardian.log` has recovery output; `lifecycle.jsonl`
 has bounded process evidence that `doctor` summarizes; `ensure` records there also name the caller's
-`HOME`, config dir, derived ports and parent pid. Ports are per account tree: shim 18764 and
-proxy 18765 apply only to the default tree (a config dir that is physically `~/.claude` under either
+`HOME`, config dir, derived ports and parent pid. Ports are per account tree: shim 18764 applies
+only to the default tree (a config dir that is physically `~/.claude` under either
 `$HOME` or the passwd home, so an overridden `HOME` does not move the port). Every other config dir
-derives a stable even/odd pair in 20000-27999 from its path, so two accounts never share a gateway.
-Override with `CODEX_GATEWAY_PORT` / `CODEX_GATEWAY_PROXY_PORT` (also the remedy for a rare
+derives a stable even port in 20000-27999 from its path, so two accounts never share a gateway.
+Override with `CODEX_GATEWAY_PORT` (also the remedy for a rare
 derived-port collision), but the env block and running processes must agree. A shim never serves
-another account's sessions. The guardian pid record names its shim and proxy ports. When a caller
+another account's sessions. The guardian pid record names its shim port. When a caller
 derives a different port than the healthy gateway already recorded in the same state dir, `ensure`
 leaves that gateway running, starts nothing, and prints `model-gateway: WARNING: port mismatch` naming
 both ports, the caller's `HOME` and config dir: fix that caller (drop its `HOME` override or set the
@@ -294,12 +285,9 @@ that owns it, or set the port overrides for this account.
 - **Codex sessions drop while this plugin's suite runs**: this version scopes fixture cleanup to
   the test gateway home, so the suite never touches the installed gateway. If it happens after
   updating, run `doctor` and include its supervisor conflict line and lifecycle evidence.
-- **Codex models error, Claude models fine**: start with `doctor`. On the direct backend, a 401
+- **Codex models error, Claude models fine**: start with `doctor`. A 401
   `authentication_error` is a Codex account refusal; its code and fix are in "Codex account". A 429
   is the Codex plan's rate limit, not Anthropic's. A 413 `request_too_large` is a context overflow.
-  On the proxy escape hatch, check `login` state (`doctor` shows auth), then the proxy log; OpenAI
-  gates non-Codex clients by request fingerprint, so a proxy whose requests die mid-stream may need
-  re-running `setup` (it fetches the latest release).
 - **Lifecycle refuses an unidentified listener**: startup, stop, supervisor replacement, drain, and
   worker restart require positive shim listener ownership before cleanup or control HTTP. A bound port
   with no discoverable PID, missing command line, or failed inspection stays untouched. Retry `ensure`
@@ -319,19 +307,7 @@ that owns it, or set the port overrides for this account.
   out still reports ready if a final authoritative check finds the gateway actually serving. Together
   these close the 2026-09-14 incident where two concurrent `ensure`s each tore down, on one bad probe,
   a supervisor that had been healthy for 16 hours.
-- **Proxy recovery cannot confirm ownership**: three consecutive failed health probes are required
-  before recovering a still-bound proxy. Ownership probes use `CODEX_GATEWAY_PROBE_TIMEOUT_MS`
-  (2 seconds by default). An inspection failure stays retryable: recovery leaves the listener alone,
-  records `owner-unknown` when process inspection is inconclusive, and tries again after backoff.
-  Linux discovery retains the `/proc` fallback when `lsof` is unavailable. Shutdown kills and reaps
-  probe children. A confirmed foreign owner is refused and never replaced. Account-specific state
-  and socket paths remain isolated.
-- **`doctor` shows `Not authenticated` right after an upgrade (proxy escape hatch only)**: bumping the proxy binary (e.g.
-  0.1.10 → 0.1.17 via `setup`) can invalidate the credential the old version accepted — the new
-  binary reads it as not authenticated and `setup` stops before wiring. Fix: re-run `login`, then
-  `setup` again to finish. Until then every Codex model is down, so any run that routes to
-  Codex (a whole sidequest board of Codex-tier tickets, for one) stalls entirely.
-- **A Codex model (for example GPT-6 Astra) is missing from `/model`**: on the direct backend, check `codex-account show` first, then whether the pinned home's `models_cache.json` lists the model. If not, the user runs `CODEX_HOME=<dir> codex` once so the CLI refreshes it, then fully restarts Claude Code. If the cache still omits it, that account's plan does not offer it. On the proxy escape hatch, Astra requires claude-code-proxy 0.1.36 or newer; re-run `setup` to fetch the latest GitHub release. Do not propose `models.json`: it cannot add a Codex row.
+- **A Codex model (for example GPT-6 Astra) is missing from `/model`**: check `codex-account show` first, then whether the pinned home's `models_cache.json` lists the model. If not, the user runs `CODEX_HOME=<dir> codex` once so the CLI refreshes it, then fully restarts Claude Code. If the cache still omits it, that account's plan does not offer it. On the proxy escape hatch, Astra requires claude-code-proxy 0.1.36 or newer; re-run `setup` to fetch the latest GitHub release. Do not propose `models.json`: it cannot add a Codex row.
 - **No "From gateway" rows in /model**: discovery is off (`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY`
   missing), Claude Code < v2.1.129, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is set (it
   disables discovery), or RC-compatibility is active. Claude Code only refetches discovery with an

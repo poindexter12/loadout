@@ -7,7 +7,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { spawnGatewayProcess } = require('./support.js');
+const { codexSse, spawnGatewayProcess } = require('./support.js');
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 
@@ -74,13 +74,14 @@ async function waitForShim(port) {
   }, 'shim did not start');
 }
 
-async function spawnShim(t, proxyPort, extraEnv = {}) {
+// SQ-493: `codexPort` is a stand-in Codex backend (codexBackend below).
+async function spawnShim(t, codexPort, extraEnv = {}) {
   const requestedShimPort = '0';
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: requestedShimPort,
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${codexPort}/backend-api/codex/responses`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       ...extraEnv,
     },
@@ -92,16 +93,18 @@ async function spawnShim(t, proxyPort, extraEnv = {}) {
   return shimPort;
 }
 
-function modelProxy(onRequest) {
+// A stand-in Codex backend (Responses API); `onRequest` answers.
+function codexBackend(onRequest) {
   return http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }, { id: 'gpt-5.6-terra' }] }));
-    }
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => onRequest(req, Buffer.concat(chunks), res));
   });
+}
+
+function sendCodex(res, text = 'ok') {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(codexSse({ text }));
 }
 
 async function telemetryCollector(t) {
@@ -145,18 +148,17 @@ const directBody = JSON.stringify({
 
 test('emits a linked metadata-only route span and strips trace and auth before Codex', async (t) => {
   let upstream;
-  const proxy = modelProxy((req, body, res) => {
+  const codex = codexBackend((req, body, res) => {
     upstream = { headers: req.headers, body: body.toString() };
-    res.writeHead(201, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
+    sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const collector = await telemetryCollector(t);
   const routeLogDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-telemetry-'));
   const routeLog = path.join(routeLogDir, 'routes.jsonl');
   t.after(() => fs.rmSync(routeLogDir, { recursive: true, force: true }));
-  const shimPort = await spawnShim(t, proxyPort, {
+  const shimPort = await spawnShim(t, codexPort, {
     CLAUDE_CODE_PROPAGATE_TRACEPARENT: '1',
     CODEX_GATEWAY_TELEMETRY_ENDPOINT: collector.endpoint,
     CODEX_GATEWAY_REQUEST_LOG: '1',
@@ -174,11 +176,14 @@ test('emits a linked metadata-only route span and strips trace and auth before C
     'x-private-header': 'arbitrary-header-secret',
     'x-claude-code-session-id': 'session-telemetry-1',
   });
-  assert.equal(response.status, 201);
+  assert.equal(response.status, 200);
   assert.ok(upstream);
-  for (const header of ['traceparent', 'tracestate', 'baggage', 'authorization', 'proxy-authorization', 'x-api-key', 'cookie']) {
-    assert.equal(upstream.headers[header], undefined, `${header} reached the Codex proxy`);
+  for (const header of ['traceparent', 'tracestate', 'baggage', 'proxy-authorization', 'x-api-key', 'cookie', 'x-private-header']) {
+    assert.equal(upstream.headers[header], undefined, `${header} reached the Codex backend`);
   }
+  // Codex gets the pinned login's own token, never the client's credential.
+  assert.match(upstream.headers.authorization, /^Bearer /);
+  assert.equal(JSON.stringify(upstream.headers).includes('auth-secret'), false, 'the client credential reached the Codex backend');
 
   const received = await waitFor(() => collector.received[0], 'route telemetry was not received');
   const span = spanFrom(received);
@@ -196,7 +201,7 @@ test('emits a linked metadata-only route span and strips trace and auth before C
   assert.equal(attributes.fallback, false);
   assert.equal(attributes.via, 'direct');
   assert.equal(attributes.status, 'ok');
-  assert.equal(attributes.status_code, 201);
+  assert.equal(attributes.status_code, 200);
   assert.ok(attributes.duration_ms >= 0);
   assert.match(attributes.route_id, /^[0-9a-f-]{36}$/);
   assert.equal(attributes.source_event_id, attributes.route_id);
@@ -236,15 +241,14 @@ test('emits a linked metadata-only route span and strips trace and auth before C
 
 test('reports dispatch and cached-route truth while invalid trace context stays unlinked', async (t) => {
   const models = [];
-  const proxy = modelProxy((req, body, res) => {
+  const codex = codexBackend((req, body, res) => {
     models.push(JSON.parse(body.toString()).model);
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
+    sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const collector = await telemetryCollector(t);
-  const shimPort = await spawnShim(t, proxyPort, {
+  const shimPort = await spawnShim(t, codexPort, {
     CLAUDE_CODE_PROPAGATE_TRACEPARENT: '1',
     CODEX_GATEWAY_TELEMETRY_ENDPOINT: collector.endpoint,
   });
@@ -286,15 +290,14 @@ test('reports dispatch and cached-route truth while invalid trace context stays 
 
 test('telemetry transport failure cannot change the routed response', async (t) => {
   let routed = 0;
-  const proxy = modelProxy((req, body, res) => {
+  const codex = codexBackend((req, body, res) => {
     routed++;
-    res.writeHead(202, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ accepted: true }));
+    sendCodex(res, 'accepted');
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const unavailableCollectorPort = 1;
-  const shimPort = await spawnShim(t, proxyPort, {
+  const shimPort = await spawnShim(t, codexPort, {
     CLAUDE_CODE_PROPAGATE_TRACEPARENT: '1',
     CODEX_GATEWAY_TELEMETRY_ENDPOINT: `http://127.0.0.1:${unavailableCollectorPort}/v1/traces`,
   });
@@ -302,8 +305,8 @@ test('telemetry transport failure cannot change the routed response', async (t) 
   const response = await request(shimPort, 'POST', '/v1/messages', directBody, {
     traceparent: linkedTraceparent,
   });
-  assert.equal(response.status, 202);
-  assert.deepEqual(JSON.parse(response.body), { accepted: true });
+  assert.equal(response.status, 200);
+  assert.deepEqual(JSON.parse(response.body).content, [{ type: 'text', text: 'accepted' }]);
   assert.equal(routed, 1);
 });
 
@@ -316,14 +319,15 @@ test('Anthropic passthrough consumes trace context but keeps its required creden
   });
   const anthropicPort = await listen(anthropic);
   t.after(() => anthropic.close());
-  const proxy = modelProxy((req, body, res) => {
+  // A Codex backend that would fail: the claude-* request must never reach it.
+  const codex = codexBackend((req, body, res) => {
     res.writeHead(500);
     res.end();
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const collector = await telemetryCollector(t);
-  const shimPort = await spawnShim(t, proxyPort, {
+  const shimPort = await spawnShim(t, codexPort, {
     CLAUDE_CODE_PROPAGATE_TRACEPARENT: '1',
     CODEX_GATEWAY_TELEMETRY_ENDPOINT: collector.endpoint,
     CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,

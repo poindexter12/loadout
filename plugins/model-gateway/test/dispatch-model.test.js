@@ -7,7 +7,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync } = require('./support.js');
+const { codexSse, gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync, startCodexStub } = require('./support.js');
 
 // getGrokReadiness() calls readGrokAuth(), which wants a `https://auth.x.ai::`
 // entry carrying a non-empty `key`; anything less reads as auth-invalid. The
@@ -29,6 +29,16 @@ const gw = require(CLI);
 // shim below) binds its own ephemeral port directly and reports the OS-assigned
 // value from its own listen callback -- no separate reservation, so no gap for
 // another process to steal the number.
+// SQ-493: a Codex stub (Responses API) recording each translated request body.
+// Effort arrives as reasoning.effort; model is the bare Codex id.
+function recordingCodex(forwarded) {
+  return (req, res, body) => {
+    forwarded.push(JSON.parse(body));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(codexSse({ model: 'gpt-5.6-terra' }));
+  };
+}
+
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
 }
@@ -103,27 +113,13 @@ test('dispatch model stays routable when omitted from the default model listing'
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-dispatch-'));
   const routeLog = path.join(logDir, 'routes.jsonl');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      forwarded.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codex = await startCodexStub(t, recordingCodex(forwarded));
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -143,7 +139,7 @@ test('dispatch model stays routable when omitted from the default model listing'
   }));
   assert.equal(v2Response.status, 200);
   assert.equal(forwarded[0].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[0].output_config, { preserve: true, effort: 'xhigh' });
+  assert.equal(forwarded[0].reasoning.effort, 'xhigh');
   assert.equal(JSON.parse(v2Response.body).model, 'claude-codex-auto');
 
   const v1Response = await request(shimPort, '/v1/messages', JSON.stringify({
@@ -152,7 +148,7 @@ test('dispatch model stays routable when omitted from the default model listing'
   }));
   assert.equal(v1Response.status, 200);
   assert.equal(forwarded[1].model, 'gpt-5.6-terra');
-  assert.equal('output_config' in forwarded[1], false);
+  assert.equal(forwarded[1].reasoning?.effort, undefined, 'no effort invented');
 
   const invalidEffortResponse = await request(shimPort, '/v1/messages', JSON.stringify({
     model: 'claude-codex-auto',
@@ -160,7 +156,7 @@ test('dispatch model stays routable when omitted from the default model listing'
   }));
   assert.equal(invalidEffortResponse.status, 200);
   assert.equal(forwarded[2].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[2].output_config, { effort: 'high' });
+  assert.equal(forwarded[2].reasoning.effort, 'high');
 
   const routes = fs.readFileSync(routeLog, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual({ backend: routes[0].backend, model: routes[0].model, via: routes[0].via, effort: routes[0].effort }, {
@@ -177,30 +173,14 @@ test('a directly-requested published codex id dispatches on output_config.effort
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-id-direct-'));
   const routeLog = path.join(logDir, 'routes.jsonl');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      forwarded.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => {
-    proxy.close();
-    fs.rmSync(logDir, { recursive: true, force: true });
-  });
+  const codex = await startCodexStub(t, recordingCodex(forwarded));
+  t.after(() => fs.rmSync(logDir, { recursive: true, force: true }));
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -219,7 +199,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
   }));
   assert.equal(bodyEffort.status, 200);
   assert.equal(forwarded[0].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[0].output_config, { preserve: true, effort: 'high' });
+  assert.equal(forwarded[0].reasoning.effort, 'high');
 
   // 2. Effort above the upstream ladder is forwarded verbatim, exactly as the
   // marker path forwards it. Nothing in this repo models a codex accepted set,
@@ -230,7 +210,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
     output_config: { effort: 'xhigh' },
   }));
   assert.equal(xhigh.status, 200);
-  assert.deepEqual(forwarded[1].output_config, { effort: 'xhigh' });
+  assert.equal(forwarded[1].reasoning.effort, 'xhigh');
 
   // 3. Absent effort means "upstream default", not an error, and nothing is
   // invented onto the body.
@@ -240,7 +220,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
   }));
   assert.equal(noEffort.status, 200);
   assert.equal(forwarded[2].model, 'gpt-5.6-terra');
-  assert.equal('output_config' in forwarded[2], false);
+  assert.equal(forwarded[2].reasoning?.effort, undefined, 'nothing invented onto the body');
 
   // 4. Both carriages present and disagreeing: the marker wins, so a
   // mixed-version Sidequest/model-gateway pair cannot change effort silently.
@@ -253,7 +233,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
   }));
   assert.equal(bothCarriages.status, 200);
   assert.equal(forwarded[3].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[3].output_config, { effort: 'low' });
+  assert.equal(forwarded[3].reasoning.effort, 'low');
 
   // 5. A marker for a different model never overrides the requested id's own
   // effort — the id, not the marker, picks the model on this path.
@@ -264,7 +244,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
   }));
   assert.equal(foreignMarker.status, 200);
   assert.equal(forwarded[4].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[4].output_config, { effort: 'high' });
+  assert.equal(forwarded[4].reasoning.effort, 'high');
 
   // 6. Marker trouble that 400s the virtual `auto` id must never 400 a real id:
   // duplicate markers, and a marker echoed only through a tool_result block.
@@ -274,7 +254,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
     output_config: { effort: 'high' },
   }));
   assert.equal(duplicateMarkers.status, 200);
-  assert.deepEqual(forwarded[5].output_config, { effort: 'high' });
+  assert.equal(forwarded[5].reasoning.effort, 'high');
 
   const toolResultMarker = await request(shimPort, '/v1/messages', JSON.stringify({
     model: 'claude-gpt-5.6-terra[1m]',
@@ -284,7 +264,7 @@ test('a directly-requested published codex id dispatches on output_config.effort
     output_config: { effort: 'high' },
   }));
   assert.equal(toolResultMarker.status, 200);
-  assert.deepEqual(forwarded[6].output_config, { effort: 'high' });
+  assert.equal(forwarded[6].reasoning.effort, 'high');
 
   const routes = fs.readFileSync(routeLog, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(
@@ -306,27 +286,13 @@ test('a directly-requested published codex id dispatches on output_config.effort
 
 test('dispatch model is listed with the explicit rollback flag and stays routable', async (t) => {
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      forwarded.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codex = await startCodexStub(t, recordingCodex(forwarded));
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
       CODEX_GATEWAY_LIST_DISPATCH_MODEL: '1',
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
@@ -346,17 +312,16 @@ test('dispatch model is listed with the explicit rollback flag and stays routabl
   }));
   assert.equal(response.status, 200);
   assert.equal(forwarded[0].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[0].output_config, { effort: 'medium' });
+  assert.equal(forwarded[0].reasoning.effort, 'medium');
 });
 
 test('dispatch model rejects missing and malformed route markers', async (t) => {
-  // No proxy target is ever dereferenced on this test's rejection path, so
-  // CODEX_GATEWAY_PROXY_PORT stays at the environment default ('0') too.
+  // No Codex request is ever sent on this test's rejection path, so the
+  // endpoint stays at the closed environment default.
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '0',
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -461,27 +426,13 @@ test('dispatchRouteFromMessages scans only user-authored text blocks', () => {
 
 test('dispatch route ignores markers echoed through tool_result blocks end-to-end', async (t) => {
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      forwarded.push(JSON.parse(Buffer.concat(chunks).toString()));
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codex = await startCodexStub(t, recordingCodex(forwarded));
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -505,7 +456,7 @@ test('dispatch route ignores markers echoed through tool_result blocks end-to-en
   }));
   assert.equal(hijackAttempt.status, 200);
   assert.equal(forwarded[0].model, 'gpt-5.6-terra');
-  assert.deepEqual(forwarded[0].output_config, { effort: 'high' });
+  assert.equal(forwarded[0].reasoning.effort, 'high');
 
   // A marker present ONLY in a tool_result → no qualifying route → 400 redispatch.
   const toolResultOnly = await request(shimPort, '/v1/messages', JSON.stringify({
@@ -746,15 +697,18 @@ test('SQ-244: catalog --refresh waits for a busy shim health check and rewrites 
   assert.notEqual(JSON.parse(result.stdout).updatedAt, existingCatalog.updatedAt, 'the slow health check must still lead to a catalog rewrite');
 });
 
-test('SQ-244: catalog --refresh fails when the shim cannot write a catalog', async (t) => {
+// Runs `catalog --refresh --json` against a stub shim that answers /healthz
+// and lists no models, for a home whose catalog.json holds `existing`.
+async function refreshAgainstEmptyShim(t, existing) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-empty-refresh-'));
   const state = path.join(home, '.claude', 'model-gateway');
   fs.mkdirSync(state, { recursive: true });
-  fs.writeFileSync(path.join(state, 'catalog.json'), JSON.stringify(gw.buildCatalog(['claude-gpt-5.6-terra'])));
+  fs.writeFileSync(path.join(state, 'catalog.json'), JSON.stringify(existing));
 
   const shim = http.createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(request.url === '/healthz' ? '{"ok":true}' : '{"data":[]}');
+    // Reports this home's state dir, so readiness treats it as this tree's own shim.
+    response.end(request.url === '/healthz' ? JSON.stringify({ ok: true, stateDir: state, version: gw.PLUGIN_VERSION }) : '{"data":[]}');
   });
   const port = await listen(shim);
   t.after(() => {
@@ -778,10 +732,29 @@ test('SQ-244: catalog --refresh fails when the shim cannot write a catalog', asy
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('close', (status) => resolve({ status, stdout, stderr }));
   });
+  return { ...result, catalogPath: path.join(state, 'catalog.json') };
+}
+
+test('SQ-244: catalog --refresh fails when the shim cannot write a catalog', async (t) => {
+  const newer = { ...gw.buildCatalog(['claude-gpt-5.6-terra']), schemaVersion: 999 };
+  const result = await refreshAgainstEmptyShim(t, newer);
 
   assert.equal(result.status, 1);
   assert.equal(result.stdout, '');
-  assert.match(result.stderr, /catalog refresh failed: the shim advertised no gateway models; existing catalog was not refreshed/);
+  assert.match(result.stderr, /catalog refresh failed: refusing to overwrite catalog schema 999/);
+});
+
+// SQ-493: with the proxy gone there is no proxy roster to wait for. A shim
+// listing no models still refreshes the catalog, and providers.codex says why
+// Codex is absent (here: no pinned account), instead of failing the refresh.
+test('catalog --refresh with no shim models records why Codex is absent', async (t) => {
+  const result = await refreshAgainstEmptyShim(t, gw.buildCatalog(['claude-gpt-5.6-terra']));
+
+  assert.equal(result.status, 0, result.stderr);
+  const printed = JSON.parse(result.stdout);
+  assert.equal(printed.providers.codex.ready, false);
+  assert.equal(printed.providers.codex.state, 'unpinned');
+  assert.deepEqual(JSON.parse(fs.readFileSync(result.catalogPath, 'utf8')).providers.codex, printed.providers.codex);
 });
 
 test('SQ-2208: catalog --refresh --json keeps stdout parseable while it logs a preserved subset', async (t) => {
@@ -881,18 +854,11 @@ test('codexBaseFromId claims only gateway ids', () => {
 test('the shim keeps Claude ids on the Anthropic path and claims both id forms for Codex', async (t) => {
   const toCodex = [];
   const toAnthropic = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-      toCodex.push(JSON.parse(Buffer.concat(chunks).toString()).model);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
-    });
+  const codex = await startCodexStub(t, (req, res, body) => {
+    toCodex.push(JSON.parse(body).model);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(codexSse({ model: 'gpt-5.6-luna' }));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
 
   const anthropic = http.createServer((req, res) => {
     const chunks = [];
@@ -913,7 +879,7 @@ test('the shim keeps Claude ids on the Anthropic path and claims both id forms f
   const environment = seedGrokAuth(gatewayTestEnvironment(t, {
     ...process.env,
     CODEX_GATEWAY_PORT: '0',
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
     CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
     CODEX_GATEWAY_REQUEST_LOG: '0',
     CODEX_GATEWAY_SENTRY: '0',
@@ -927,16 +893,16 @@ test('the shim keeps Claude ids on the Anthropic path and claims both id forms f
   await waitForHealthz(shimPort);
 
   const models = JSON.parse((await request(shimPort, '/v1/models')).body).data.map(({ id }) => id);
-  assert.ok(models.includes('claude-gpt-5.6-terra[1m]'), `advertised: ${models.join(', ')}`);
+  assert.ok(models.includes('claude-gpt-5.6-luna[1m]'), `advertised: ${models.join(', ')}`);
   assert.ok(models.includes('claude-grok-4.5[1m]'), `advertised: ${models.join(', ')}`);
   assert.ok(models.every((id) => id.startsWith('claude-')), 'discovery drops ids that do not start with claude');
 
-  for (const model of ['claude-gpt-5.6-terra', 'claude-codex-gpt-5.6-terra', 'claude-opus-5[1m]', 'claude-sonnet-4-5', 'claude-haiku-4-5']) {
+  for (const model of ['claude-gpt-5.6-luna', 'claude-codex-gpt-5.6-luna', 'claude-opus-5[1m]', 'claude-sonnet-4-5', 'claude-haiku-4-5']) {
     const response = await request(shimPort, '/v1/messages', JSON.stringify({ model, max_tokens: 1, messages: [] }));
     assert.equal(response.status, 200, `${model} returned ${response.status}`);
   }
 
-  assert.deepEqual(toCodex, ['gpt-5.6-terra', 'gpt-5.6-terra']);
+  assert.deepEqual(toCodex, ['gpt-5.6-luna', 'gpt-5.6-luna']);
   assert.deepEqual(toAnthropic, ['claude-opus-5[1m]', 'claude-sonnet-4-5', 'claude-haiku-4-5']);
 });
 
@@ -956,25 +922,26 @@ for (const { name, seedAuth, advertised } of [
   { name: 'withholds Grok when the Grok CLI has no auth', seedAuth: false, advertised: false },
 ]) {
   test(`the boot catalog ${name} before the first model refresh lands`, async (t) => {
-    // A proxy that accepts and never answers keeps refreshModels() in flight for
-    // its full timeout, so /v1/models here can only be served from the boot
-    // catalog — this is the only window in which that catalog is observable.
+    // An Antigravity endpoint that accepts and never answers keeps
+    // refreshModels() in flight for its full timeout (its live catalog is the
+    // one thing the refresh awaits), so /v1/models here can only be served from
+    // the boot catalog — the only window in which that catalog is observable.
     const sockets = new Set();
-    const proxy = http.createServer(() => { /* never responds */ });
-    proxy.on('connection', (socket) => {
+    const antigravity = http.createServer(() => { /* never responds */ });
+    antigravity.on('connection', (socket) => {
       sockets.add(socket);
       socket.on('close', () => sockets.delete(socket));
     });
-    const proxyPort = await listen(proxy);
+    const antigravityPort = await listen(antigravity);
     t.after(() => {
       for (const socket of sockets) socket.destroy();
-      proxy.close();
+      antigravity.close();
     });
 
     const environment = gatewayTestEnvironment(t, {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT: `http://127.0.0.1:${antigravityPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
     });
@@ -990,27 +957,29 @@ for (const { name, seedAuth, advertised } of [
 
     const models = JSON.parse((await request(shimPort, '/v1/models')).body).data.map(({ id }) => id);
     assert.equal(models.includes('claude-grok-4.5[1m]'), advertised, `advertised: ${models.join(', ')}`);
-    // The Codex defaults are unconditional, so their presence proves this really
-    // is the boot catalog and not an empty or half-built list.
-    assert.ok(models.includes('claude-gpt-5.6-terra[1m]'), `advertised: ${models.join(', ')}`);
+    // The pinned account's Codex rows are in the boot catalog from the start
+    // (SQ-493: there is no static Codex default any more), so their presence
+    // proves this is the boot catalog and not an empty or half-built list.
+    assert.ok(models.includes('claude-gpt-6.3-astra[1m]'), `advertised: ${models.join(', ')}`);
+    assert.equal(models.some((id) => id.startsWith('claude-gemini-')), false, 'the refresh has not landed');
     assert.ok(models.every((id) => id.startsWith('claude-')), 'boot catalog advertises a non-claude id');
   });
 
   test(`the refreshed catalog ${name}`, async (t) => {
-    // This proxy answers /v1/models with an id absent from DEFAULT_MODELS, which
-    // is how the assertions below can tell a landed refresh from the boot
-    // catalog without racing a timer.
-    const proxy = http.createServer((req, res) => {
+    // Antigravity's live catalog is only read by refreshModels(), never the
+    // boot catalog, so its row appearing is how the assertions below can tell a
+    // landed refresh from the boot catalog without racing a timer.
+    const antigravity = http.createServer((req, res) => {
       res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ data: [{ id: 'gpt-5.9-probe' }] }));
+      res.end(JSON.stringify({ data: [{ id: 'gemini-3-pro' }] }));
     });
-    const proxyPort = await listen(proxy);
-    t.after(() => proxy.close());
+    const antigravityPort = await listen(antigravity);
+    t.after(() => antigravity.close());
 
     const environment = gatewayTestEnvironment(t, {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT: `http://127.0.0.1:${antigravityPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SENTRY: '0',
     });
@@ -1028,10 +997,11 @@ for (const { name, seedAuth, advertised } of [
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       models = JSON.parse((await request(shimPort, '/v1/models')).body).data.map(({ id }) => id);
-      if (models.includes('claude-gpt-5.9-probe[1m]')) break;
+      if (models.some((id) => id.startsWith('claude-gemini-3-pro'))) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    assert.ok(models.includes('claude-gpt-5.9-probe[1m]'), `refresh never landed; advertised: ${models.join(', ')}`);
+    assert.ok(models.some((id) => id.startsWith('claude-gemini-3-pro')), `refresh never landed; advertised: ${models.join(', ')}`);
+    assert.ok(models.includes('claude-gpt-6.3-astra[1m]'), `advertised: ${models.join(', ')}`);
     assert.equal(models.includes('claude-grok-4.5[1m]'), advertised, `advertised: ${models.join(', ')}`);
   });
 }

@@ -7,7 +7,7 @@ const https = require('node:https');
 const net = require('node:net');
 const path = require('node:path');
 const {
-  CLAUDE_CONFIG_DIR, CLI_PATH, DEFAULT_GATEWAY_PORTS, LEGACY_SHIM_PORT, LOGS, PROXY_BIN, PROXY_PORT, PUBLIC_SHIM_PORT,
+  CLAUDE_CONFIG_DIR, CLI_PATH, DEFAULT_GATEWAY_PORTS, LEGACY_PROXY_BIN, LEGACY_SHIM_PORT, LOGS, PUBLIC_SHIM_PORT,
   derivedGatewayPorts, physicalConfigDir, resolveNewestInstalledCliPath, SHIM_PORT, STATE,
 } = require('./runtime.js');
 const { recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
@@ -161,15 +161,16 @@ function readPidRecord(name) {
 // different ports, and a record that stored none let the one that saw nothing
 // on its own port reap a healthy gateway listening on the other.
 function gatewayRecordIdentity() {
-  return { shimPort: PUBLIC_SHIM_PORT, proxyPort: PROXY_PORT, stateDir: STATE };
+  return { shimPort: PUBLIC_SHIM_PORT, stateDir: STATE };
 }
 function validPort(value) {
   return Number.isInteger(value) && value > 0 && value < 65536 ? value : null;
 }
-// Records written before SQ-476 carry no ports; null means "unknown port".
+// Records written before SQ-476 carry no ports; null means "unknown port". A
+// proxyPort from before SQ-493 is ignored: there is no proxy port any more.
 function recordedGatewayPorts(record) {
   const shimPort = validPort(record?.shimPort);
-  return shimPort ? { shimPort, proxyPort: validPort(record.proxyPort), stateDir: record.stateDir || null } : null;
+  return shimPort ? { shimPort, stateDir: record.stateDir || null } : null;
 }
 function pidRecordBody(pid, process, identity) {
   return {
@@ -226,7 +227,13 @@ function commandIncludesFile(command, filePath) {
   const executable = commandExecutable(command);
   return Boolean(executable && normalizedPath(executable) === normalizedFilePath);
 }
-function processRunsThisProxyBinary(process, proxyBinary = PROXY_BIN) {
+// SQ-493: model-gateway no longer runs claude-code-proxy. The `proxy` pid name
+// survives only so stop, ensure and setup can retire a proxy that a pre-SQ-493
+// supervisor started from this tree's own binary ($STATE/bin/claude-code-proxy).
+// Ownership is the pid record plus that binary path, never the port: another
+// tool's claude-code-proxy (muximus pins its own on 127.0.0.1:18765) runs a
+// different binary and is never matched.
+function processRunsThisProxyBinary(process, proxyBinary = LEGACY_PROXY_BIN) {
   return Boolean(process && commandIncludesFile(process.command, proxyBinary));
 }
 function processBelongsToThisInstall(process) {
@@ -267,6 +274,28 @@ function recordedGatewayPid(name, { report = console.error } = {}) {
   }
   retirePidRecord(name, pid, process, report);
   return null;
+}
+// SQ-493: stop a claude-code-proxy that a pre-SQ-493 supervisor left running.
+// Only the pid the `proxy` record names is considered, and only when that pid
+// runs this tree's own legacy binary and matches the record (or the record is
+// too old to carry identity, when the binary path alone decides). Never by
+// port: a listener on the old proxy port may be another tool's proxy. The
+// record is dropped either way. Null when there was no record.
+function retireLegacyProxyProcess({ inspect = processInfoSync, kill = (pid) => process.kill(pid, 'SIGTERM'), binary = LEGACY_PROXY_BIN } = {}) {
+  const pid = readPid('proxy');
+  if (!pid) {
+    removePid('proxy');
+    return null;
+  }
+  const record = readPidRecord('proxy');
+  const running = inspect(pid);
+  const owned = Boolean(running) && processRunsThisProxyBinary(running, binary)
+    && (recordMatchesProcess(record, pid, running) || proxyRecordNeedsBinaryIdentity(record, pid));
+  if (owned) {
+    try { kill(pid); } catch {}
+  }
+  removePid('proxy');
+  return { pid, stopped: owned, running: Boolean(running) };
 }
 function recordedGatewayPids(options) {
   return [...new Set(['guardian', 'shim', 'proxy'].map((name) => recordedGatewayPid(name, options)).filter(Boolean))];
@@ -635,7 +664,7 @@ function foreignPortOwner(port = PUBLIC_SHIM_PORT) {
 // root's process, which is usually another account's gateway (SQ-175). What it
 // must also say is that `ensure` cannot clear it, and what does.
 function foreignOwnerRemedy(port = PUBLIC_SHIM_PORT) {
-  return `that listener is another install's gateway (usually another Claude account's) and is left running. This config dir (${STATE}) needs its own ports: set CODEX_GATEWAY_PORT and CODEX_GATEWAY_PROXY_PORT to a free pair for it, or stop that gateway from the account that owns it, then run ensure again (:${port} is this config dir's port, not a shared one)`;
+  return `that listener is another install's gateway (usually another Claude account's) and is left running. This config dir (${STATE}) needs its own ports: set CODEX_GATEWAY_PORT to a free port for it, or stop that gateway from the account that owns it, then run ensure again (:${port} is this config dir's port, not a shared one)`;
 }
 function foreignPortOwnerReason(owner, port = PUBLIC_SHIM_PORT) {
   return `refusing to stop PID ${owner.pid} on :${port}; it belongs to a different install root (${owner.installRoot || 'unknown'}), not ${gatewayInstallRoot()}; ${foreignOwnerRemedy(port)}`;
@@ -739,17 +768,15 @@ async function healthyRecordedGateway({
   return {
     guardianPid,
     shimPort: match.port,
-    proxyPort: recorded?.proxyPort || null,
     portRecorded: Boolean(recorded),
     health: match.health,
   };
 }
 // The loud half of the guard: names both ports, the caller, and the fix.
 function recordedPortMismatchWarning(gateway, { derivedShimPort = PUBLIC_SHIM_PORT, home = process.env.HOME || '(unset)', configDir = CLAUDE_CONFIG_DIR } = {}) {
-  const proxy = gateway.proxyPort ? `/${gateway.proxyPort}` : '';
-  return `model-gateway: WARNING: port mismatch. This state dir (${STATE}) already has a healthy gateway (guardian PID ${gateway.guardianPid}) on :${gateway.shimPort}${proxy}, but this caller derived :${derivedShimPort}/${PROXY_PORT} (HOME=${home}, config dir ${configDir}). Left that gateway running and started nothing; sessions wired to :${derivedShimPort} will not reach it. Fix the caller: unset its HOME override, or set CODEX_GATEWAY_PORT=${gateway.shimPort}${gateway.proxyPort ? ` and CODEX_GATEWAY_PROXY_PORT=${gateway.proxyPort}` : ''} for it.`;
+  return `model-gateway: WARNING: port mismatch. This state dir (${STATE}) already has a healthy gateway (guardian PID ${gateway.guardianPid}) on :${gateway.shimPort}, but this caller derived :${derivedShimPort} (HOME=${home}, config dir ${configDir}). Left that gateway running and started nothing; sessions wired to :${derivedShimPort} will not reach it. Fix the caller: unset its HOME override, or set CODEX_GATEWAY_PORT=${gateway.shimPort} for it.`;
 }
-// Reaps the recorded guardian/shim/proxy that are not part of a live gateway.
+// Reaps the recorded guardian/shim (and a legacy proxy, SQ-493) that are not part of a live gateway.
 // Spared: descendants of `supervisorPid` (the confirmed owner of this caller's
 // port), and -- unless `spareHealthyGateway` is false, as for an explicit
 // `stop` -- the healthy gateway the guardian record names on whatever port
@@ -987,24 +1014,17 @@ function spawnDetached(name, command, cmdArgs, env) {
 }
 
 // Shared patience threshold: a probe must fail this many consecutive times before a
-// caller treats the thing it is probing as actually down. createProxyRecovery's
-// guardian loop has used this since e05f1947; startAll() (lib/commands.js) reuses the
-// same number via confirmProbeDown below so a single bad /healthz probe can no longer
+// caller treats the thing it is probing as actually down. startAll() (lib/commands.js)
+// uses it via confirmProbeDown below so a single bad /healthz probe can no longer
 // make a one-shot `ensure` tear down a supervisor that has been healthy for hours
 // (see the SQ-23 incident: two concurrent `ensure` processes, one bad probe, one
 // SIGTERM to a supervisor healthy for 16 hours).
 const PROBE_FAILURE_THRESHOLD = 3;
 
-// One-shot sibling of createProxyRecovery's consecutive-failure patience. The guardian
-// loop accumulates a failure count across repeated calls from a long-running process;
-// a CLI invocation like `ensure` only runs once, so it needs the same patience inline:
+// Consecutive-failure patience for a one-shot CLI invocation like `ensure`:
 // retry `probe` up to `threshold` times (pausing `delayMs` between attempts), and only
 // report "down" once every attempt agrees. A probe that succeeds at any point returns
 // immediately with no added delay, so the common already-healthy path pays nothing.
-// The single /v1/models probe budget. It lived as a bare literal in three separate
-// copies of the probe, so nobody could tell whether "the timeout" was one number or
-// three that happened to agree.
-const PROBE_TIMEOUT_MS = 2000;
 
 // Probes now answer with a detail record rather than a bare boolean, and both shapes
 // have to keep working: callers and tests still inject `async () => true`.
@@ -1032,52 +1052,6 @@ async function confirmProbeDown(probe, {
   return { down: true, value, attempts: threshold };
 }
 
-// The one /v1/models probe. lib/commands.js and lib/request-worker.js used to keep
-// byte-identical private copies whose `catch { return false; }` collapsed a timeout,
-// an ECONNREFUSED, a mid-body reset and a non-200 status into the same unreadable
-// `false` (SQ-63). `reason` is the discriminator those copies threw away; it is the
-// only thing that makes a repeating probe failure diagnosable from a log file.
-async function proxyModelsProbe(port = PROXY_PORT, fetch = fetchUrl, { timeout = PROBE_TIMEOUT_MS } = {}) {
-  const startedAt = Date.now();
-  // SQ-346: refuse before the request, not inside the HTTP client. An unassigned port
-  // cannot host this proxy, and dispatching the request at all is what let Node's
-  // default-port fallback answer from :80 (see unassignedPortOf above).
-  if (!isProbeablePort(port)) {
-    return {
-      ok: false,
-      status: null,
-      code: 'EADDRNOTAVAIL',
-      elapsedMs: Date.now() - startedAt,
-      reason: `no proxy port assigned (port ${port}), so nothing could be probed`,
-    };
-  }
-  try {
-    const response = await fetch(`http://127.0.0.1:${port}/v1/models`, { timeout });
-    const elapsedMs = Date.now() - startedAt;
-    if (response.status === 200) return { ok: true, status: 200, code: null, elapsedMs, reason: null };
-    return {
-      ok: false,
-      status: response.status ?? null,
-      code: null,
-      elapsedMs,
-      reason: `answered HTTP ${response.status} after ${elapsedMs}ms`,
-    };
-  } catch (error) {
-    const elapsedMs = typeof error?.elapsedMs === 'number' ? error.elapsedMs : Date.now() - startedAt;
-    return {
-      ok: false,
-      status: null,
-      code: error?.code ?? null,
-      elapsedMs,
-      reason: describeFetchFailure(error),
-    };
-  }
-}
-
-async function proxyModelsAnswering(port = PROXY_PORT, fetch = fetchUrl) {
-  return (await proxyModelsProbe(port, fetch)).ok;
-}
-
 function waitForPortRelease(port, { listening = portListening, attempts = 20, delay = 100 } = {}) {
   return (async () => {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
@@ -1086,197 +1060,6 @@ function waitForPortRelease(port, { listening = portListening, attempts = 20, de
     }
     return !(await listening(port));
   })();
-}
-
-function spawnSupervisedProxy({ command = PROXY_BIN, port = PROXY_PORT, logs = LOGS, spawnProcess = spawn } = {}) {
-  const output = fs.openSync(path.join(logs, 'proxy.log'), 'a');
-  const child = spawnProcess(command, ['serve', '--no-monitor'], {
-    stdio: ['ignore', output, output], env: { ...process.env, PORT: String(port) }, windowsHide: true,
-  });
-  child.once('error', () => {});
-  fs.closeSync(output);
-  return child;
-}
-
-function createProxyRecovery({
-  proxyBinary = PROXY_BIN,
-  proxyPort = PROXY_PORT,
-  probe = () => proxyModelsProbe(proxyPort),
-  listening = portListening,
-  probeChildren = createProbeChildRegistry(),
-  owner = (port) => processOwningPortAsync(port, { probeChildren }),
-  inspectProcess = (pid) => processInfoAsync(pid, { probeChildren }),
-  processTable = () => processTableAsync({ probeChildren }),
-  ownsProxy = async (pid) => {
-    const proxyProcess = await inspectProcess(pid);
-    if (!proxyProcess?.command) return undefined;
-    if (!processRunsThisProxyBinary(proxyProcess, proxyBinary)) return false;
-    return isDescendantOfAsync(pid, process.pid, { processTable });
-  },
-  stop = (pid) => killPidAsync(pid, { trusted: true }),
-  waitForRelease = waitForPortRelease,
-  start = spawnSupervisedProxy,
-  onStarted = () => {},
-  binaryExists = fs.existsSync,
-  now = Date.now,
-  report = console.error,
-  recordLifecycle = () => {},
-  initialBackoffMs = 1000,
-  maximumBackoffMs = 30000,
-  probeFailureThreshold = PROBE_FAILURE_THRESHOLD,
-} = {}) {
-  let recovery = null;
-  let halted = false;
-  let supervisedProxy = null;
-  let restartAttempt = 0;
-  let nextRestartAt = 0;
-  let probeFailures = 0;
-
-  function log(message) {
-    report(`${new Date(now()).toISOString()} model-gateway: ${message}`);
-  }
-
-  // Appended rather than spliced in: the "did not answer (N of M consecutive checks)"
-  // prefix is what operators and log-counting greps already key on, so the new
-  // discriminator has to extend those lines without rewriting them.
-  function probeDetail(reason) {
-    return reason ? ` [probe: ${reason}]` : '';
-  }
-
-  async function recover() {
-    if (recovery) return recovery;
-    if (halted) return { ok: false, state: 'foreign-port-owner' };
-    recovery = (async () => {
-      const firstProbe = await probe();
-      if (probeSucceeded(firstProbe)) {
-        restartAttempt = 0;
-        nextRestartAt = 0;
-        probeFailures = 0;
-        return { ok: true, state: 'healthy' };
-      }
-      const probeReason = probeFailureReason(firstProbe);
-      if (halted) return { ok: false, state: 'stopped' };
-      if (now() < nextRestartAt) return { ok: false, state: 'backing-off', nextRestartAt };
-
-      // A proxy that still holds the port is alive but busy until proven otherwise: one
-      // slow /v1/models answer must not cost it a SIGTERM mid-request. Only a run of
-      // consecutive silent checks earns a restart. A released port needs no such patience.
-      probeFailures += 1;
-      const portBound = await listening(proxyPort);
-      if (portBound && probeFailures < probeFailureThreshold) {
-        log(`proxy /v1/models did not answer (${probeFailures} of ${probeFailureThreshold} consecutive checks) while :${proxyPort} is still bound; leaving it running${probeDetail(probeReason)}`);
-        return { ok: false, state: 'probe-unconfirmed', probeFailures, probeFailureThreshold, probeReason };
-      }
-      probeFailures = 0;
-      restartAttempt += 1;
-      const backoffMs = Math.min(maximumBackoffMs, initialBackoffMs * (2 ** (restartAttempt - 1)));
-      nextRestartAt = now() + backoffMs;
-      recordLifecycle('proxy-recovery-started', {
-        component: 'supervisor',
-        pid: process.pid,
-        outcome: `attempt-${restartAttempt}`,
-      });
-      log(`proxy /v1/models unavailable; restart attempt ${restartAttempt}${probeDetail(probeReason)}`);
-      if (!binaryExists(proxyBinary)) {
-        log(`proxy restart skipped because ${proxyBinary} is missing`);
-        recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'binary-missing' });
-        return { ok: false, state: 'binary-missing', retryAt: nextRestartAt };
-      }
-      if (portBound) {
-        const pid = await owner(proxyPort);
-        if (pid === undefined) {
-          log(`proxy restart deferred because the ownership probe for :${proxyPort} timed out; refusing to stop an unknown owner`);
-          recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'owner-unknown' });
-          return { ok: false, state: 'owner-unknown', retryAt: nextRestartAt };
-        }
-        if (!pid) {
-          log(`proxy restart deferred because an unresponsive listener still owns :${proxyPort}`);
-          recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'port-owned' });
-          return { ok: false, state: 'port-owned', retryAt: nextRestartAt };
-        }
-        const ownedByProxy = await ownsProxy(pid);
-        if (ownedByProxy === undefined) {
-          log(`proxy restart deferred because the ownership probe for PID ${pid} timed out; refusing to stop an unknown owner`);
-          recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'owner-unknown' });
-          return { ok: false, state: 'owner-unknown', retryAt: nextRestartAt };
-        }
-        if (!ownedByProxy) {
-          const ownerProcess = await inspectProcess(pid);
-          if (!ownerProcess?.command) {
-            log(`proxy restart deferred because process inspection could not confirm PID ${pid}; leaving the listener untouched and retrying later`);
-            recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'owner-unknown' });
-            return { ok: false, state: 'owner-unknown', retryAt: nextRestartAt };
-          }
-          const installRoot = gatewayInstallRootFromCommand(ownerProcess.command);
-          halted = true;
-          log(`proxy restart refused because PID ${pid} owns :${proxyPort} from a different install root (${installRoot || 'unknown'}), not ${gatewayInstallRoot()}`);
-          recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'foreign-port-owner' });
-          return { ok: false, state: 'foreign-port-owner' };
-        }
-        recordLifecycle('proxy-stop-requested', {
-          component: 'supervisor',
-          pid: process.pid,
-          child: { component: 'proxy', pid },
-          signal: 'SIGTERM',
-        });
-        await stop(pid);
-        if (!(await waitForRelease(proxyPort, { listening }))) {
-          log(`proxy restart deferred because PID ${pid} did not release :${proxyPort}`);
-          recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'port-stuck' });
-          return { ok: false, state: 'port-stuck', retryAt: nextRestartAt };
-        }
-      }
-      if (halted) return { ok: false, state: 'stopped' };
-      const proxy = await start({ command: proxyBinary, port: proxyPort });
-      if (proxy?.pid) supervisedProxy = proxy;
-      onStarted(proxy?.pid);
-      if (proxy?.pid) {
-        recordLifecycle('proxy-started', {
-          component: 'supervisor',
-          pid: process.pid,
-          child: { component: 'proxy', pid: proxy.pid },
-        });
-        if (typeof proxy.once === 'function') {
-          proxy.once('exit', (exitCode, signal) => {
-            if (supervisedProxy === proxy) supervisedProxy = null;
-            recordLifecycle('proxy-exit', {
-              component: 'supervisor',
-              pid: process.pid,
-              child: { component: 'proxy', pid: proxy.pid },
-              exitCode,
-              signal,
-            });
-          });
-        }
-      }
-      const restartProbe = await probe();
-      if (probeSucceeded(restartProbe)) {
-        restartAttempt = 0;
-        nextRestartAt = 0;
-        probeFailures = 0;
-        log('proxy recovered and /v1/models is ready');
-        recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'recovered' });
-        return { ok: true, state: 'recovered' };
-      }
-      log(`proxy restart started; /v1/models is not ready yet${probeDetail(probeFailureReason(restartProbe))}`);
-      recordLifecycle('proxy-recovery-finished', { component: 'supervisor', pid: process.pid, outcome: 'starting' });
-      return { ok: false, state: 'starting', retryAt: nextRestartAt };
-    })();
-    try { return await recovery; } finally { recovery = null; }
-  }
-
-  async function stopRecovery() {
-    halted = true;
-    await probeChildren.stop();
-    if (recovery) await recovery;
-    const proxy = supervisedProxy;
-    if (proxy?.pid) {
-      await stop(proxy.pid);
-      await waitForRelease(proxyPort, { listening });
-    }
-  }
-
-  return { recover, stop: stopRecovery, stopSync: () => probeChildren.stopSync() };
 }
 
 // SQ-239: after a Mac sleeps, a keep-alive socket pooled before the sleep can be dead
@@ -1333,9 +1116,9 @@ function dropPooledSockets(agents) {
 }
 
 module.exports = {
-  commandIncludesFile, commandResultAsync, confirmProbeDown, createProbeChildRegistry, createProxyRecovery, createWakeDetector, describeFetchFailure, dropPooledSockets, fetchUrl, foreignOwnerRemedy, foreignPortOwner, foreignPortOwnerReason, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, gatewayRecordIdentity, healthBelongsToRecordedGuardian, healthyRecordedGateway, installBelongsToThisPlugin, recordedGatewayPorts, recordedPortMismatchWarning, shimHealthOnPort, isDescendantOfAsync, isProbeablePort, killPid, killPidAsync, pidFile, pidRecordFile, pluginCacheIdentity, portListening, postJson,
-  processInfoAsync, processIsOwnedByThisInstall, processIsOwnedByThisInstallAsync, processOwningPort: processOwningPortSync, processOwningPortAsync, processOwningPortInProcAsync, processTableAsync, resolvePortOwner, portOwnerRefusal, PROBE_FAILURE_THRESHOLD, PROBE_TIMEOUT_MS,
-  probeFailureReason, probeSucceeded, proxyModelsAnswering, proxyModelsProbe, readPid, readPidRecord, recordedGatewayPids, reapGatewayOrphans, removePid, restartWorkerWithDrain, shimHealthy, spawnDetached,
-  spawnSupervisedProxy, stopAll, stopProcess, stopRunningSupervisor, stopShimWithDrain, supervisorStopWaitMs, waitForPortRelease, waitForShimExit, writePidRecord, writePidRecordAsync,
+  commandIncludesFile, commandResultAsync, confirmProbeDown, createProbeChildRegistry, createWakeDetector, describeFetchFailure, dropPooledSockets, fetchUrl, foreignOwnerRemedy, foreignPortOwner, foreignPortOwnerReason, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, gatewayRecordIdentity, healthBelongsToRecordedGuardian, healthyRecordedGateway, installBelongsToThisPlugin, recordedGatewayPorts, recordedPortMismatchWarning, shimHealthOnPort, isDescendantOfAsync, isProbeablePort, killPid, killPidAsync, pidFile, pidRecordFile, pluginCacheIdentity, portListening, postJson,
+  processInfoAsync, processIsOwnedByThisInstall, processIsOwnedByThisInstallAsync, processOwningPort: processOwningPortSync, processOwningPortAsync, processOwningPortInProcAsync, processTableAsync, resolvePortOwner, portOwnerRefusal, PROBE_FAILURE_THRESHOLD,
+  probeFailureReason, probeSucceeded, readPid, readPidRecord, recordedGatewayPids, retireLegacyProxyProcess, reapGatewayOrphans, removePid, restartWorkerWithDrain, shimHealthy, spawnDetached,
+  stopAll, stopProcess, stopRunningSupervisor, stopShimWithDrain, supervisorStopWaitMs, waitForPortRelease, waitForShimExit, writePidRecord, writePidRecordAsync,
   HANDED_OFF_SUPERVISOR_STOP_WAIT_MS, MIN_SUPERVISOR_STOP_WAIT_MS, SUPERVISOR_STOP_ESCALATION_WAIT_MS,
 };

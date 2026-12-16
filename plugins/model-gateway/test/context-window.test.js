@@ -7,7 +7,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, startCountingProxy, startGateway, spawnGatewayProcess, spawnGatewayProcessSync } = require('./support.js');
+const { codexSse, gatewayTestEnvironment, startCodexStub, startCountingProxy, startGateway, spawnGatewayProcess, spawnGatewayProcessSync } = require('./support.js');
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 const COMMANDS = path.join(__dirname, '..', 'lib', 'commands.js');
@@ -129,52 +129,51 @@ function doctorWithStubShim(modelIds) {
   return spawnGatewayProcessSync(process.execPath, ['-e', script], { encoding: 'utf8' });
 }
 
-async function spawnShim(t, proxyPort, extraEnv = {}) {
+// SQ-493: Codex requests go straight to the Codex backend; `codexEndpoint` is
+// a startCodexStub URL (or null for the closed default). support.js pins a
+// fixture Codex account for every shim.
+async function spawnShim(t, codexEndpoint, extraEnv = {}) {
   const { port } = await startGateway(t, 'serve-shim', {
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    ...(codexEndpoint ? { CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint } : {}),
     CODEX_GATEWAY_REQUEST_LOG: '0',
     ...extraEnv,
   });
   return port;
 }
 
-function usageSse(usage) {
-  return `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: {}, usage })}\n\n`
-    + 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+// A Responses usage block: `total` input tokens, `cached` of them cache reads.
+// The direct backend reports input_tokens = total - cached and
+// cache_read_input_tokens = cached, so the sentry sees `total`.
+function codexUsage(total, cached = 0) {
+  return { input_tokens: total, input_tokens_details: { cached_tokens: cached }, output_tokens: 1 };
 }
 
+function sendUsage(res, total, cached = 0) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(codexSse({ model: 'gpt-5.6-sol', usage: codexUsage(total, cached) }));
+}
+
+// What the Codex backend streams when the input is over the model's window.
+const CODEX_OVERFLOW_SSE = fs.readFileSync(path.join(__dirname, 'fixtures', 'codex', 'sq477', 'stream-overflow.sse'), 'utf8');
+
+function sendOverflow(res) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(CODEX_OVERFLOW_SSE);
+}
+
+// Streamed, as Claude Code sends a Codex turn: the sentry reads usage from the
+// streamed message_delta.
 const codexBody = JSON.stringify({
   model: 'claude-gpt-5.6-sol',
   max_tokens: 1,
+  stream: true,
   messages: [{ role: 'user', content: 'test' }],
 });
 
 const sentrySessionHeaders = { 'x-claude-code-session-id': 'sentry-test-session' };
 
 test('Codex discovery advertises client 1M aliases and forwards backend base ids', async (t) => {
-  let forwarded;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [
-        { id: 'gpt-5.2' },
-        { id: 'gpt-5.6-sol' },
-        { id: 'gpt-5.6-terra' },
-        { id: 'gpt-5.6-luna' },
-        { id: 'gpt-6-astra' },
-      ] }));
-    }
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      forwarded = JSON.parse(Buffer.concat(chunks).toString());
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
+  const codex = await startCodexStub(t);
 
   // SQ-19 withholds the Grok rows unless Grok CLI auth is present, and the
   // fixture home has none. This test is about the `[1m]` alias contract holding
@@ -183,7 +182,7 @@ test('Codex discovery advertises client 1M aliases and forwards backend base ids
   const environment = gatewayTestEnvironment(t, {
     ...process.env,
     CODEX_GATEWAY_PORT: '0',
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
     CODEX_GATEWAY_REQUEST_LOG: '0',
   });
   fs.mkdirSync(environment.CODEX_GATEWAY_GROK_HOME, { recursive: true });
@@ -199,15 +198,13 @@ test('Codex discovery advertises client 1M aliases and forwards backend base ids
   const shimPort = await waitForListeningPort(child);
   await waitForShim(shimPort);
 
+  // The rows come from the pinned fixture login's models_cache.json.
   const models = JSON.parse((await request(shimPort, 'GET', '/v1/models')).body);
-  const codexModels = models.data.filter(({ id }) => id.startsWith('claude-gpt-'));
-  assert.deepEqual(codexModels.map(({ id, max_input_tokens }) => ({ id, max_input_tokens })), [
-    { id: 'claude-gpt-5.2[1m]', max_input_tokens: 920000 },
-    { id: 'claude-gpt-5.6-sol[1m]', max_input_tokens: 920000 },
-    { id: 'claude-gpt-5.6-terra[1m]', max_input_tokens: 920000 },
-    { id: 'claude-gpt-5.6-luna[1m]', max_input_tokens: 920000 },
-    { id: 'claude-gpt-6-astra[1m]', max_input_tokens: 920000 },
-  ]);
+  const codexModels = Object.fromEntries(models.data.filter(({ id }) => id.startsWith('claude-gpt-'))
+    .map(({ id, max_input_tokens }) => [id, max_input_tokens]));
+  assert.equal(codexModels['claude-gpt-5.6-sol[1m]'], 920000);
+  assert.equal(codexModels['claude-gpt-5.6-luna[1m]'], 920000);
+  assert.equal(codexModels['claude-gpt-6-astra[1m]'], 920000);
   assert.ok(models.data.some(({ id }) => id === 'claude-grok-4.5[1m]'));
   const { resolveGatewayModelPolicy } = require(RUNTIME);
   assert.equal(models.data.every(({ id }) => (
@@ -219,9 +216,9 @@ test('Codex discovery advertises client 1M aliases and forwards backend base ids
     max_tokens: 1,
     messages: [{ role: 'user', content: 'legacy session' }],
   }));
-  assert.equal(forwarded.model, 'gpt-5.6-sol');
+  assert.equal(codex.calls.length, 1);
+  assert.equal(JSON.parse(codex.calls[0].body).model, 'gpt-5.6-sol');
 });
-
 test('window policy marks measured rows and advertises unmeasured Codex defaults', () => {
   const { gatewayModel } = require(WORKER);
   const { MODEL_WINDOW_POLICY, gatewayClientModelId, resolveGatewayModelPolicy } = require(RUNTIME);
@@ -305,20 +302,9 @@ test('Codex sentry derives a headroom-preserving trigger for each policy row', (
 });
 
 test('Codex sentry logs a startup policy line for every advertised model row', async (t) => {
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.2' }, { id: 'gpt-5.6-sol' }] }));
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
   const output = { text: '' };
   const child = spawnGatewayProcess(t, process.execPath, ['-e', `require(${JSON.stringify(WORKER)}).runWorker()`], {
     env: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -361,23 +347,10 @@ test('Codex sentry logs a startup policy line for every advertised model row', a
 
 
 test('CODEX_GATEWAY_CONTEXT_WINDOW overrides the advertised max_input_tokens', async (t) => {
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
-
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_CONTEXT_WINDOW: '200000',
     },
@@ -389,21 +362,9 @@ test('CODEX_GATEWAY_CONTEXT_WINDOW overrides the advertised max_input_tokens', a
 
   const models = JSON.parse((await request(shimPort, 'GET', '/v1/models')).body);
   const codexModels = models.data.filter(({ id }) => id.startsWith('claude-gpt-'));
+  assert.ok(codexModels.some(({ id }) => id === 'claude-gpt-5.6-sol'), 'the pinned cache rows are listed');
   assert.equal(codexModels.every(({ max_input_tokens }) => max_input_tokens === 200000), true);
   assert.equal(codexModels.every(({ id }) => !id.endsWith('[1m]')), true);
-});
-
-test('Codex fallback includes GPT-6 Astra when the proxy has no model route', async (t) => {
-  const proxy = http.createServer((req, res) => {
-    res.writeHead(404, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: 'not found' }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort);
-
-  const models = JSON.parse((await request(shimPort, 'GET', '/v1/models')).body);
-  assert.equal(models.data.some(({ id }) => id === 'claude-gpt-6-astra[1m]'), true);
 });
 
 test('default request route logging records Fable metadata but never prompt data', async (t) => {
@@ -423,7 +384,6 @@ test('default request route logging records Fable metadata but never prompt data
       ...testEnv,
       CODEX_GATEWAY_PORT: '0',
       // Unserved on purpose: these requests never reach the proxy, and ':0' would be retargeted to port 80 (SQ-346).
-      CODEX_GATEWAY_PROXY_PORT: '1',
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
       CODEX_GATEWAY_REQUEST_LOG_PATH: logFile,
     },
@@ -463,7 +423,6 @@ test('CODEX_GATEWAY_REQUEST_LOG=0 disables request route logging', async (t) => 
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '1',
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_REQUEST_LOG_PATH: logFile,
@@ -482,44 +441,19 @@ test('CODEX_GATEWAY_REQUEST_LOG=0 disables request route logging', async (t) => 
 });
 
 
-test('Codex sentry sums all input usage fields from SSE message_delta frames', async (t) => {
-  let forwarded = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    if (req.method !== 'POST' || req.url !== '/v1/messages') {
-      res.writeHead(404);
-      return res.end();
-    }
-    forwarded++;
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(usageSse({ input_tokens: 30, cache_read_input_tokens: 50, cache_creation_input_tokens: 19 }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
+test('Codex sentry counts cached input toward its trigger, and stays open at the trigger', async (t) => {
+  // 99 = 49 uncached + 50 cache reads: at or under the 100 trigger, so open.
+  const codex = await startCodexStub(t, (req, res) => sendUsage(res, 99, 50));
+  const shimPort = await spawnShim(t, codex.url, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
 
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
-  assert.equal(forwarded, 2);
+  assert.equal(codex.calls.length, 2);
 });
-
 test('Codex sentry returns one client-distinguishable context-overflow 413', async (t) => {
-  let forwarded = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    forwarded++;
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(usageSse({ input_tokens: 30, cache_read_input_tokens: 50, cache_creation_input_tokens: 21 }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
+  // 101 = 51 uncached + 50 cache reads: the cache reads are what tip it over.
+  const codex = await startCodexStub(t, (req, res) => sendUsage(res, 101, 50));
+  const shimPort = await spawnShim(t, codex.url, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
 
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   const overflow = await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders);
@@ -527,52 +461,23 @@ test('Codex sentry returns one client-distinguishable context-overflow 413', asy
   const error = JSON.parse(overflow.body).error;
   assert.equal(error.type, 'request_too_large');
   assert.match(error.message, /^Prompt is too long for the Codex context window; compact and retry\. \(101 tokens > 100 tokens\)$/);
-  assert.equal(forwarded, 1);
+  assert.equal(codex.calls.length, 1);
 });
-
 test('Codex sentry latch lets compaction through and rearms below its low watermark', async (t) => {
   const usages = [101, 20, 101];
-  let forwarded = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    const usage = usages[Math.min(forwarded++, usages.length - 1)];
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.end(usageSse({ input_tokens: usage }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
+  const codex = await startCodexStub(t, (req, res) => sendUsage(res, usages[Math.min(codex.calls.length - 1, usages.length - 1)]));
+  const shimPort = await spawnShim(t, codex.url, { CODEX_GATEWAY_COMPACT_TRIGGER: '100' });
 
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 413);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 413);
-  assert.equal(forwarded, 3);
+  assert.equal(codex.calls.length, 3);
 });
-
 test('CODEX_GATEWAY_SENTRY=0 disables usage gating and genuine-413 rewriting', async (t) => {
-  let forwarded = 0;
-  const upstreamBody = JSON.stringify({ type: 'error', error: { type: 'request_too_large', message: 'no numbers' } });
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    forwarded++;
-    if (forwarded === 1) {
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      return res.end(usageSse({ input_tokens: 101 }));
-    }
-    res.writeHead(413, { 'content-type': 'application/json' });
-    res.end(upstreamBody);
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, {
+  const codex = await startCodexStub(t, (req, res) => (codex.calls.length === 1 ? sendUsage(res, 101) : sendOverflow(res)));
+  const shimPort = await spawnShim(t, codex.url, {
     CODEX_GATEWAY_COMPACT_TRIGGER: '100',
     CODEX_GATEWAY_SENTRY: '0',
   });
@@ -580,10 +485,13 @@ test('CODEX_GATEWAY_SENTRY=0 disables usage gating and genuine-413 rewriting', a
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   const response = await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders);
   assert.equal(response.status, 413);
-  assert.equal(response.body, upstreamBody);
-  assert.equal(forwarded, 2);
+  const error = JSON.parse(response.body).error;
+  assert.equal(error.type, 'request_too_large');
+  // The backend's own overflow text, not the sentry's "(N tokens > M tokens)".
+  assert.match(error.message, /\(Codex: Your input exceeds the context window of this model/);
+  assert.doesNotMatch(error.message, /tokens > \d+ tokens/);
+  assert.equal(codex.calls.length, 2);
 });
-
 test('Codex sentry never gates or rewrites Claude passthrough requests', async (t) => {
   let forwarded = 0;
   const forwardedBodies = [];
@@ -612,29 +520,8 @@ test('Codex sentry never gates or rewrites Claude passthrough requests', async (
 });
 
 test('genuine no-numbers 413 gets usage numbers appended', async (t) => {
-  let forwarded = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    forwarded++;
-    if (forwarded === 1) {
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      return res.end(usageSse({ input_tokens: 360000, cache_read_input_tokens: 5000, cache_creation_input_tokens: 1000 }));
-    }
-    res.writeHead(413, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      type: 'error',
-      error: {
-        type: 'request_too_large',
-        message: 'Your input exceeds the context window of this model. Please adjust your input and try again.',
-      },
-    }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, { CODEX_GATEWAY_COMPACT_TRIGGER: '369000' });
+  const codex = await startCodexStub(t, (req, res) => (codex.calls.length === 1 ? sendUsage(res, 366000, 5000) : sendOverflow(res)));
+  const shimPort = await spawnShim(t, codex.url, { CODEX_GATEWAY_COMPACT_TRIGGER: '369000' });
 
   assert.equal((await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders)).status, 200);
   const response = await request(shimPort, 'POST', '/v1/messages', codexBody, sentrySessionHeaders);
@@ -644,42 +531,18 @@ test('genuine no-numbers 413 gets usage numbers appended', async (t) => {
   assert.equal(parsed.error.type, 'request_too_large');
   assert.match(parsed.error.message, /366000 tokens > 920000 tokens/);
 });
-
 test('a genuine overflow lowers only the model that received it', async (t) => {
-  const overflowBody = JSON.stringify({
-    type: 'error',
-    error: {
-      type: 'request_too_large',
-      message: 'Your input exceeds the context window of this model. Please adjust your input and try again.',
-    },
-  });
-  let forwarded = 0;
   let astraRequests = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }, { id: 'gpt-6-astra' }] }));
-    }
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      forwarded++;
-      const { model } = JSON.parse(Buffer.concat(chunks).toString());
-      if (model === 'gpt-5.6-sol' && forwarded === 2) {
-        res.writeHead(413, { 'content-type': 'application/json' });
-        return res.end(overflowBody);
-      }
-      const inputTokens = model === 'gpt-6-astra' && ++astraRequests === 1 ? 10 : 100000;
-      res.writeHead(200, { 'content-type': 'text/event-stream' });
-      res.end(usageSse({ input_tokens: inputTokens }));
-    });
+  const codex = await startCodexStub(t, (req, res, body) => {
+    const { model } = JSON.parse(body);
+    if (model === 'gpt-5.6-sol' && codex.calls.length === 2) return sendOverflow(res);
+    return sendUsage(res, model === 'gpt-6-astra' && ++astraRequests === 1 ? 10 : 100000);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort);
+  const shimPort = await spawnShim(t, codex.url);
   const astraBody = JSON.stringify({
     model: 'claude-gpt-6-astra',
     max_tokens: 1,
+    stream: true,
     messages: [{ role: 'user', content: 'test' }],
   });
 
@@ -688,150 +551,9 @@ test('a genuine overflow lowers only the model that received it', async (t) => {
   assert.equal((await request(shimPort, 'POST', '/v1/messages', astraBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', astraBody, sentrySessionHeaders)).status, 200);
   assert.equal((await request(shimPort, 'POST', '/v1/messages', astraBody, sentrySessionHeaders)).status, 200);
-  assert.equal(forwarded, 5);
+  assert.equal(codex.calls.length, 5);
 });
-
-test('retries transient Codex WebSocket upgrade rejections before returning the response', async (t) => {
-  let forwarded = 0;
-  const rejection = JSON.stringify({
-    type: 'error',
-    error: { type: 'permission_error', message: 'WebSocket upgrade was rejected' },
-  });
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    forwarded++;
-    if (forwarded < 3) {
-      res.writeHead(403, { 'content-type': 'application/json' });
-      return res.end(rejection);
-    }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ model: 'gpt-5.6-sol', ok: true }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, {
-    CODEX_GATEWAY_WS_UPGRADE_RETRIES: '2',
-    CODEX_GATEWAY_WS_UPGRADE_RETRY_DELAY_MS: '1',
-  });
-
-  const response = await request(shimPort, 'POST', '/v1/messages', codexBody);
-  assert.equal(response.status, 200);
-  assert.equal(JSON.parse(response.body).model, 'claude-gpt-5.6-sol');
-  assert.equal(forwarded, 3);
-});
-
-test('exhausted Codex WebSocket upgrade retries become a transient gateway error', async (t) => {
-  let forwarded = 0;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    forwarded++;
-    res.writeHead(403, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({
-      type: 'error',
-      error: { type: 'permission_error', message: 'WebSocket upgrade was rejected' },
-    }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-  const shimPort = await spawnShim(t, proxyPort, {
-    CODEX_GATEWAY_WS_UPGRADE_RETRIES: '1',
-    CODEX_GATEWAY_WS_UPGRADE_RETRY_DELAY_MS: '1',
-  });
-
-  const response = await request(shimPort, 'POST', '/v1/messages', codexBody);
-  const error = JSON.parse(response.body).error;
-  assert.equal(response.status, 503);
-  assert.equal(error.type, 'api_error');
-  assert.match(error.message, /temporarily rejected after 2 attempts/);
-  assert.doesNotMatch(error.message, /login|permission/i);
-  assert.equal(forwarded, 2);
-});
-
-test('an old-proxy context error is normalized to HTTP 413 request_too_large', async (t) => {
-  // claude-code-proxy <=0.1.13 signalled overflow with a 5xx of its own shape; the
-  // shim must normalize that to the same 413 request_too_large the new proxy emits.
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    res.writeHead(502, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ error: { message: 'Your input exceeds the context window of this model.' } }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
-  const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
-    env: {
-      ...process.env,
-      CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
-      CODEX_GATEWAY_REQUEST_LOG: '0',
-    },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  t.after(() => child.kill());
-  const shimPort = await waitForListeningPort(child);
-  await waitForShim(shimPort);
-
-  const response = await request(shimPort, 'POST', '/v1/messages', JSON.stringify({
-    model: 'claude-gpt-5.6-sol',
-    max_tokens: 1,
-    messages: [{ role: 'user', content: 'oversized' }],
-  }));
-  assert.equal(response.status, 413);
-  const parsed = JSON.parse(response.body);
-  assert.equal(parsed.type, 'error');
-  assert.equal(parsed.error.type, 'request_too_large');
-});
-
-test('an upstream 413 with parseable token counts passes through untouched', async (t) => {
-  const upstreamBody = JSON.stringify({
-    type: 'error',
-    error: { type: 'request_too_large', message: 'input is too large (935012 tokens > 920000 tokens)' },
-  });
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    res.writeHead(413, { 'content-type': 'application/json' });
-    res.end(upstreamBody);
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
-  const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
-    env: {
-      ...process.env,
-      CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
-      CODEX_GATEWAY_REQUEST_LOG: '0',
-    },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  t.after(() => child.kill());
-  const shimPort = await waitForListeningPort(child);
-  await waitForShim(shimPort);
-
-  const response = await request(shimPort, 'POST', '/v1/messages', JSON.stringify({
-    model: 'claude-gpt-5.6-sol',
-    max_tokens: 1,
-    messages: [{ role: 'user', content: 'oversized' }],
-  }));
-  assert.equal(response.status, 413);
-  assert.equal(response.body, upstreamBody);
-  const parsed = JSON.parse(response.body);
-  assert.equal(parsed.error.type, 'request_too_large');
-});
-
-test('Codex responses strip hallucinated plan-mode tools from JSON and SSE', async (t) => {
+test('Antigravity responses strip hallucinated plan-mode tools from JSON and SSE', async (t) => {
   let useSse = false;
   const proxy = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
@@ -876,17 +598,17 @@ test('Codex responses strip hallucinated plan-mode tools from JSON and SSE', asy
   t.after(() => proxy.close());
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
-    env: { ...process.env, CODEX_GATEWAY_PORT: '0', CODEX_GATEWAY_PROXY_PORT: String(proxyPort), CODEX_GATEWAY_REQUEST_LOG: '0' },
+    env: { ...process.env, CODEX_GATEWAY_PORT: '0', CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT: `http://127.0.0.1:${proxyPort}`, CODEX_GATEWAY_REQUEST_LOG: '0' },
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   t.after(() => child.kill());
   const shimPort = await waitForListeningPort(child);
   await waitForShim(shimPort);
 
-  const body = JSON.stringify({ model: 'claude-gpt-5.6-sol', max_tokens: 1, messages: [] });
+  const body = JSON.stringify({ model: 'claude-gemini-3-pro', max_tokens: 1, messages: [] });
   const jsonResponse = await request(shimPort, 'POST', '/v1/messages', body);
   const json = JSON.parse(jsonResponse.body);
-  assert.equal(json.model, 'claude-gpt-5.6-sol');
+  assert.equal(json.model, 'claude-gemini-3-pro');
   assert.deepEqual(json.content, [{ type: 'text', text: 'keep' }]);
   assert.equal(json.stop_reason, 'end_turn');
 
@@ -899,13 +621,27 @@ test('Codex responses strip hallucinated plan-mode tools from JSON and SSE', asy
     .filter((line) => line.startsWith('data: '))
     .map((line) => JSON.parse(line.slice(6)));
   const start = data.find((event) => event.type === 'message_start');
-  assert.equal(start.message.model, 'claude-gpt-5.6-sol');
+  assert.equal(start.message.model, 'claude-gemini-3-pro');
   const bashStart = data.find((event) => event.type === 'content_block_start' && event.content_block?.name === 'Bash');
   assert.equal(bashStart.index, 1);
   assert.equal(data.find((event) => event.type === 'content_block_delta' && event.delta?.partial_json)?.index, 1);
 });
 
-test('SessionStart cleanup migrates an already-wired install', () => {
+// Runs `ensure --quiet` for `home` with its gateway port held by a plain HTTP
+// listener that is no gateway: ensure does its SessionStart cleanup, cannot
+// confirm the listener as its own, and starts nothing. Never 18764/18765.
+async function ensureWithHeldPort(t, home) {
+  const holder = http.createServer((req, res) => { res.writeHead(404); res.end(); });
+  const port = String(await listen(holder));
+  t.after(() => new Promise((resolve) => holder.close(resolve)));
+  return spawnGatewayProcessSync(process.execPath, [CLI, 'ensure', '--quiet'], {
+    env: { ...process.env, HOME: home, USERPROFILE: home },
+    isolatedOverrides: { CODEX_GATEWAY_PORT: port, CODEX_GATEWAY_WORKER_PORT: port },
+    encoding: 'utf8',
+  });
+}
+
+test('SessionStart cleanup migrates an already-wired install', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-home-'));
   const claudeDir = path.join(home, '.claude');
   fs.mkdirSync(path.join(claudeDir, 'cache'), { recursive: true });
@@ -923,11 +659,8 @@ test('SessionStart cleanup migrates an already-wired install', () => {
     models: [{ id: 'claude-gpt-5.6-sol[1m]' }],
   }));
 
-  spawnGatewayProcessSync(process.execPath, [CLI, 'ensure', '--quiet'], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
-    isolatedOverrides: { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
-    encoding: 'utf8',
-  });
+  const run = await ensureWithHeldPort(t, home);
+  assert.match(run.stdout, /could not confirm the owner|different install root/, 'ensure refused the held port after its cleanup');
 
   const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
   assert.equal(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
@@ -938,7 +671,7 @@ test('SessionStart cleanup migrates an already-wired install', () => {
   assert.equal(migratedCache.models[0].id, 'claude-gpt-5.6-sol');
 });
 
-test('SessionStart cleanup leaves unrelated gateway caches alone', () => {
+test('SessionStart cleanup leaves unrelated gateway caches alone', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-other-cache-'));
   const cacheDir = path.join(home, '.claude', 'cache');
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -949,11 +682,7 @@ test('SessionStart cleanup leaves unrelated gateway caches alone', () => {
   });
   fs.writeFileSync(gatewayCache, original);
 
-  spawnGatewayProcessSync(process.execPath, [CLI, 'ensure', '--quiet'], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
-    isolatedOverrides: { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
-    encoding: 'utf8',
-  });
+  await ensureWithHeldPort(t, home);
 
   assert.equal(fs.readFileSync(gatewayCache, 'utf8'), original);
 });
@@ -964,8 +693,8 @@ test('env wiring preserves Claude 1M aliases and removes the unsafe global thres
   // ~/.claude, and the assertions below are about the shipped defaults, not
   // whatever a locally installed Claude CLI happens to report.
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-env-home-'));
-  const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765', CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home) };
-  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home) };
+  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764' };
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({ env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '920000' } }));
   fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
@@ -1290,7 +1019,7 @@ test('Claude pin overrides persist outside the plugin and are applied by rewirin
 test('rewiring without a Claude CLI wires the shipped pins and caches no detection', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-nocli-home-'));
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-nocli-project-'));
-  const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765', CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home) };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home) };
   try {
     const wired = spawnGatewayProcessSync(process.execPath, [CLI, 'env', '--write-user'], { cwd, env, encoding: 'utf8' });
     assert.equal(wired.status, 0, wired.stderr);
@@ -1392,7 +1121,7 @@ test('doctor reports the 1M Codex resolver aliases and a lower explicit cap', ()
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-client-window-project-'));
   const { ANTHROPIC_BASE_URL, CLAUDE_CODE_MAX_CONTEXT_TOKENS, ...environment } = process.env;
   const env = { ...environment, HOME: home, USERPROFILE: home, CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home) };
-  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' };
+  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764' };
   try {
     const wired = spawnGatewayProcessSync(process.execPath, [CLI, 'env', '--write-project'], {
       cwd,
@@ -1440,7 +1169,7 @@ test('doctor warns when the configured Codex window resolves to the unknown-mode
     CODEX_GATEWAY_CONTEXT_WINDOW: '200000',
     CODEX_GATEWAY_CLAUDE_BIN: missingClaude(home),
   };
-  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' };
+  const isolatedOverrides = { CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_WORKER_PORT: '18764' };
   try {
     const result = spawnGatewayProcessSync(process.execPath, [CLI, 'doctor'], {
       cwd,
@@ -1498,7 +1227,7 @@ test('env with no scope flag explains project wiring and writes nothing', () => 
   try {
     const shown = spawnGatewayProcessSync(process.execPath, [CLI, 'env'], {
       cwd,
-      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
+      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764' },
       encoding: 'utf8',
     });
     assert.equal(shown.status, 0, shown.stderr);
@@ -1508,7 +1237,7 @@ test('env with no scope flag explains project wiring and writes nothing', () => 
 
     const retired = spawnGatewayProcessSync(process.execPath, [CLI, 'env', '--mode', 'global'], {
       cwd,
-      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764', CODEX_GATEWAY_PROXY_PORT: '18765' },
+      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '18764' },
       encoding: 'utf8',
     });
     assert.equal(retired.status, 2);
@@ -1522,7 +1251,8 @@ test('env with no scope flag explains project wiring and writes nothing', () => 
 test('SessionStart nudges hand off gateway actions to the runnable skill', () => {
   const source = fs.readFileSync(COMMANDS, 'utf8');
   assert.match(source, /Run \/model-gateway:model-gateway, then use its env --write-project command/);
-  assert.match(source, /claude-code-proxy is missing[\s\S]*No Anthropic fallback was used\./);
+  assert.match(source, /shim is down[\s\S]*No Anthropic fallback was used\./);
+  assert.doesNotMatch(source, /claude-code-proxy is missing/, 'SQ-493: no proxy prerequisite is reported');
   assert.doesNotMatch(source, /(?:Run|run):? env --/);
 });
 
@@ -1549,7 +1279,6 @@ test('claude-* passthrough is byte-identical and never subjected to Codex window
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '1',
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
@@ -1573,48 +1302,13 @@ test('claude-* passthrough is byte-identical and never subjected to Codex window
   assert.equal(response.body, overflowBody);
 });
 
-test('count_tokens for a Codex model still routes to the proxy', async (t) => {
-  let countTokensPath;
-  const proxy = http.createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-    }
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      countTokensPath = req.url;
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ input_tokens: 42 }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
-  const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
-    env: { ...process.env, CODEX_GATEWAY_PORT: '0', CODEX_GATEWAY_PROXY_PORT: String(proxyPort), CODEX_GATEWAY_REQUEST_LOG: '0' },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  t.after(() => child.kill());
-  const shimPort = await waitForListeningPort(child);
-  await waitForShim(shimPort);
-
-  const response = await request(shimPort, 'POST', '/v1/messages/count_tokens', JSON.stringify({
-    model: 'claude-gpt-5.6-sol',
-    messages: [{ role: 'user', content: 'count me' }],
-  }));
-  assert.equal(response.status, 200);
-  assert.equal(countTokensPath, '/v1/messages/count_tokens');
-  assert.equal(JSON.parse(response.body).input_tokens, 42);
-});
-
-test('Codex SSE sends heartbeat comments while upstream is silent', async (t) => {
+test('Antigravity SSE sends heartbeat comments while upstream is silent', async (t) => {
   const firstEvent = 'event: message\ndata: {"type":"message_start"}\n\n';
   const secondEvent = 'event: message\ndata: {"type":"message_stop"}\n\n';
   const proxy = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
+      return res.end(JSON.stringify({ data: [{ id: 'gemini-3-pro' }] }));
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(firstEvent);
@@ -1627,7 +1321,7 @@ test('Codex SSE sends heartbeat comments while upstream is silent', async (t) =>
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT: `http://127.0.0.1:${proxyPort}`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
       CODEX_GATEWAY_SSE_HEARTBEAT_S: '0.02',
     },
@@ -1638,7 +1332,7 @@ test('Codex SSE sends heartbeat comments while upstream is silent', async (t) =>
   await waitForShim(shimPort);
 
   const response = await requestStream(shimPort, JSON.stringify({
-    model: 'claude-gpt-5.6-terra',
+    model: 'claude-gemini-3-pro',
     max_tokens: 1,
     messages: [{ role: 'user', content: 'stream' }],
   }));
@@ -1647,10 +1341,10 @@ test('Codex SSE sends heartbeat comments while upstream is silent', async (t) =>
   assert.match(response.body, /: ping\n\n/);
 });
 
-test('proxy version floor uses a numeric semver compare, not a string compare', () => {
+test('semver helpers compare numerically, and the proxy version floor is gone (SQ-493)', () => {
   const gw = require(CLI);
-  assert.equal(gw.MIN_PROXY_VERSION, '0.1.14');
-  const floor = gw.parseSemver(gw.MIN_PROXY_VERSION);
+  assert.equal(gw.MIN_PROXY_VERSION, undefined);
+  const floor = gw.parseSemver('0.1.14');
   // string compare would read '0.1.9' as >= '0.1.14'; numeric must read it as older
   assert.equal(gw.semverLt(gw.parseSemver('0.1.9'), floor), true);
   assert.equal(gw.semverLt(gw.parseSemver('0.1.13'), floor), true);

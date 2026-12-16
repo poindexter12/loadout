@@ -17,8 +17,6 @@ const runtime = require('../lib/runtime.js');
 
 const WORKER_OWNED = [
   'DispatchSessionRouteCache', 'dispatchModelFromRawBody', 'dispatchRouteFromMessages', 'servingShimVersion',
-  'setUpstreamBlocked', 'clearUpstreamBlocked', 'noteCodexRequestSuccess', 'hasOpenAiRejectionEvidence',
-  'noteCodexUpstreamRejection',
 ];
 
 test('commands.js re-exports the request-worker copy, not a private duplicate', () => {
@@ -29,7 +27,7 @@ test('commands.js re-exports the request-worker copy, not a private duplicate', 
 });
 
 test('runtime.js is the one owner of the state-path constants commands.js exports', () => {
-  for (const name of ['WIRING_CONFIG_PATH', 'CODEX_UPSTREAM_BLOCK_PATH', 'PLUGIN_VERSION', 'MIN_PROXY_VERSION']) {
+  for (const name of ['WIRING_CONFIG_PATH', 'PLUGIN_VERSION']) {
     assert.ok(runtime[name], `runtime.js must export ${name}`);
     assert.strictEqual(commands[name], runtime[name], `${name} must come from runtime.js`);
   }
