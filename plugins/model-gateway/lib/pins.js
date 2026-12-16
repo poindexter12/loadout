@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const { writeFileAtomically } = require('./atomic-file.js');
 const {
-  CLAUDE_BIN, CODEX_FAMILY_RE, COMPAT_BASE_URL, DEFAULT_BASE_URL,
+  CLAUDE_BIN, CODEX_FAMILY_RE, COMPAT_BASE_URL, COPILOT_PREFIX, DEFAULT_BASE_URL,
   DISPATCH_MODEL_ID, GROK_PREFIX, KNOWN_GOOD_PINS, LEGACY_CODEX_PREFIX, LEGACY_DEFAULT_BASE_URL, PIN_ALIASES,
   PIN_CACHE_PATH, PIN_CACHE_TTL_MS, PIN_OVERRIDE_PATH, PIN_PROBE_TIMEOUT_MS, PREFIX,
   STATE, STATIC_ENV_BLOCK,
@@ -19,6 +19,17 @@ function codexBaseFromId(id) {
     : bare.startsWith(PREFIX) ? bare.slice(PREFIX.length)
       : null;
   return base && CODEX_FAMILY_RE.test(base) ? base : null;
+}
+
+// US-11: `copilot-<upstream id>` names a model on the tree's pinned GitHub
+// Copilot seat; the upstream id is everything after the prefix (a trailing
+// `[1m]` window marker is the picker's, not Copilot's). Anything else is null.
+function copilotBaseFromId(id) {
+  if (typeof id !== 'string') return null;
+  const bare = id.replace(/\[1m\]$/, '');
+  if (!bare.startsWith(COPILOT_PREFIX)) return null;
+  const base = bare.slice(COPILOT_PREFIX.length);
+  return base || null;
 }
 
 function isGatewayModelId(id) {
@@ -274,7 +285,7 @@ function envBlockFor(mode) {
 function ourBaseUrls() { return [...new Set([DEFAULT_BASE_URL, LEGACY_DEFAULT_BASE_URL, COMPAT_BASE_URL])]; }
 
 module.exports = {
-  codexBaseFromId, detectedPinDefaults, effectivePins, envBlockFor, gatewayEnvBlock, isGatewayModelId,
+  codexBaseFromId, copilotBaseFromId, detectedPinDefaults, effectivePins, envBlockFor, gatewayEnvBlock, isGatewayModelId,
   isValidPin, ourBaseUrls, ownedPinValues, pinEnvBlock, probeClaudeAlias, readPinOverrides,
   refreshDetectedPins, writePinOverrides,
 };
