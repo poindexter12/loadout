@@ -1,6 +1,6 @@
 # Model Gateway
 
-Model Gateway adds ChatGPT/Codex and Grok subscription models to Claude Code. Claude Code v2.1.129+ can show those gateway models in its `/model` picker. It keeps normal Claude models on Anthropic and routes only the selected gateway models through your subscription.
+Model Gateway adds ChatGPT/Codex, Grok and GitHub Copilot subscription models to Claude Code. Claude Code v2.1.129+ can show those gateway models in its `/model` picker. It keeps normal Claude models on Anthropic and routes only the selected gateway models through your subscription.
 
 [Setup guide](https://poindexter12.github.io/loadout/getting-started/model-gateway/) · [Generated reference](https://poindexter12.github.io/loadout/reference/model-gateway/) · [Loadout marketplace](../../README.md)
 
@@ -35,6 +35,20 @@ model-gateway codex-account set --codex-home ~/.<account>/codex    # pins it and
 Earlier versions ran claude-code-proxy with one ChatGPT login shared by every tree. That path and `CODEX_GATEWAY_CODEX_BACKEND` are gone. `setup`, `ensure` and `stop` stop a claude-code-proxy this tree's old gateway started (identified by its pid record and this tree's own binary, never by port) and delete `$CLAUDE_CONFIG_DIR/model-gateway/bin/claude-code-proxy*`. They leave `~/.config/claude-code-proxy` alone, because another tool's claude-code-proxy may still use that login.
 
 After the project wiring is confirmed, fully restart the Claude Code process for that same project. A plugin reload alone does not reload the model picker or settings from the new process. Select a gateway model only after that restart.
+
+## GitHub Copilot account
+
+Copilot is optional. **Caveat:** GitHub has no official route for third-party Copilot clients. The gateway signs in with VS Code's shared OAuth client id and sends VS Code Copilot Chat headers, as LiteLLM, opencode and zed do, so you carry the account-policy risk. Think twice before using a work seat, where your employer's Copilot policy applies.
+
+Each Claude Code config tree pins its own GitHub login, so work and personal trees never share a seat. Once per tree:
+
+```bash
+model-gateway copilot-account login    # prints a URL and code; sign in with the account this tree should use
+```
+
+It pins the GitHub account that signed in, saves its token under `$CLAUDE_CONFIG_DIR/model-gateway/` (never printed), and fetches its model list. A pinned tree refuses to sign in as another account, naming both logins; `copilot-account login --replace` re-pins it deliberately. `copilot-account show` prints the pinned login, whether a token is saved, and the seat; `copilot-account logout` removes the token and pin; `copilot-models refresh` re-fetches the model list; `doctor` prints one `copilot:` line (`<login> (<seat>), N models`, `not logged in`, or `pin mismatch`). The gateway never uses Copilot CLI, `gh`, VS Code or keychain credentials.
+
+Copilot models are `copilot-<upstream id>`, for example `copilot-gpt-5`, and show in `/model` with the other gateway rows after a full restart. The list is your seat's, and models awaiting a Copilot policy opt-in are hidden. Every `copilot-*` request uses Copilot quota, including Claude models reached through Copilot, not your Claude subscription.
 
 ## Use a model
 
