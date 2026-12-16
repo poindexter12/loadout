@@ -283,14 +283,23 @@ function codexCatalogRoster({
 // Listing also registers each row's window and name with runtime.js, which is
 // what gatewayModel() and the policy table read.
 function copilotCatalogRoster({ stateDir = STATE } = {}) {
-  const { cache, state, pin, cacheLogin } = readCopilotCache({ stateDir });
+  const { cache, state, pin, cacheLogin, reason, message: why } = readCopilotCache({ stateDir });
   const listed = listCopilotModels({ stateDir });
   const ids = listed.map((model) => `${COPILOT_PREFIX}${model.id}`);
   if (state === 'not_pinned') {
+    // A pin file that exists but is unusable (incomplete, malformed,
+    // unreadable, a symlink) is named with copilot-auth's reason, not reported
+    // as "no pin".
+    const unusable = reason && reason !== 'pin_missing' && why;
     return {
       ids,
       models: listed,
-      readiness: { ready: false, state, message: 'No GitHub Copilot account is pinned for this tree. Run `model-gateway copilot-account login`.' },
+      readiness: {
+        ready: false,
+        state,
+        ...(reason ? { reason } : {}),
+        message: unusable || 'No GitHub Copilot account is pinned for this tree. Run `model-gateway copilot-account login`.',
+      },
     };
   }
   if (state === 'pin_mismatch') {
@@ -311,7 +320,8 @@ function copilotCatalogRoster({ stateDir = STATE } = {}) {
       readiness: {
         ready: false,
         state: 'models-cache-empty',
-        message: `The pinned Copilot account (${pin.githubLogin}) has no listable models cached. Run \`model-gateway copilot-models refresh\`.`,
+        ...(reason ? { reason } : {}),
+        message: `${why ? `${why} ` : ''}The pinned Copilot account (${pin.githubLogin}) has no listable models cached. Run \`model-gateway copilot-models refresh\`.`,
       },
     };
   }

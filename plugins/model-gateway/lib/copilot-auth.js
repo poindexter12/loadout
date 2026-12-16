@@ -10,6 +10,11 @@
 // - $STATE/copilot/github-token.json holds the GitHub OAuth token from the
 //   device flow (atomic, 0600). It is the ONLY place the token is stored. The
 //   Copilot CLI, gh, VS Code and keychain credentials are never read.
+// - Both are read only as this tree's own files: a symlinked pin or token file
+//   is never followed, and a $STATE/copilot that is a symlink or physically
+//   lives outside $STATE is refused before any credential in it is read, so
+//   one tree can never present another tree's token, even under the same
+//   pinned identity.
 //
 // Every Copilot token exchange first asks GitHub who the saved token belongs
 // to (GET https://api.{host}/user) and refuses with identity_mismatch unless
@@ -38,6 +43,7 @@ const {
   assertPinnedIdentity,
   physicalPath,
   readAccountPin,
+  readOwnFile,
   writeAccountPin,
 } = require('./account-pin.js');
 
@@ -313,15 +319,17 @@ const PIN_PROBLEMS = {
   unreadable: 'unreadable',
   malformed: 'not a valid pin file',
   incomplete: 'incomplete',
+  symlinked: 'a symlink, not this tree\'s own file (a tree is only ever pinned by its own pin file)',
 };
 
 // The pin, or null when this tree has none. A pin that exists but cannot be
-// used throws not_pinned with reason pin_<unreadable|malformed|incomplete>: an
-// unusable pin names no account, so nothing may run under it.
+// used throws not_pinned with reason
+// pin_<unreadable|malformed|incomplete|symlinked>: an unusable pin names no
+// account, so nothing may run under it. A symlinked pin is never followed.
 function readCopilotPin({ stateDir } = {}) {
   const dir = requireStateDir(stateDir);
   try {
-    return readAccountPin({ stateDir: dir, provider: COPILOT_PROVIDER, validate: copilotPinRecord });
+    return readAccountPin({ stateDir: dir, provider: COPILOT_PROVIDER, validate: copilotPinRecord, noFollow: true });
   } catch (error) {
     if (!(error instanceof AccountPinError) || error.code !== 'pin_invalid') throw error;
     const file = accountPinPath(dir, COPILOT_PROVIDER);
@@ -333,15 +341,39 @@ function readCopilotPin({ stateDir } = {}) {
   }
 }
 
-// {record} for a well-formed token file, or {record:null, reason}.
-function readTokenRecord(dir) {
-  const file = path.join(dir, TOKEN_DIR, TOKEN_FILE);
-  let text;
+// Whether $STATE/copilot is this tree's own token store: {} when it is (or
+// does not exist yet: then there is simply no token), else {reason}. A
+// symlinked store, or one whose physical path is not <physical stateDir>/copilot,
+// belongs to some other location (possibly another tree), so nothing in it is
+// read. Checked before every credential read, like the per-tree Codex pin's
+// refusal of a shared ~/.codex by physical path.
+function tokenStoreProblem(dir) {
+  const tokenDir = path.join(dir, TOKEN_DIR);
+  let stat;
   try {
-    text = fs.readFileSync(file, 'utf8');
+    stat = fs.lstatSync(tokenDir);
   } catch (error) {
-    return { file, record: null, reason: ABSENT_CODES.has(error?.code) ? 'missing' : 'unreadable' };
+    return ABSENT_CODES.has(error?.code) ? {} : { reason: 'store_unreadable' };
   }
+  if (stat.isSymbolicLink()) return { reason: 'store_symlinked' };
+  if (!stat.isDirectory()) return { reason: 'store_not_directory' };
+  if (physicalPath(tokenDir) !== path.join(physicalPath(dir), TOKEN_DIR)) return { reason: 'store_foreign' };
+  return {};
+}
+
+// {file, record} for a well-formed token file of this tree's own, or
+// {file, record:null, reason}, where file is the path the reason is about.
+// The token file itself is opened without following a symlink.
+function readTokenRecord(dir) {
+  const tokenDir = path.join(dir, TOKEN_DIR);
+  const file = path.join(tokenDir, TOKEN_FILE);
+  const store = tokenStoreProblem(dir);
+  if (store.reason) return { file: tokenDir, record: null, reason: store.reason };
+  const read = readOwnFile(file);
+  if (read.reason) {
+    return { file, record: null, reason: read.reason === 'symlinked' ? 'token_symlinked' : read.reason };
+  }
+  const text = read.text;
   let parsed;
   try { parsed = JSON.parse(text); } catch {
     return { file, record: null, reason: 'malformed' };
@@ -363,9 +395,8 @@ function writeTokenRecord(dir, record) {
   } catch (error) {
     if (error?.code !== 'EEXIST') throw error;
   }
-  const stat = fs.lstatSync(tokenDir);
-  if (!stat.isDirectory()) {
-    throw new Error(`Refusing to store the Copilot GitHub token: ${tokenDir} is not a plain directory of this tree (it is a symlink or a file).`);
+  if (tokenStoreProblem(dir).reason) {
+    throw new Error(`Refusing to store the Copilot GitHub token: ${tokenDir} is not a plain directory of this tree (it is a symlink, a file, or resolves elsewhere).`);
   }
   const file = path.join(tokenDir, TOKEN_FILE);
   writeFileAtomically(file, JSON.stringify(record, null, 2) + '\n', { mode: TOKEN_MODE });
@@ -397,10 +428,19 @@ function notLoggedIn(pin, file, reason) {
     malformed: `the saved GitHub token at ${file} is not usable`,
     host_mismatch: `the saved GitHub token at ${file} was issued by another GitHub host`,
     token_rejected: 'GitHub rejected the saved GitHub token (HTTP 401); it was revoked or has expired',
+    token_symlinked: `the saved GitHub token at ${file} is a symlink, not this tree's own file, so it was not read`,
+    store_symlinked: `the token store ${file} is a symlink, not this tree's own directory, so no token in it was read`,
+    store_foreign: `the token store ${file} resolves outside this tree's state dir, so no token in it was read`,
+    store_not_directory: `the token store ${file} is not a directory`,
+    store_unreadable: `the token store ${file} cannot be inspected`,
   }[reason] || 'the saved GitHub token is not usable';
+  // Each tree keeps its own token store. Login refuses to write through a
+  // linked or foreign store, so the user removes it first; a symlinked token
+  // file is simply replaced by login's atomic write.
+  const fix = typeof reason === 'string' && reason.startsWith('store_') ? `Remove ${file}, then run` : 'Run';
   return new CopilotAuthError(
     'not_logged_in',
-    `This tree is pinned to GitHub login ${pin.githubLogin} on ${pin.host}, but ${why}. Run \`${LOGIN_COMMAND}\` and sign in as ${pin.githubLogin}.`,
+    `This tree is pinned to GitHub login ${pin.githubLogin} on ${pin.host}, but ${why}. ${fix} \`${LOGIN_COMMAND}\` and sign in as ${pin.githubLogin}.`,
     { githubLogin: pin.githubLogin, reason },
   );
 }
@@ -860,10 +900,15 @@ async function showCopilotAccount({ stateDir, fetchImpl, now = Date.now(), hosts
 }
 
 // Removes this tree's saved GitHub token and its pin, and drops its cached
-// session. Returns which of the two files existed.
+// session. Returns which of the two files existed. A $STATE/copilot that is a
+// symlink is unlinked itself: the token behind it belongs to wherever the link
+// points (possibly another tree) and is never deleted through the link.
 function logoutCopilotAccount({ stateDir } = {}) {
   const dir = requireStateDir(stateDir);
-  const tokenRemoved = removeFile(path.join(dir, TOKEN_DIR, TOKEN_FILE));
+  const store = tokenStoreProblem(dir);
+  let tokenRemoved = false;
+  if (store.reason === 'store_symlinked') tokenRemoved = removeFile(path.join(dir, TOKEN_DIR));
+  else if (!store.reason) tokenRemoved = removeFile(path.join(dir, TOKEN_DIR, TOKEN_FILE));
   const pinRemoved = removeFile(accountPinPath(dir, COPILOT_PROVIDER));
   invalidateCopilotSession({ stateDir: dir });
   return { tokenRemoved, pinRemoved };

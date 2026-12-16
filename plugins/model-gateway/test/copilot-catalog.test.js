@@ -229,6 +229,60 @@ test('no pin, or an unreadable pin, lists nothing', async (t) => {
   assert.equal(copilotCatalogRoster({ stateDir }).readiness.state, 'not_pinned');
 });
 
+// SQ-517: the catalog reads the pin with copilot-auth's strict reader, so it
+// lists exactly when the request path would accept the pin.
+test('a pin missing its numeric user id lists and resolves nothing, and the readiness says why', async (t) => {
+  const { stateDir } = await refreshed(t);
+  assert.equal(listCopilotModels({ stateDir }).length, 5);
+  // The same login as the cache, but no githubUserId: copilot-auth refuses it.
+  fs.writeFileSync(path.join(stateDir, 'copilot-account.json'), JSON.stringify({ provider: 'copilot', host: 'github.com', githubLogin: 'work-octo', pinnedAt: 'x' }));
+  assert.deepEqual(listCopilotModels({ stateDir }), []);
+  assert.equal(resolveCopilotModel('copilot-claude-sonnet-4.5', { stateDir }), null);
+  assert.equal(readCopilotCache({ stateDir }).cache, null);
+  const roster = copilotCatalogRoster({ stateDir });
+  assert.deepEqual(roster.ids, []);
+  assert.equal(roster.readiness.ready, false);
+  assert.equal(roster.readiness.state, 'not_pinned');
+  assert.equal(roster.readiness.reason, 'pin_incomplete');
+  assert.match(roster.readiness.message, /copilot-account\.json is incomplete/);
+  assert.match(roster.readiness.message, /copilot-account login --replace/);
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.2').backendWindow, COPILOT_DEFAULT_WINDOW);
+  // Nor can a refresh write a cache under it.
+  const stub = stubFetch();
+  await assert.rejects(
+    refreshCopilotModels({ stateDir, session: session(), fetchImpl: stub.fetchImpl, headers }),
+    (error) => error instanceof CopilotCatalogError && error.code === 'not_pinned' && error.reason === 'pin_incomplete',
+  );
+  assert.equal(stub.calls.length, 0);
+});
+
+test('a copilot-models.json that is a symlink to another tree\'s cache is refused, not followed', async (t) => {
+  // Tree B fetched a cache for the same login; tree A, pinned the same, links to it.
+  const { stateDir: treeB } = await refreshed(t);
+  const treeA = tree(t);
+  fs.symlinkSync(copilotModelsPath(treeB), copilotModelsPath(treeA));
+  assert.deepEqual(listCopilotModels({ stateDir: treeA }), []);
+  assert.equal(resolveCopilotModel('copilot-claude-sonnet-4.5', { stateDir: treeA }), null);
+  const { cache, state, reason } = readCopilotCache({ stateDir: treeA });
+  assert.equal(cache, null);
+  assert.equal(state, 'models-cache-empty');
+  assert.equal(reason, 'models_cache_symlinked');
+  const roster = copilotCatalogRoster({ stateDir: treeA });
+  assert.deepEqual(roster.ids, []);
+  assert.equal(roster.readiness.ready, false);
+  assert.equal(roster.readiness.reason, 'models_cache_symlinked');
+  assert.ok(roster.readiness.message.includes(copilotModelsPath(treeA)), roster.readiness.message);
+  assert.match(roster.readiness.message, /is a symlink, not this tree's own model cache/);
+  // Tree B still lists its own cache.
+  assert.equal(listCopilotModels({ stateDir: treeB }).length, 5);
+  // A refresh in tree A replaces the link with its own file and leaves B's alone.
+  const before = fs.readFileSync(copilotModelsPath(treeB), 'utf8');
+  await refreshCopilotModels({ stateDir: treeA, session: session(), fetchImpl: stubFetch({ data: [MODELS_RESPONSE.data[2]] }).fetchImpl, headers });
+  assert.equal(fs.lstatSync(copilotModelsPath(treeA)).isSymbolicLink(), false);
+  assert.deepEqual(listCopilotModels({ stateDir: treeA }).map((model) => model.id), ['gpt-5.2']);
+  assert.equal(fs.readFileSync(copilotModelsPath(treeB), 'utf8'), before);
+});
+
 test('refresh refuses a session for another login, an unpinned tree, and an upstream error, without leaking the bearer', async (t) => {
   const { stateDir } = await refreshed(t);
   const before = fs.readFileSync(copilotModelsPath(stateDir), 'utf8');

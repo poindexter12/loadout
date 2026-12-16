@@ -7,7 +7,10 @@
 // $STATE/copilot-models.json. The cache records the login that fetched it, and
 // a cache whose login differs from $STATE/copilot-account.json lists nothing:
 // rows another account's seat vouched for are never this tree's rows. There is
-// no fallback list.
+// no fallback list. The pin is read with copilot-auth's strict reader (login,
+// numeric user id, host, never through a symlink), and the cache is never read
+// through a symlink either, so the catalog lists exactly when the request path
+// would accept the pin.
 //
 // The session ({bearer, apiBase, githubLogin}) is injected, normally from
 // copilot-auth's getCopilotSession, which has already confirmed the identity.
@@ -15,9 +18,14 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
-const { readAccountPin } = require('./account-pin.js');
+const { readOwnFile } = require('./account-pin.js');
 const { writeFileAtomically } = require('./atomic-file.js');
+const {
+  CopilotAuthError,
+  copilotAccountPath,
+  copilotHeaders,
+  readCopilotPin: strictReadCopilotPin,
+} = require('./copilot-auth.js');
 const { copilotBaseFromId } = require('./pins.js');
 const { STATE, registerCopilotCacheModels } = require('./runtime.js');
 
@@ -103,30 +111,9 @@ function nowMs(now) {
   return Number.isFinite(Number(now)) && now != null ? Number(now) : Date.now();
 }
 
-// copilot-auth's copilotHeaders when it is installed, else the minimal editor
-// header set Copilot requires on every call. Only a missing copilot-auth module
-// falls back; any other load failure is a real defect and surfaces.
+// copilot-auth's VS Code Copilot Chat editor headers for a /models call.
 function defaultHeaders({ bearer }) {
-  let copilotHeaders = null;
-  try {
-    ({ copilotHeaders } = require('./copilot-auth.js'));
-  } catch (error) {
-    if (error?.code !== 'MODULE_NOT_FOUND' || !String(error.message).includes('copilot-auth')) throw error;
-  }
-  if (typeof copilotHeaders === 'function') {
-    return copilotHeaders({ bearer, initiator: 'user', vision: false, intent: 'model-access' });
-  }
-  return {
-    authorization: `Bearer ${bearer}`,
-    accept: 'application/json',
-    'copilot-integration-id': 'vscode-chat',
-    'editor-version': 'vscode/1.99.0',
-    'editor-plugin-version': 'copilot-chat/0.26.0',
-    'user-agent': 'GitHubCopilotChat/0.26.0',
-    'openai-intent': 'model-access',
-    'x-github-api-version': '2025-04-01',
-    'x-request-id': crypto.randomUUID(),
-  };
+  return copilotHeaders({ bearer, initiator: 'user', vision: false, intent: 'model-access' });
 }
 
 function assertSession(session) {
@@ -151,9 +138,9 @@ async function refreshCopilotModels({
   if (typeof fetchImpl !== 'function') throw new TypeError('refreshCopilotModels needs a fetchImpl');
   // A cache is only ever written for this tree's pinned login, so a session
   // for any other account cannot overwrite (or seed) this tree's roster.
-  const pin = readCopilotPin({ stateDir });
+  const { pin, reason, message } = copilotPinState(stateDir);
   if (!pin) {
-    throw new CopilotCatalogError('not_pinned', 'No Copilot account is pinned for this tree, so its model list cannot be refreshed.');
+    throw new CopilotCatalogError('not_pinned', `${message} Its model list cannot be refreshed.`, { reason });
   }
   if (pin.githubLogin !== session.githubLogin) {
     throw new CopilotCatalogError('identity_mismatch', `This tree is pinned to the Copilot account ${pin.githubLogin}; a session for ${session.githubLogin} cannot refresh its model list.`, { githubLogin: session.githubLogin });
@@ -198,37 +185,62 @@ async function refreshCopilotModels({
   return { path: file, ...record };
 }
 
-function validCopilotPin(record) {
-  return typeof record?.githubLogin === 'string' && record.githubLogin ? record : null;
-}
-
-// The pinned login, or null when there is no usable pin. An unreadable or
-// malformed pin is "no pin" here, never "any login": it fails closed.
-function readCopilotPin({ stateDir = STATE } = {}) {
+// The pin through copilot-auth's strict reader (the one every auth decision
+// uses), so the catalog never lists for a pin the request path would refuse:
+// {pin} for a usable pin, else {pin:null, reason, message}. A missing pin is
+// reason 'pin_missing'; an unusable one (unreadable, malformed, incomplete
+// such as a missing numeric githubUserId, or a symlink) carries copilot-auth's
+// reason and message, which name the pin path and never a token.
+function copilotPinState(stateDir) {
   try {
-    return readAccountPin({ stateDir, provider: COPILOT_PROVIDER, validate: validCopilotPin });
-  } catch {
-    return null;
+    const pin = strictReadCopilotPin({ stateDir });
+    if (pin) return { pin };
+    return { pin: null, reason: 'pin_missing', message: `No GitHub Copilot account is pinned for this tree (${copilotAccountPath(stateDir)} is missing).` };
+  } catch (error) {
+    if (error instanceof CopilotAuthError && error.code === 'not_pinned') {
+      return { pin: null, reason: error.reason || 'pin_unusable', message: error.message };
+    }
+    throw error;
   }
 }
 
+// The pinned identity, or null when there is no usable pin. An unreadable,
+// malformed, incomplete or symlinked pin is "no pin" here, never "any login":
+// it fails closed.
+function readCopilotPin({ stateDir = STATE } = {}) {
+  return copilotPinState(stateDir).pin;
+}
+
+// {raw} for a usable cache file, else {raw:null, reason}. The cache is read
+// only as this tree's own file: a symlinked copilot-models.json (rows another
+// tree's seat vouched for) is refused, never followed.
 function readRawCache(stateDir) {
+  const file = copilotModelsPath(stateDir);
+  const read = readOwnFile(file);
+  if (read.reason === 'symlinked') {
+    return { raw: null, reason: 'models_cache_symlinked', message: `${file} is a symlink, not this tree's own model cache, so it was not read.` };
+  }
+  if (read.reason) return { raw: null, reason: read.reason === 'missing' ? 'models_cache_missing' : 'models_cache_unreadable' };
   try {
-    const parsed = JSON.parse(fs.readFileSync(copilotModelsPath(stateDir), 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.models)) return null;
-    return parsed;
-  } catch { return null; }
+    const parsed = JSON.parse(read.text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.models)) {
+      return { raw: null, reason: 'models_cache_malformed' };
+    }
+    return { raw: parsed };
+  } catch { return { raw: null, reason: 'models_cache_malformed' }; }
 }
 
 // The whole cache (listable or not, policyState included), but only when it
 // belongs to the pinned login; otherwise null with the reason. For callers that
 // must explain a refusal (a policy-disabled model, a stale cache) rather than
-// just list.
+// just list. `reason` and `message` say why a not_pinned or models-cache-empty
+// state has no cache (an unusable pin, a symlinked cache file).
 function readCopilotCache({ stateDir = STATE } = {}) {
-  const pin = readCopilotPin({ stateDir });
-  if (!pin) return { cache: null, state: 'not_pinned', pin: null };
-  const raw = readRawCache(stateDir);
-  if (!raw) return { cache: null, state: 'models-cache-empty', pin };
+  const pinState = copilotPinState(stateDir);
+  const { pin } = pinState;
+  if (!pin) return { cache: null, state: 'not_pinned', pin: null, reason: pinState.reason, message: pinState.message };
+  const { raw, reason, message } = readRawCache(stateDir);
+  if (!raw) return { cache: null, state: 'models-cache-empty', pin, reason, ...(message ? { message } : {}) };
   if (raw.githubLogin !== pin.githubLogin) return { cache: null, state: 'pin_mismatch', pin, cacheLogin: typeof raw.githubLogin === 'string' ? raw.githubLogin : null };
   const models = raw.models
     .filter((model) => model && typeof model.id === 'string' && UPSTREAM_ID_RE.test(model.id))
