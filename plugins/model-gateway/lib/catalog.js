@@ -27,7 +27,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { CodexAccountError, codexModelsFromCache, verifyCodexAccount } = require('./codex-auth.js');
 const grokBackend = require('./grok-backend.js');
-const { listCopilotModels, readCopilotCache } = require('./copilot-catalog.js');
+const { describeHiddenCopilotModels, hiddenCopilotModels, listCopilotModels, readCopilotCache } = require('./copilot-catalog.js');
 const { codexBaseFromId, copilotBaseFromId } = require('./pins.js');
 const {
   CODEX_FAMILY_RE, COPILOT_PREFIX, DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
@@ -280,11 +280,15 @@ function codexCatalogRoster({
 // order /models returned them. Policy-gated rows stay in the cache but never
 // list. As with Codex there is no fallback: an unpinned tree, or a cache some
 // other login fetched, advertises no Copilot rows and the readiness says why.
+// Rows whose window is under the client window Claude Code assumes (SQ-521)
+// are not advertised either; `hidden` names them and the readiness says so.
 // Listing also registers each row's window and name with runtime.js, which is
 // what gatewayModel() and the policy table read.
 function copilotCatalogRoster({ stateDir = STATE } = {}) {
   const { cache, state, pin, cacheLogin, reason, message: why } = readCopilotCache({ stateDir });
   const listed = listCopilotModels({ stateDir });
+  const hidden = hiddenCopilotModels({ stateDir });
+  const hiddenNote = describeHiddenCopilotModels(hidden);
   const ids = listed.map((model) => `${COPILOT_PREFIX}${model.id}`);
   if (state === 'not_pinned') {
     // A pin file that exists but is unusable (incomplete, malformed,
@@ -294,6 +298,7 @@ function copilotCatalogRoster({ stateDir = STATE } = {}) {
     return {
       ids,
       models: listed,
+      hidden,
       readiness: {
         ready: false,
         state,
@@ -306,6 +311,7 @@ function copilotCatalogRoster({ stateDir = STATE } = {}) {
     return {
       ids,
       models: listed,
+      hidden,
       readiness: {
         ready: false,
         state,
@@ -314,9 +320,24 @@ function copilotCatalogRoster({ stateDir = STATE } = {}) {
     };
   }
   if (!cache || !listed.length) {
+    // Every usable row is under the window floor: refreshing will not help.
+    if (cache && hidden.length) {
+      return {
+        ids,
+        models: listed,
+        hidden,
+        readiness: {
+          ready: false,
+          state: 'models-cache-empty',
+          reason: 'models_below_window_floor',
+          message: `The pinned Copilot account (${pin.githubLogin}) lists no models: ${hiddenNote}. Claude Code would overflow them before it auto-compacts.`,
+        },
+      };
+    }
     return {
       ids,
       models: listed,
+      hidden,
       readiness: {
         ready: false,
         state: 'models-cache-empty',
@@ -328,10 +349,11 @@ function copilotCatalogRoster({ stateDir = STATE } = {}) {
   return {
     ids,
     models: listed,
+    hidden,
     readiness: {
       ready: true,
       state: 'ready',
-      message: `Copilot models are listed from the pinned account's (${pin.githubLogin}) copilot-models.json; requests use that login only.`,
+      message: `Copilot models are listed from the pinned account's (${pin.githubLogin}) copilot-models.json; requests use that login only.${hiddenNote ? ` Not listed: ${hiddenNote}.` : ''}`,
     },
   };
 }

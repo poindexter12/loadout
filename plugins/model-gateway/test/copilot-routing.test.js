@@ -289,7 +289,10 @@ test('the shim lists only the pinned login\'s listable Copilot rows and answers 
   const models = JSON.parse((await request(gateway.port, 'GET', '/v1/models')).body).data.map((model) => model.id);
   assert.ok(models.includes('copilot-claude-sonnet-4.5'), `${models}`);
   assert.ok(models.includes('copilot-gpt-5.2[1m]'), `a cached window over 200k keeps the [1m] picker suffix: ${models}`);
-  assert.ok(models.includes('copilot-gpt-4.1'), `${models}`);
+  // SQ-521: gpt-4.1's 128k window is under the 200k client window Claude Code
+  // gives an un-suffixed id, so it is cached but not advertised. Typed by hand
+  // it still routes (every request below uses it).
+  assert.equal(models.some((id) => id.startsWith('copilot-gpt-4.1')), false, `a row under the 200k client window is never advertised: ${models}`);
   assert.equal(models.some((id) => id.startsWith('copilot-gemini-3-pro')), false, 'a policy-gated row is never advertised');
 
   const counted = await request(gateway.port, 'POST', '/v1/messages/count_tokens', { model: 'copilot-gpt-4.1', messages: [{ role: 'user', content: 'count me' }] });

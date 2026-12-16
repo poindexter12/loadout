@@ -48,7 +48,9 @@ const {
   CopilotAuthError, copilotAccountPath, copilotTokenPath, getCopilotSession, loginCopilotAccount, logoutCopilotAccount,
   readCopilotPin, showCopilotAccount,
 } = require('./copilot-auth.js');
-const { listCopilotModels, readCopilotCache, refreshCopilotModels } = require('./copilot-catalog.js');
+const {
+  describeHiddenCopilotModels, hiddenCopilotModels, listCopilotModels, readCopilotCache, refreshCopilotModels,
+} = require('./copilot-catalog.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
@@ -1802,7 +1804,8 @@ async function refreshCopilotModelList({ stateDir, fetchImpl, hosts }) {
     fetchImpl: fetchImpl || copilotFetchWithTimeout(COPILOT_MODELS_TIMEOUT_MS),
   });
   const listed = listCopilotModels({ stateDir });
-  return { githubLogin: session.githubLogin, listed: listed.length, total: record.models.length, path: record.path };
+  const hidden = hiddenCopilotModels({ stateDir });
+  return { githubLogin: session.githubLogin, listed: listed.length, hidden, total: record.models.length, path: record.path };
 }
 
 // catalog.json is written from the running shim's /v1/models, so it can only
@@ -1831,7 +1834,10 @@ async function copilotModelsRefreshLines({ stateDir, fetchImpl, hosts, refreshCa
       lines: [`copilot models: refresh failed (${copilotErrorCode(error)}): ${error.message}`],
     };
   }
-  const lines = [`copilot models: ${result.listed} listed for ${result.githubLogin} (${result.total} in ${result.path}; rows awaiting a Copilot policy opt-in are kept but not listed)`];
+  // SQ-521: rows under the window floor are cached and still route when typed,
+  // but are named here because /model will not show them.
+  const hiddenNote = describeHiddenCopilotModels(result.hidden);
+  const lines = [`copilot models: ${result.listed} listed for ${result.githubLogin} (${result.total} in ${result.path}; rows awaiting a Copilot policy opt-in are kept but not listed${hiddenNote ? `; ${hiddenNote}` : ''})`];
   lines.push(await refreshCatalog());
   return { ok: true, lines };
 }
@@ -1994,8 +2000,12 @@ async function copilotDoctorLine({ stateDir = STATE, fetchImpl, hosts } = {}) {
     return `copilot: ${pin.githubLogin} (unknown), seat lookup failed (${copilotErrorCode(error)}): ${error.message}`;
   }
   const count = listCopilotModels({ stateDir }).length;
+  // SQ-521: name the cached rows kept off the listing for a window smaller
+  // than the client window Claude Code assumes, so a missing row is explained.
+  const hiddenNote = describeHiddenCopilotModels(hiddenCopilotModels({ stateDir }));
+  const hidden = hiddenNote ? `; ${hiddenNote}` : '';
   const hint = state === 'models-cache-empty' ? `; no model list cached, run \`${COPILOT_REFRESH_COMMAND}\`` : '';
-  return `copilot: ${pin.githubLogin} (${seat}), ${count} models${hint}`;
+  return `copilot: ${pin.githubLogin} (${seat}), ${count} models${hidden}${hint}`;
 }
 
 // What setup prints, and does instead of wiring, on a direct-mode tree whose
