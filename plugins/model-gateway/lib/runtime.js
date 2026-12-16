@@ -85,6 +85,10 @@ const SHIM_PORT = Number(process.env.CODEX_GATEWAY_WORKER_PORT || PUBLIC_SHIM_PO
 const PREFIX = 'claude-';
 const GROK_PREFIX = 'claude-grok-';
 const GEMINI_PREFIX = 'claude-gemini-';
+// US-11: Copilot ids are `copilot-<upstream id>`, deliberately outside the
+// `claude-` PREFIX family so no Codex, Grok, Antigravity or native-Anthropic
+// rule can ever claim one.
+const COPILOT_PREFIX = 'copilot-';
 const CODEX_FAMILY_RE = /^gpt-/;
 // Local service-tier suffixes on a Codex id. `-fast` asks for the `priority`
 // tier and is offered on every model; `-ultrafast` asks for `ultrafast` and is
@@ -283,7 +287,61 @@ function codexCachePolicy(policyId) {
   };
 }
 
+// ------------------------------------------------------------ Copilot windows
+//
+// US-11: per-model windows for `copilot-*` ids come from the pinned GitHub
+// login's $STATE/copilot-models.json, registered by lib/copilot-catalog.js
+// whenever it lists that cache (only listable rows, and nothing at all when the
+// cache belongs to another login). Like the Codex map it is replaced whole on
+// every registration, so a model that left the cache stops overriding the
+// default. Kept outside MODEL_WINDOW_POLICY on purpose: that table is the
+// static, measured set the startup policy log and context-window tests walk.
+const COPILOT_DEFAULT_WINDOW = 128000;
+let copilotCacheModels = new Map();
+
+function registerCopilotCacheModels(models) {
+  const next = new Map();
+  for (const model of Array.isArray(models) ? models : []) {
+    if (typeof model?.id !== 'string' || !model.id) continue;
+    const contextWindow = Number(model.contextWindow);
+    const maxOutput = Number(model.maxOutput);
+    next.set(model.id, {
+      name: typeof model.name === 'string' && model.name ? model.name : null,
+      contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : null,
+      maxOutput: Number.isFinite(maxOutput) && maxOutput > 0 ? maxOutput : null,
+    });
+  }
+  copilotCacheModels = next;
+  return next.size;
+}
+
+function copilotCachedModel(upstreamId) {
+  return copilotCacheModels.get(upstreamId) || null;
+}
+
+function copilotPolicy(id) {
+  const upstreamId = id.replace(/\[1m\]$/, '').slice(COPILOT_PREFIX.length);
+  if (!upstreamId) return null;
+  const cached = copilotCacheModels.get(upstreamId);
+  const window = cached?.contextWindow || COPILOT_DEFAULT_WINDOW;
+  return {
+    backend: 'copilot',
+    backendId: upstreamId,
+    backendWindow: window,
+    measurement: cached?.contextWindow
+      ? 'unmeasured; window from the pinned GitHub login\'s copilot-models.json'
+      : 'unmeasured default for Copilot rows absent from copilot-models.json',
+    pickerAlias: window > CODEX_UNKNOWN_MODEL_WINDOW
+      ? `${COPILOT_PREFIX}${upstreamId}[1m]`
+      : `${COPILOT_PREFIX}${upstreamId}`,
+    advertisedWindow: window,
+    maxOutput: cached?.maxOutput ?? null,
+    sentry: 'none',
+  };
+}
+
 function resolveGatewayModelPolicy(id) {
+  if (typeof id === 'string' && id.startsWith(COPILOT_PREFIX)) return copilotPolicy(id);
   const backendId = gatewayBackendModelId(id);
   const policyId = backendId.startsWith('gpt-') ? backendId.replace(CODEX_TIER_SUFFIX_RE, '') : backendId;
   const policy = MODEL_WINDOW_POLICY[policyId]
@@ -320,6 +378,9 @@ function gatewayClientModelId(id) {
   // template appends [1m] unconditionally, which would claim a 1M window for
   // 200k models such as claude-haiku-4-5.
   if (policy.backend === 'anthropic') return id;
+  // Copilot ids keep their own `copilot-` prefix: the `claude-` fallback below
+  // would turn a 128k Copilot row into an id no Copilot rule recognises.
+  if (policy.backend === 'copilot') return policy.pickerAlias;
   return gatewayAdvertisedWindow(id) > CODEX_UNKNOWN_MODEL_WINDOW
     ? policy.pickerAlias
     : `${PREFIX}${policy.backendId}`;
@@ -477,6 +538,7 @@ module.exports = {
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
+  COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, copilotCachedModel, registerCopilotCacheModels,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,
