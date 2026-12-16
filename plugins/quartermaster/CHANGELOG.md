@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.4 (2026-12-16)
+
+Released in v4.28.0, up from 0.12.3.
+
+### Fixes
+
+- quartermaster: SessionStart runs as one hook process instead of five, the marketplace freshness refresh runs detached, and the SessionEnd tally returns at once and records in a detached child that stays correct when sessions end together (SQ-480)
+- Quartermaster's SessionStart health and billing checks cache their git, doctor, and auth-status probes (SQ-481)
+  Every session start and resume ran `claude auth status` for the billing-path warning, and, when a model-gateway install covered the project, `model-gateway.js doctor` plus its own children for the health check. Each exec is a chance to stall behind a machine-wide endpoint-security deadline miss (SQ-478). Both hooks now read these probes from a cache in the quartermaster state directory (`probe-cache/`). A fresh entry spawns nothing. An expired entry is still used, and one detached, single-flight background process refreshes it. A key change always runs live. The git freshness comparison is keyed on the installed commit and the marketplace checkout's HEAD, read from files, so it needs no expiry. A doctor answer, healthy or broken, lasts ten minutes; a doctor that timed out or could not start is refreshed on the next start. `claude auth status` lasts four hours, keyed on which auth variables are set and on the `.credentials.json` and `settings.json` mtimes, so setting or unsetting an API key always re-checks live. Measured against a project-scoped gateway install, a warm start drops from 3 execs (about 230 ms) to none (about 60 ms) for the health hook, and from 1 exec to none for the billing hook. `/quartermaster:loadout-doctor` keeps running every probe live.
+- quartermaster: mined hook timeouts count each timeout once when resumed or forked transcripts replay their parent's attachments, and report the budget hit (`hitBudget`, record lag) instead of a duration that read as runtime (SQ-484)
+  `friction.hookTimeouts` no longer multiplies timeouts: a timeout is one (instant, hook, command), however many transcripts or resumes wrote it. A record without a timestamp is still counted. A timed-out hook's recorded duration is its budget plus Claude Code's record lag, not its runtime, so `maxDurationMs`, `medianDurationMs` and `maxOverBudgetMs` are replaced by `hitBudget` (for example "hit budget 10 s"), `medianRecordLagMs` and `maxRecordLagMs`.
+- quartermaster: the session-start gateway check no longer requires claude-code-proxy, so a healthy model-gateway 0.57.0 raises no finding (SQ-518)
+  model-gateway 0.57.0 removed claude-code-proxy, but quartermaster's session-start check still required a proxy version, a running proxy and a `codex auth: authenticated` line, so every session start reported a healthy gateway as broken ("proxy is missing or has no readable version", "proxy or router is down", "not authenticated"). The check now reads the Codex login from doctor's `codex account:` and `codex login:` lines (an unpinned or refused login is still "model-gateway is not authenticated"), keeps the router check (now "model-gateway router is down"), tolerates the optional `copilot:` line, and ignores the proxy lines an older model-gateway still prints. Cached doctor answers written by the old parser are discarded instead of being served for ten minutes. The quartermaster CI leg now also runs when `plugins/model-gateway/lib/commands.js` changes, because its tests pin those doctor phrasings.
+- quartermaster: update-loadout no longer says the gateway updater swaps claude-code-proxy; it says setup retires a leftover proxy this tree's old gateway started and leaves ~/.config/claude-code-proxy alone (SQ-519)
+
 ## 0.12.3 (2026-12-02)
 
 Released in v4.25.0, up from 0.12.2.
