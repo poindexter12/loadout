@@ -20,8 +20,11 @@ spurious hook-cancellation messages while preserving the active account configur
 includes user, project, and local installs across projects, not only the project where this skill is
 invoked. It does not inspect, refresh, or update third-party marketplaces or plugins. When Model Gateway
 is installed, it runs its stable updater, `node ~/.claude/model-gateway/update.js`, and surfaces that
-command's output. The updater downloads and verifies the proxy, swaps it by rename without asking you to
-close sessions, restarts it when it can, and reports the resulting state. Claude Code's registry has
+command's output. That updater runs model-gateway `setup`, which restarts the gateway without asking you
+to close sessions and reports the resulting state. model-gateway no longer downloads or runs
+claude-code-proxy: `setup` retires a leftover one that this tree's old gateway started (that process and
+its binary under the gateway's state directory, never another tool's proxy) and leaves
+`~/.config/claude-code-proxy` alone, since that is claude-code-proxy's own login. Claude Code's registry has
 versions but not release notes or commit history, so the updater says that plainly instead of guessing at
 a changelog. Gateway wiring stays at its recorded scope: the stable updater delegates to setup, which
 preserves per-project `.claude/settings.local.json` or user-level `~/.claude/settings.json` wiring and

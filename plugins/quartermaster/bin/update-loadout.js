@@ -690,7 +690,7 @@ function runUpdate({ env = process.env, registryFile = registryPath(env), home =
     }
   }
   if (gateway && !options.check) {
-    report('Gateway update: the stable updater swaps the proxy by rename, keeps the running listener available until restart, and reports the resulting state.');
+    report('Gateway update: the stable updater runs model-gateway setup, which restarts the gateway with the running listener kept available, retires a leftover claude-code-proxy that this tree\'s old gateway started (leaving ~/.config/claude-code-proxy alone), and reports the resulting state.');
   }
   if (gateway && gatewaySetupOk) {
     gatewaySetupOk = execute(gateway, options, run, report);
