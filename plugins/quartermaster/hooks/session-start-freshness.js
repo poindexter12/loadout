@@ -9,7 +9,6 @@ const path = require('node:path');
 const {
   canonicalPath,
   compareSemver: compareVersions,
-  parseSemver: semver,
   pluginIdParts,
   pluginInstances,
   readJson: readJsonFrom,
@@ -59,19 +58,6 @@ function marketplaceManifest(entry) {
 
 function normalizedPath(value) {
   return canonicalPath(value);
-}
-
-function proxyVersionFloor(gateway) {
-  const source = readText(path.join(gateway.installPath || '', 'bin', 'model-gateway.js'));
-  return source?.match(/MIN_PROXY_VERSION\s*=\s*['"]([^'"]+)['"]/)?.[1] || '0.1.14';
-}
-
-function readText(file) {
-  try {
-    return fs.readFileSync(file, 'utf8');
-  } catch (_) {
-    return null;
-  }
 }
 
 function runVersion(command, args, timeout = 1000) {
@@ -333,12 +319,11 @@ function gatewayFreshness(instances, checkGateway) {
   const check = checkGateway(gateway);
   if (!check?.available) return [gatewayCheckFailure(check)];
 
+  // model-gateway 0.57.0 (SQ-493) has no claude-code-proxy, so there is no proxy version floor and no proxy-up check;
+  // fields an older parser or cache entry carried about a proxy (proxyVersion, proxy) are deliberately not read.
   const problems = [];
-  const floor = check.minProxyVersion || proxyVersionFloor(gateway);
-  if (!semver(check.proxyVersion)) problems.push(finding('model-gateway proxy is missing or has no readable version', BLOCKS_THE_USER));
-  else if (compareVersions(check.proxyVersion, floor) === -1) problems.push(finding(`model-gateway proxy ${check.proxyVersion} is below required ${floor}`, BLOCKS_THE_USER));
   if (check.auth === false) problems.push(finding('model-gateway is not authenticated', BLOCKS_THE_USER));
-  if (check.proxy === false || check.shim === false) problems.push(finding('model-gateway proxy or router is down', BLOCKS_THE_USER));
+  if (check.shim === false) problems.push(finding('model-gateway router is down', BLOCKS_THE_USER));
   return problems;
 }
 

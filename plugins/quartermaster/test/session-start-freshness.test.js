@@ -29,6 +29,7 @@ const {
   gatewayCacheKey,
   gatewayCacheName,
   localGatewayCheck,
+  parseGatewayDoctorOutput,
 } = require('../lib/gateway-health.js');
 const { entryFile, lockFile, readEntry, writeEntry } = require('../lib/probe-cache.js');
 
@@ -250,25 +251,26 @@ test('reports stale marketplace caches without claiming remote freshness', () =>
   assert.doesNotMatch(findingText(result.problems).join('\n'), /sidequest@loadout.*behind/);
 });
 
-test('flags a codex proxy version below its bundled floor', () => {
-  const result = audit(fixture({
-    registry: {
-      plugins: {
-        'model-gateway@loadout': [{ scope: 'user', version: '1.0.0', installPath: 'C:/gateway' }],
+// SQ-518: model-gateway 0.57.0 removed claude-code-proxy (SQ-493). A check that still carries proxy fields (a cache
+// entry or a proxy-era doctor) raises no proxy finding: no version floor, no missing-version, no proxy-down.
+test('SQ-518: proxy fields on a gateway check raise no proxy finding', () => {
+  for (const proxyFields of [
+    { proxyVersion: '0.1.13', minProxyVersion: '0.1.14' },
+    { proxyVersion: undefined },
+    { proxyVersion: '0.1.33', proxy: false },
+  ]) {
+    const result = audit(fixture({
+      registry: {
+        plugins: {
+          'model-gateway@loadout': [{ scope: 'user', version: '1.0.0', installPath: 'C:/gateway' }],
+        },
       },
-    },
-    manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
-    checkGateway: () => ({
-      available: true,
-      proxyVersion: '0.1.13',
-      minProxyVersion: '0.1.14',
-      auth: true,
-      proxy: true,
-      shim: true,
-    }),
-  }));
+      manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
+      checkGateway: () => ({ available: true, auth: true, shim: true, ...proxyFields }),
+    }));
 
-  assert.match(findingText(result.problems).join('\n'), /model-gateway proxy 0.1.13 is below required 0.1.14/);
+    assert.doesNotMatch(findingText(result.problems).join('\n'), /model-gateway/, JSON.stringify(proxyFields));
+  }
 });
 
 test('stays silent for a healthy fleet', () => {
@@ -575,8 +577,82 @@ test('hooks.json registers the freshness hooks and nothing observability owns', 
   assert.ok(!all.includes('request-body-preflight'), 'the request-body preflight belongs to the observability plugin');
 });
 
-test('parses a healthy gateway doctor report, including the prefixed version line', () => {
-  const { parseGatewayDoctorOutput } = require('../hooks/session-start-freshness.js');
+// A model-gateway 0.57.0 doctor report, shaped line for line on lib/commands.js doctor() and statusReport(): no
+// claude-code-proxy, no `version:` or `codex auth:` line; the Codex login is the `codex account:`/`codex login:` pair,
+// and the opt-in `copilot:` line is present.
+const DOCTOR_0_57_HEALTHY = [
+  'codex account: pinned to someone@example.com, Codex home /home/user/.poindexter/codex',
+  'codex login: /home/user/.poindexter/codex/auth.json is the pinned identity (someone@example.com)',
+  'grok auth: present (0.2.112)',
+  'copilot: someone (individual), 12 models',
+  "codex backend: ChatGPT Codex backend with this tree's pinned login",
+  'models advertised to Claude Code: 19',
+  'shim (model router) on :18764: running (serving 0.57.0)',
+  'Codex readiness: ready',
+  'serving shim version: 0.57.0',
+  'catalog: 19 models at /home/user/.claude/model-gateway/catalog.json (writtenBy: model-gateway 0.57.0)',
+  'wiring: effective project settings.local.json (/work/.claude/settings.local.json) [model-gateway]',
+].join('\n');
+
+function gatewayAudit(check) {
+  return audit(fixture({
+    registry: {
+      plugins: {
+        'model-gateway@loadout': [{ scope: 'user', version: '1.0.0', installPath: 'C:/gateway' }],
+      },
+    },
+    manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
+    checkGateway: () => check,
+  }));
+}
+
+test('SQ-518: parses a model-gateway 0.57.0 doctor report, which has no proxy lines, as healthy', () => {
+  assert.deepEqual(parseGatewayDoctorOutput(DOCTOR_0_57_HEALTHY), { available: true, auth: true, shim: true });
+});
+
+test('SQ-518: a model-gateway 0.57.0 doctor report produces no gateway findings from the audit', () => {
+  const result = gatewayAudit(parseGatewayDoctorOutput(DOCTOR_0_57_HEALTHY));
+  assert.deepEqual(findingText(result.problems).filter((text) => /model-gateway/.test(text)), []);
+});
+
+test('SQ-518: the copilot line is tolerated whatever it says, and Copilot is not required', () => {
+  const withoutCopilot = DOCTOR_0_57_HEALTHY.split('\n').filter((line) => !line.startsWith('copilot:')).join('\n');
+  for (const output of [
+    withoutCopilot,
+    DOCTOR_0_57_HEALTHY.replace(/^copilot: .*$/m, 'copilot: not logged in'),
+    DOCTOR_0_57_HEALTHY.replace(/^copilot: .*$/m, 'copilot: unavailable (ECONNREFUSED): fetch failed'),
+  ]) {
+    assert.deepEqual(parseGatewayDoctorOutput(output), { available: true, auth: true, shim: true });
+    assert.deepEqual(findingText(gatewayAudit(parseGatewayDoctorOutput(output)).problems).filter((text) => /model-gateway/.test(text)), []);
+  }
+});
+
+test('SQ-518: an unpinned or refused Codex login is reported as not authenticated', () => {
+  const unpinned = DOCTOR_0_57_HEALTHY
+    .replace(/^codex account: .*$/m, 'codex account: NOT PINNED: this tree has no pinned Codex account\ncodex account: pin this tree with `model-gateway codex-account set --codex-home <dir>`')
+    .replace(/^codex login: .*$\n/m, '');
+  const refused = DOCTOR_0_57_HEALTHY
+    .replace(/^codex login: .*$/m, 'codex login: REFUSED (identity-mismatch): the login is a different account than the pinned someone@example.com');
+
+  for (const output of [unpinned, refused]) {
+    assert.equal(parseGatewayDoctorOutput(output).auth, false);
+    assert.ok(findingText(gatewayAudit(parseGatewayDoctorOutput(output)).problems).includes('model-gateway is not authenticated'));
+  }
+});
+
+test('SQ-518: a doctor report with no Codex login line at all is not called unauthenticated', () => {
+  const output = DOCTOR_0_57_HEALTHY.split('\n').filter((line) => !/^codex (account|login):/.test(line)).join('\n');
+  assert.deepEqual(parseGatewayDoctorOutput(output), { available: true, shim: true });
+  assert.deepEqual(findingText(gatewayAudit(parseGatewayDoctorOutput(output)).problems).filter((text) => /model-gateway/.test(text)), []);
+});
+
+test('SQ-518: a down router is still a finding', () => {
+  const down = DOCTOR_0_57_HEALTHY.replace(/^shim \(model router\).*$/m, 'shim (model router) on :18764: DOWN');
+  assert.equal(parseGatewayDoctorOutput(down).shim, false);
+  assert.ok(findingText(gatewayAudit(parseGatewayDoctorOutput(down)).problems).includes('model-gateway router is down'));
+});
+
+test('SQ-518: a proxy-era doctor report (before 0.57.0) is still read, and its proxy lines decide nothing', () => {
   const healthy = [
     'binary: C:/Users/user/.claude/model-gateway/bin/claude-code-proxy.exe',
     'version: claude-code-proxy 0.1.33',
@@ -587,61 +663,33 @@ test('parses a healthy gateway doctor report, including the prefixed version lin
     'shim (model router) on :18764: running (serving 0.48.6)',
     'serving shim version: 0.48.6',
   ].join('\n');
+  assert.deepEqual(parseGatewayDoctorOutput(healthy), { available: true, auth: true, shim: true });
+  assert.deepEqual(findingText(gatewayAudit(parseGatewayDoctorOutput(healthy)).problems).filter((text) => /model-gateway/.test(text)), []);
 
-  assert.deepEqual(parseGatewayDoctorOutput(healthy), {
-    available: true,
-    proxyVersion: '0.1.33',
-    auth: true,
-    proxy: true,
-    shim: true,
-  });
-});
+  // A proxy-era direct-backend tree printed no proxy lines at all; a DOWN or unversioned proxy is not judged either.
+  for (const output of [
+    healthy.split('\n').filter((line) => !/claude-code-proxy/.test(line)).join('\n'),
+    healthy.replace('answering /v1/models', 'DOWN').replace('version: claude-code-proxy 0.1.33', 'version: '),
+  ]) {
+    assert.deepEqual(findingText(gatewayAudit(parseGatewayDoctorOutput(output)).problems).filter((text) => /model-gateway/.test(text)), []);
+  }
 
-test('parses a down gateway doctor report as down', () => {
-  const { parseGatewayDoctorOutput } = require('../hooks/session-start-freshness.js');
   const down = [
     'version: claude-code-proxy 0.1.33',
     'codex auth: MISSING',
     'proxy (claude-code-proxy) on :18765: DOWN',
     'shim (model router) on :18764: DOWN',
   ].join('\n');
-
   const parsed = parseGatewayDoctorOutput(down);
   assert.equal(parsed.auth, false);
-  assert.equal(parsed.proxy, false);
   assert.equal(parsed.shim, false);
-});
-
-test('a healthy doctor report produces no gateway problems from the audit', () => {
-  const { parseGatewayDoctorOutput } = require('../hooks/session-start-freshness.js');
-  const healthy = [
-    'version: claude-code-proxy 0.1.33',
-    'codex auth: authenticated',
-    'proxy (claude-code-proxy) on :18765: answering /v1/models',
-    'shim (model router) on :18764: running (serving 0.48.6)',
-  ].join('\n');
-
-  const result = audit(fixture({
-    registry: {
-      plugins: {
-        'model-gateway@loadout': [{ scope: 'user', version: '1.0.0', installPath: 'C:/gateway' }],
-      },
-    },
-    manifestFor: () => ({ plugins: [{ name: 'model-gateway', version: '1.0.0' }] }),
-    checkGateway: () => ({ minProxyVersion: '0.1.14', ...parseGatewayDoctorOutput(healthy) }),
-  }));
-
-  assert.doesNotMatch(findingText(result.problems).join('\n'), /model-gateway/);
+  assert.equal('proxy' in parsed, false);
+  assert.equal('proxyVersion' in parsed, false);
 });
 
 test('preserves gateway checker failure causes with bounded diagnostics', () => {
   const gateway = { installPath: 'C:/gateway' };
-  const healthyDoctor = [
-    'version: claude-code-proxy 0.1.33',
-    'codex auth: authenticated',
-    'proxy (claude-code-proxy) on :18765: answering /v1/models',
-    'shim (model router) on :18764: running (serving 0.48.6)',
-  ].join('\n');
+  const healthyDoctor = DOCTOR_0_57_HEALTHY;
   const check = (result) => localGatewayCheck(gateway, {
     existsSync: () => true,
     runDoctor: () => result,
@@ -670,35 +718,50 @@ test('preserves gateway checker failure causes with bounded diagnostics', () => 
   assert.deepEqual(check({ status: 0, stdout: healthyDoctor }), {
     available: true,
     state: 'healthy',
-    proxyVersion: '0.1.33',
     auth: true,
-    proxy: true,
     shim: true,
   });
 
-  const nonzero = check({ status: 1, stdout: `model-gateway: ERROR: proxy startup failed ${'x'.repeat(MAX_DIAGNOSTIC_LENGTH * 2)}` });
+  const nonzero = check({ status: 1, stdout: `model-gateway: ERROR: wiring is not configured ${'x'.repeat(MAX_DIAGNOSTIC_LENGTH * 2)}` });
   assert.equal(nonzero.available, false);
   assert.equal(nonzero.state, 'doctor-exit');
-  assert.match(nonzero.diagnostic, /^exited with status 1: model-gateway: ERROR: proxy startup failed/);
+  assert.match(nonzero.diagnostic, /^exited with status 1: model-gateway: ERROR: wiring is not configured/);
   assert.ok(nonzero.diagnostic.length <= `exited with status 1: `.length + MAX_DIAGNOSTIC_LENGTH);
 
   const problems = gatewayFreshness([{ id: 'model-gateway@loadout', ...gateway }], () => nonzero);
-  assert.match(findingText(problems).join('\n'), /model-gateway doctor exited with status 1: model-gateway: ERROR: proxy startup failed/);
-  assert.match(userActionNotice(problems), /model-gateway doctor exited with status 1: model-gateway: ERROR: proxy startup failed/);
+  assert.match(findingText(problems).join('\n'), /model-gateway doctor exited with status 1: model-gateway: ERROR: wiring is not configured/);
+  assert.match(userActionNotice(problems), /model-gateway doctor exited with status 1: model-gateway: ERROR: wiring is not configured/);
   assert.doesNotMatch(findingText(problems).join('\n'), /local health check is unavailable/);
+
+  // An unpinned tree makes doctor exit nonzero; the diagnostic names the pin, not the first line it happened to print.
+  const unpinned = check({ status: 1, stdout: 'codex account: NOT PINNED: this tree has no pinned Codex account\ngrok auth: present (0.2.112)' });
+  assert.match(unpinned.diagnostic, /^exited with status 1: codex account: NOT PINNED/);
+  const refused = check({ status: 1, stdout: 'codex account: pinned to someone@example.com, Codex home /h\ncodex login: REFUSED (identity-mismatch): different account' });
+  assert.match(refused.diagnostic, /^exited with status 1: codex login: REFUSED/);
 });
 
+// The phrasings parseGatewayDoctorOutput reads, pinned against the model-gateway source this checkout ships. A
+// rewording there fails here, loudly, instead of every session start going quiet or raising a false alarm.
 test('the doctor phrasings the audit parses still exist in model-gateway', () => {
   const commandsSource = fs.readFileSync(
     path.join(__dirname, '..', '..', 'model-gateway', 'lib', 'commands.js'),
     'utf8',
   );
-  assert.match(commandsSource, /proxy \(claude-code-proxy\)[^\n]*answering \/v1\/models/,
-    'model-gateway reworded the healthy proxy line; update parseGatewayDoctorOutput in lib/gateway-health.js');
-  assert.match(commandsSource, /shim \(model router\)[^\n]*running/,
+  assert.match(commandsSource, /`shim \(model router\) on :\$\{SHIM_PORT\}: \$\{checks\.shimRunning \? `running/,
     'model-gateway reworded the healthy shim line; update parseGatewayDoctorOutput in lib/gateway-health.js');
-  assert.match(commandsSource, /codex auth: \$\{[^}]*'authenticated'/,
-    'model-gateway reworded the codex auth line; update parseGatewayDoctorOutput in lib/gateway-health.js');
+  assert.match(commandsSource, /`codex login: \$\{[^\n]*\} is the pinned identity \(/,
+    'model-gateway reworded the healthy codex login line; update CODEX_LOGIN_OK in lib/gateway-health.js');
+  assert.match(commandsSource, /`codex account: NOT PINNED: /,
+    'model-gateway reworded the unpinned codex account line; update CODEX_LOGIN_REFUSED in lib/gateway-health.js');
+  assert.match(commandsSource, /`codex login: REFUSED \(/,
+    'model-gateway reworded the refused codex login line; update CODEX_LOGIN_REFUSED in lib/gateway-health.js');
+  // The fixture above is only evidence if it matches what doctor prints today.
+  assert.match(commandsSource, /`codex account: pinned to \$\{pin\.email\}, Codex home \$\{pin\.codexHome\}`/,
+    'model-gateway reworded the pinned codex account line; update DOCTOR_0_57_HEALTHY in this file');
+  assert.match(commandsSource, /return `copilot: \$\{pin\.githubLogin\} \(\$\{seat\}\), \$\{count\} models/,
+    'model-gateway reworded the copilot line; update DOCTOR_0_57_HEALTHY in this file');
+  assert.doesNotMatch(commandsSource, /`codex auth: /,
+    'model-gateway prints a codex auth line again; decide whether parseGatewayDoctorOutput should read it');
 });
 
 // A real directory, because the detector reads the filesystem: an injected existsSync would also decide the
@@ -865,12 +928,7 @@ test('SQ-2449: archived Sidequest boards are excluded from audit findings', (t) 
 // and again for the current project's half. A project-scope gateway installed at projectPath=$HOME covers every
 // cwd, so both runs hit the same install and the hook blew its 7s budget. The fake doctor below appends one line
 // per spawn, naming which install it ran for, so the count is the real number of processes the hook started.
-const HEALTHY_DOCTOR = [
-  'version: 0.2.0',
-  'codex auth: authenticated',
-  'proxy (claude-code-proxy): answering /v1/models',
-  'shim (model router): running',
-].join('\n');
+const HEALTHY_DOCTOR = DOCTOR_0_57_HEALTHY;
 
 function fakeGatewayInstall(root, label, log) {
   const installPath = path.join(root, label);
@@ -935,7 +993,7 @@ test('SQ-472: the full audit checks a gateway install shared by the global and p
     registry: { plugins: { 'model-gateway@loadout': [{ scope: 'project', projectPath: 'C:/work/one', installPath: 'C:/gw', version: '1.0.0' }] } },
     checkGateway: (gateway) => {
       checked.push(gateway.installPath);
-      return { available: true, proxyVersion: '9.9.9', auth: false, proxy: true, shim: true };
+      return { available: true, auth: false, shim: true };
     },
   }));
 
@@ -960,14 +1018,14 @@ test('SQ-472: the full audit still checks distinct global and project gateway in
     checkGateway: (gateway) => {
       checked.push(gateway.installPath);
       return gateway.installPath === 'C:/gw-user'
-        ? { available: true, proxyVersion: '9.9.9', auth: false, proxy: true, shim: true }
-        : { available: true, proxyVersion: '9.9.9', auth: true, proxy: false, shim: true };
+        ? { available: true, auth: false, shim: true }
+        : { available: true, auth: true, shim: false };
     },
   }));
 
   assert.deepEqual(checked, ['C:/gw-user', 'C:/gw-project']);
   assert.deepEqual(findingText(result.problems), ['model-gateway is not authenticated']);
-  assert.deepEqual(findingText(result.projectProblems), ['model-gateway proxy or router is down']);
+  assert.deepEqual(findingText(result.projectProblems), ['model-gateway router is down']);
 });
 
 test('SQ-472: hook-mode audit computes only the project half', () => {
@@ -988,7 +1046,7 @@ test('SQ-472: hook-mode audit computes only the project half', () => {
     manifestFor: () => ({ plugins: [{ name: 'sidequest', version: '1.1.0' }] }),
     checkGateway: (gateway) => {
       checked.push(gateway.installPath);
-      return { available: true, proxyVersion: '9.9.9', auth: true, proxy: true, shim: true };
+      return { available: true, auth: true, shim: true };
     },
     boards: [{ name: 'Elsewhere', path: 'C:/work/two' }],
   });
@@ -1030,7 +1088,7 @@ function gatewayCacheFixture(t) {
   fs.writeFileSync(path.join(installPath, 'bin', 'model-gateway.js'), '');
   const checks = [];
   const spawned = [];
-  const healthy = { state: 'healthy', available: true, proxyVersion: '9.9.9', auth: true, proxy: true, shim: true };
+  const healthy = { state: 'healthy', available: true, auth: true, shim: true };
   return {
     directory: path.join(directory, 'cache'),
     gateway: { installPath, version: '1.0.0' },
@@ -1064,6 +1122,19 @@ test('SQ-481: a fresh gateway cache hit spawns nothing', (t) => {
   assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options()), cache.healthy);
   assert.equal(cache.checks.length, 1, 'the warm start must not run doctor');
   assert.deepEqual(cache.spawned, [], 'the warm start must not schedule a refresh');
+});
+
+// SQ-518: the proxy-era parser read model-gateway 0.57.0's doctor as `auth: false`, and its entry is keyed only on
+// the gateway install. A fresh entry under that old key must not be served as an unauthenticated gateway.
+test('SQ-518: a fresh gateway entry written by the proxy-era parser is a miss and runs doctor live', (t) => {
+  const cache = gatewayCacheFixture(t);
+  const name = gatewayCacheName(cache.gateway);
+  const legacyKey = JSON.stringify([path.resolve(cache.gateway.installPath), cache.gateway.version]);
+  assert.notEqual(gatewayCacheKey(cache.gateway), legacyKey);
+  writeEntry(cache.directory, name, legacyKey, { state: 'healthy', available: true, auth: false, proxy: false, shim: true }, Date.now());
+
+  assert.deepEqual(cachedGatewayCheck(cache.gateway, cache.options()), cache.healthy);
+  assert.equal(cache.checks.length, 1, 'the old entry must not be served');
 });
 
 test('SQ-481: a stale gateway entry is served at once and schedules exactly one detached refresh', (t) => {
@@ -1138,7 +1209,7 @@ test('SQ-481: the detached refresh child runs doctor, rewrites the entry, and re
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(readEntry(cache.directory, name)?.value?.state, 'healthy');
-  assert.equal(readEntry(cache.directory, name)?.value?.proxyVersion, '0.2.0');
+  assert.deepEqual(readEntry(cache.directory, name)?.value, { state: 'healthy', available: true, auth: true, shim: true });
   assert.equal(fs.existsSync(lockFile(cache.directory, name)), false);
   assert.deepEqual(fs.readFileSync(log, 'utf8').split('\n').filter(Boolean), ['real']);
 });
