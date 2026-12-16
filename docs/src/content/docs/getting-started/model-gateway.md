@@ -1,9 +1,9 @@
 ---
 title: Model Gateway
-description: Add ChatGPT/Codex and Grok subscription models, and Antigravity Gemini models, to Claude Code.
+description: Add ChatGPT/Codex, Grok and GitHub Copilot subscription models, and Antigravity Gemini models, to Claude Code.
 ---
 
-Model Gateway adds subscription-backed GPT and Grok models, and Antigravity-backed Gemini models, to Claude Code. Claude Code v2.1.129+ can show those gateway models in its `/model` picker. Claude models keep using Anthropic normally.
+Model Gateway adds subscription-backed GPT, Grok and GitHub Copilot models, and Antigravity-backed Gemini models, to Claude Code. Claude Code v2.1.129+ can show those gateway models in its `/model` picker. Claude models keep using Anthropic normally.
 
 ## Install
 
@@ -62,6 +62,43 @@ The Codex rows come from the pinned login's `models_cache.json`, which the Codex
 
 Older versions downloaded claude-code-proxy into `$CLAUDE_CONFIG_DIR/model-gateway/bin/` and ran it next to the shim. The proxy and its `CODEX_GATEWAY_CODEX_BACKEND=proxy` switch are gone. The first `setup` (which the updater runs) or `ensure` after updating stops the proxy that tree's old gateway started, removes the downloaded binary and its leftovers (`proxy-serving-version.txt`, `codex-upstream-blocked.json`, `logs/proxy.log`), and prints what it removed. It finds that proxy only through the gateway's own pid record and binary path, never by port, so a claude-code-proxy run by another tool keeps running. `~/.config/claude-code-proxy/` is claude-code-proxy's own login and is left alone; `setup` says so. Delete it yourself if nothing else uses it.
 
+## Connect GitHub Copilot
+
+Copilot is optional. Skip this section unless you want the models your GitHub Copilot seat offers.
+
+:::caution[Copilot has no official route for third-party clients]
+GitHub does not offer an authorized way for a tool like Model Gateway to use a Copilot seat. The gateway signs in with VS Code's shared OAuth client id and sends VS Code Copilot Chat headers on every request. LiteLLM, opencode and zed reach Copilot the same way. GitHub could treat that as a breach of its terms or of your organization's Copilot policy, and the account-policy risk is yours. Weigh it with particular care for a work seat, where your employer's policy and audit logs apply.
+:::
+
+Each Claude Code config tree pins its own GitHub login, the same way each tree pins its own Codex login. Sign in once per tree, from a session running in that tree:
+
+```bash
+model-gateway copilot-account login
+```
+
+It prints `Open <url> and enter <code>`. Open the URL, enter the code, and approve the sign-in with the GitHub account this tree should use. The command then prints `Pinned this tree to GitHub account <login>`, fetches that account's Copilot model list, and refreshes the catalog. Check the login it names. The GitHub token is saved only in `$CLAUDE_CONFIG_DIR/model-gateway/copilot/github-token.json` (mode 0600) and is never printed. The pin is `$CLAUDE_CONFIG_DIR/model-gateway/copilot-account.json`. The gateway never reads credentials from the Copilot CLI, `gh`, VS Code or the system keychain.
+
+Your work tree (for example `~/.iarx`) and your personal tree (for example `~/.poindexter`) therefore each hold their own GitHub login, and a request from one tree can never use the other tree's seat. Every time the gateway exchanges the saved token for a Copilot session, it first checks with GitHub that the token still belongs to the pinned login and user id. If it does not, Copilot requests are refused rather than sent with another account. A `copilot-*` request in a tree with no usable login is refused the same way: it fails with an authentication error naming `model-gateway copilot-account login`, and it is never sent to Anthropic instead.
+
+Once a tree is pinned, `copilot-account login` refuses to sign in as a different GitHub account. The refusal names the pinned login and the one that signed in, discards the new token, and leaves the pin unchanged. It also refuses when the existing pin file cannot be read, because then nobody can confirm the account. Signing in again as the pinned account is always allowed, which is how you renew a revoked or expired token. To move a tree to another account on purpose, run:
+
+```bash
+model-gateway copilot-account login --replace
+```
+
+The other commands:
+
+- `model-gateway copilot-account show` prints the pinned login (`copilot account: <login>`), the host, whether a GitHub token is saved (`github token: present` or `missing`), the pin file, and the seat (`seat: individual`, `business`, `enterprise`, or `none`). Looking up the seat exchanges the saved token with GitHub, with an 8 second limit. `show --offline` skips that lookup. It exits non-zero when the seat is `none`, `unknown`, or refused.
+- `model-gateway copilot-account logout` removes this tree's GitHub token and pin. Copilot models are unavailable in that tree until you log in again.
+- `model-gateway copilot-models refresh` fetches the pinned account's model list again, saves it to `$CLAUDE_CONFIG_DIR/model-gateway/copilot-models.json`, and refreshes the catalog. Run it when GitHub adds a model or your organization changes its Copilot policy.
+- `doctor` prints one Copilot line: `copilot: <login> (<seat>), N models` when the tree is pinned and working, `copilot: not logged in` when it is not pinned (with a reason in parentheses when a pin exists but has no usable token), or `copilot: pin mismatch (...)` when the saved model list or the token belongs to a different account than the pin. For a cache mismatch the line names the `copilot-models refresh` command that fixes it. `doctor` never starts a sign-in, and the Copilot line never changes its exit code.
+
+### Copilot model ids
+
+Copilot models use the id `copilot-<upstream id>`, where the upstream id is the one GitHub's model list gives, for example `copilot-gpt-5` or `copilot-claude-sonnet-4.5`. They appear in `/model` with the other gateway rows, labeled `Copilot · <model name>`, after a full Claude Code restart, and you can also type one, such as `/model copilot-gpt-5`. A model whose window is over 200k gets the same `[1m]` alias as the other gateway rows. The list comes from your seat, so it changes with your plan and your organization's policy. A model that needs a Copilot policy opt-in is kept in `copilot-models.json` but is not listed, and becomes available after the opt-in and a `copilot-models refresh`. If the saved list was fetched for a different login than the one now pinned, no Copilot models are listed until you refresh.
+
+Every `copilot-*` request uses your Copilot quota, including Claude models reached through Copilot. `copilot-claude-sonnet-4.5` counts against your Copilot premium requests, not your Claude subscription. To use your Claude subscription, pick the plain Claude model instead.
+
 ## Pick a model
 
 In Claude Code v2.1.129+, open `/model` and choose a row labeled `From gateway`. Claude Code only refetches gateway discovery
@@ -72,6 +109,7 @@ new rows appear after a full Claude Code restart. `/reload-plugins` does not rel
 - A `[1m]` alias gives Claude Code a 1M client window, but a lower explicit `autoCompactWindow` still wins. The optional `325000` setting is a cap, and with that cap the client compacts around `292000`. The alias is removed before forwarding to the backend and does not promise a 1M backend input limit. Use `/context` to inspect the selected model and effective cap.
 - `claude-grok-4.5[1m]` uses your Grok subscription and is advertised only while the Grok CLI is installed and signed in. Without that sign-in the row is withheld from `/model` rather than shown as a row whose every request fails. Sign in with `grok`, then restart Claude Code to pick the row up. Its measured backend window is 500k. The alias is removed before requests reach the backend.
 - `claude-gemini-*` routes to a local `antigravity-claude-proxy`, which speaks the Anthropic Messages API natively and signs in with a Google account — Model Gateway does not install or log into it for you. Install it from its project page, [antigravity-claude-proxy on GitHub](https://github.com/badrisnarayanan/antigravity-claude-proxy) (also published on npm), run it, and add an account with `antigravity-claude-proxy accounts add`. The rows are live-only: the gateway advertises whatever the proxy's `/v1/models` answers with, and while the proxy is down every Gemini row is withheld from `/model` rather than shown as a row whose every request fails. The gateway probes the proxy at `http://127.0.0.1:18766`; set `CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT` if yours listens elsewhere. With the proxy up, restart Claude Code to pick the rows up. `doctor`'s model-window table includes the live Gemini rows, and its readiness report has no local credential probe for Antigravity — the proxy checks the Google login per request.
+- `copilot-*` uses the GitHub Copilot seat pinned for this config tree, and only that seat. See [Connect GitHub Copilot](#connect-github-copilot) for the login, the ids, and the quota they draw on.
 - Claude models keep using Anthropic.
 
 Sidequest can select these models automatically when both plugins are installed.
@@ -98,7 +136,7 @@ Running Model Gateway's own suite uses a separate test home and never touches th
 
 If a request fails with `502 model-gateway: the local gateway proxy is temporarily unreachable`, that names a brief connection drop (`ECONNREFUSED`/`ECONNRESET`/`EPIPE`) to a local upstream such as antigravity-claude-proxy, most often mid-restart; recovery is automatic and the request is retried without any action needed. A 502 that instead says the failure "does not look like a transient restart" is not self-healing — run `model-gateway status`, then `doctor` if it persists.
 
-A `429` on a `gpt-*` model comes back as a `rate_limit_error` saying Codex, not Anthropic, is rate limiting the account and that it is not your Claude usage limit, with the upstream's own message and any `Retry-After`. A `claude-*` model does not use Codex. Otherwise wait for the Codex limit to clear.
+A `429` on a `gpt-*` model comes back as a `rate_limit_error` saying Codex, not Anthropic, is rate limiting the account and that it is not your Claude usage limit, with the upstream's own message and any `Retry-After`. A `claude-*` model does not use Codex. Otherwise wait for the Codex limit to clear. A `429` on a `copilot-*` model is GitHub's Copilot rate limit or quota for the pinned account, and the `rate_limit_error` keeps GitHub's own code (such as `user_weekly_rate_limited`) and any `Retry-After`. A weekly limit is marked as not worth retrying.
 
 If something breaks, describe the symptom:
 
@@ -109,6 +147,8 @@ If something breaks, describe the symptom:
 ## Troubleshooting model visibility
 
 If every Codex row is missing, ask Claude to run `doctor`. A `codex account: NOT PINNED` or `codex login: REFUSED` line means the tree has no usable Codex login: follow [Connect your Codex account](#connect-your-codex-account). If one model is missing, such as a newly released one, the pinned login's `models_cache.json` does not list it yet. Run `CODEX_HOME=<dir> codex` once with the pinned Codex home, then fully restart Claude Code. A `models.json` edit cannot add a Codex row.
+
+If a Copilot model is missing or refused, check the `copilot:` line in `doctor`. `not logged in` means this tree has no usable GitHub login: run `model-gateway copilot-account login`. `pin mismatch` means the saved model list or the token belongs to another account: run `copilot-models refresh`, or sign in again as the pinned account. If the account is fine but a model is absent, your seat does not list it, or it is waiting for a Copilot policy opt-in. After the opt-in, run `copilot-models refresh`.
 
 Authentication recovery has a different boundary. Log in again with the pinned account (`CODEX_HOME=<dir> codex login`). The gateway reads `auth.json` on every token load, so the next request uses the new login and no process restart is needed just for auth. Settings, discovery-cache, plugin, or model-row changes do require a full restart of the affected project process. `/reload-plugins` alone is not enough.
 

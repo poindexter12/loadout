@@ -1,8 +1,9 @@
 ---
 name: model-gateway
 description: >-
-  Set up, update, or diagnose the local ChatGPT/Codex gateway for Claude Code's /model picker. Use
-  for gateway setup, pinning a tree's Codex account, login, model visibility, routing, or failures.
+  Set up, update, or diagnose the local ChatGPT/Codex and GitHub Copilot gateway for Claude Code's
+  /model picker. Use for gateway setup, pinning a tree's Codex account or GitHub Copilot login
+  (copilot-account login), copilot-* models, model visibility, routing, or failures.
 ---
 
 # model-gateway
@@ -22,6 +23,9 @@ to api.anthropic.com with the user's normal claude.ai login. The shim's `/v1/mod
 Codex models with a `claude-` prefix because Claude Code's model discovery drops ids that don't
 start with `claude`/`anthropic`. That prefix is shared with the real Anthropic ids, so the route
 is decided by the backend family segment (`claude-gpt-*`, `claude-grok-*`, `claude-gemini-*`), never by the prefix.
+`copilot-<upstream id>` models (for example `copilot-gpt-5`, `copilot-claude-sonnet-4.5`) are the
+exception to the `claude-` prefix: they go to GitHub Copilot with the GitHub login pinned for this tree
+by `copilot-account login` (see "Copilot account" below).
 
 All commands: `node "${CLAUDE_PLUGIN_ROOT}/bin/model-gateway.js" <command>`
 
@@ -152,10 +156,73 @@ cache within a minute (or at once on `ensure`), and a full Claude Code restart s
 
 `CODEX_GATEWAY_CODEX_BACKEND` no longer exists: there is no proxy backend to switch to.
 
+## Copilot account
+
+Copilot is opt-in: `setup` never asks for it. Use it only when the user asks for Copilot models.
+
+Before the first login in any tree, tell the user plainly: GitHub has no official route for third-party
+Copilot clients. The gateway signs in with VS Code's shared OAuth client id (`Iv1.b507a08c87ecfe98`) and
+sends VS Code Copilot Chat headers, as LiteLLM, opencode and zed do, so the user carries the
+account-policy risk. Say this with extra weight for a work seat, where an employer's Copilot policy applies.
+Do not log in until the user has heard it.
+
+Each Claude config tree pins exactly one GitHub login in `$CLAUDE_CONFIG_DIR/model-gateway/copilot-account.json`.
+The GitHub token lives only in `$CLAUDE_CONFIG_DIR/model-gateway/copilot/github-token.json` (0600) and is
+never printed. The work tree and the personal tree each log in separately, and a request can never use the
+other tree's seat. Copilot CLI, `gh`, VS Code and keychain credentials are never read. Never pick the account
+for the user.
+
+To log in, the user must see a device code, so have them run it in their own terminal (suggest
+`! node "${CLAUDE_PLUGIN_ROOT}/bin/model-gateway.js" copilot-account login` for a real TTY):
+
+1. `copilot-account login` prints `Open <url> and enter <code>`. The user opens the URL, enters the code and
+   approves with the GitHub account this tree should use.
+2. It prints `Pinned this tree to GitHub account <login>`, the pin file and token paths, then
+   `copilot models: N listed for <login> (...)` and a `catalog:` line. Read the login back to the user so they
+   can confirm it is the right account. If the model fetch failed, the pin still stands: fix the cause it
+   names, then run `copilot-models refresh`.
+
+A pinned tree refuses a different account: `copilot-account login refused (pinned_to_other_account): ...`
+names the pinned login and the one that signed in, discards the new token, and leaves the pin unchanged. An
+unreadable pin file is refused the same way. Logging in again as the pinned account is always allowed (that is
+how a revoked token is renewed). Use `copilot-account login --replace` only when the user says this tree
+should change accounts.
+
+Other commands:
+
+- `copilot-account show` prints `copilot account: <login>`, `host:`, `github token: present|missing`,
+  `pin file:`, and `seat: individual|business|enterprise|none|unknown` (an online lookup with an 8s limit;
+  exit 1 on `none`, `unknown`, or a refusal). `show --offline` skips the seat lookup. Unpinned, it prints
+  `copilot account: not pinned` and the login command.
+- `copilot-account logout` removes this tree's token and pin.
+- `copilot-models refresh` re-fetches the pinned account's `/models` into
+  `$CLAUDE_CONFIG_DIR/model-gateway/copilot-models.json` and refreshes the catalog.
+- `doctor` prints one line after `grok auth:`: `copilot: <login> (<seat>), N models`, `copilot: not logged
+  in` (bare when unpinned, with a reason otherwise; fix with `copilot-account login`), or
+  `copilot: pin mismatch (...)` (a cache for another login: run `copilot-models refresh`; a token for
+  another account: the user logs in again as the pinned account, or `--replace` if they say so). `doctor`
+  never starts a device flow, and the Copilot line never changes its exit code.
+
+Model ids are `copilot-<upstream id>`, with a `[1m]` alias when the cached window is over 200k (the suffix
+is stripped before routing). The list is the seat's own: a model whose Copilot policy is not `enabled` is
+kept in the cache but not listed until the user opts in on GitHub and runs `copilot-models refresh`, and a
+cache fetched for a different login than the pin lists nothing. Every `copilot-*` request, including
+`copilot-claude-*`, uses the user's Copilot quota, not their Claude subscription. To use the Claude
+subscription, pick the plain Claude model. A `429` from Copilot is a `rate_limit_error` that keeps GitHub's
+code (`user_global_rate_limited`, `user_weekly_rate_limited`, `rate_limited`) and any `Retry-After`.
+
+Every token exchange first checks GitHub's `/user` against the pinned login and user id. A `copilot-*`
+request is refused, never sent to Anthropic, when the tree has no usable login or the token belongs to
+another account: a 401 `authentication_error` whose `code` is the auth code (`not_pinned`,
+`not_logged_in`, `identity_mismatch`, ...) and whose message names `model-gateway copilot-account login`.
+
 ## Selecting models
 
 - `/model` picker: rows like "GPT-5.6-sol (Codex)" and "Grok 4.5".
 - Grok rows are advertised ONLY when Grok CLI auth is present (`~/.grok/auth.json`, or `CODEX_GATEWAY_GROK_HOME`). Both the shim's boot catalog and its `refreshModels()` consult the same `getGrokReadiness()`, so the two never disagree. A missing Grok row therefore means "not signed in", not "shim broken": run `grok` and log in, then restart Claude Code. Typing `/model claude-grok-4.5[1m]` still routes and still refuses with the readGrokAuth message — gating is advertisement-only.
+- Copilot rows ("Copilot · <model name>", id `copilot-<upstream id>`) are listed by the shim's `/v1/models`
+  from the pinned login's `copilot-models.json`, and the gateway's discovery cache keeps every `copilot-*` row,
+  so they show in `/model` after a full restart. Typing `/model copilot-gpt-5` works too.
 - Typed: `/model claude-gpt-5.6-sol[1m]` or `/model claude-grok-4.5[1m]`. The picker and Sidequest catalog emit those exact ids. The suffix is stripped before routing to Codex or Grok.
 - `lib/runtime.js`'s exported `MODEL_WINDOW_POLICY` is the sole authority for gateway backend windows, picker aliases, advertised windows, and sentry mode. GPT-5.6 Sol, Terra, Luna, and GPT-6 Astra are measured rows. GPT ids absent from the table are deliberately advertised through its explicitly unmeasured 920k default, rather than silently inheriting a window. Grok 4.5 is a measured 500k row and now has the `[1m]` picker alias.
 - Codex GPT-5.6 through the ChatGPT Codex product (the subscription login this gateway routes to, not the pay-per-token API) accepted 920,012 input tokens and refused 935,012 on 2026-09-05 through claude-code-proxy 0.1.35 (upstream 55bf0b58). The shim advertises `920000` by default. Its synthetic 413 trigger is the smaller of `CODEX_GATEWAY_COMPACT_TRIGGER` when set and the policy row's backend window minus 40k tokens. `CODEX_GATEWAY_COMPACT_TRIGGER` is a ceiling, never an override of that headroom. With the optional client `autoCompactWindow` cap at `325000`, Claude Code compacts around `292000`, so the sentry is a backstop that normally does not fire. `CODEX_GATEWAY_CONTEXT_WINDOW` overrides every advertised Codex window. Claude Code 2.1.261 ignores a settings-file `CLAUDE_CODE_MAX_CONTEXT_TOKENS` value for its own unrecognized-model resolver, so rows above 200k use their policy's recognized `[1m]` alias. That alias gives Claude Code a 1M client window, the closest available setting to the verified 920k backend window; it does not promise a 1M backend input limit. A lower explicit `autoCompactWindow` still wins. Use `/context` to inspect the selected model and effective cap.
@@ -237,6 +304,7 @@ reversible workaround:
 ... status      # what's running
 ... doctor      # Codex backend and pinned account, ports, model count, settings wiring
 ... codex-account show   # pinned Codex account and whether the live login matches
+... copilot-account show # pinned GitHub login, token present/missing, Copilot seat
 ... ensure      # start whatever is down (SessionStart runs it --quiet in a detached child)
 ... stop
 ... env --remove   # unwire Claude Code (do this BEFORE uninstalling the plugin)
