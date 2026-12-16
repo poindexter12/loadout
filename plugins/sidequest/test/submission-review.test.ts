@@ -25,6 +25,10 @@ import {
   fixtureState,
 } from './_submission-fixture.js';
 
+// SQ-495: a wave gate now runs on the merged wave, so same-file candidates must edit
+// lines far enough apart for git to merge them, as two real clean candidates would.
+const SAME_FILE_BASE = 'top\nline 2\nline 3\nline 4\nline 5\nbottom\n';
+
 test('a read-only isolated review satisfies the candidate gate only once its board call bound its runtime identity', () => {
   const unrepaired = submittedGateSource('gate source without review identity', 'gate-unrepaired.js', 'gate-source-unrepaired');
   const unrepairedReview = dispatchedIsolatedReview('gate review unrepaired', unrepaired.ticket.ref, unrepaired.commit, 'gate-review-unrepaired');
@@ -983,14 +987,14 @@ test('SQ-2429: pending candidates block a singleton without invalidation while a
   try {
     const docsPath = path.join(PROJECT_DIR, 'docs', 'guide.md');
     fs.mkdirSync(path.dirname(docsPath), { recursive: true });
-    fs.writeFileSync(docsPath, 'base\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE);
     git(['add', 'docs/guide.md']);
     git(['commit', '-m', 'same-file wave baseline']);
     const baseline = git(['rev-parse', 'HEAD']);
 
     const primary = addTicket('primary prose candidate', { files: ['docs'] });
     assert.strictEqual(store.claimTicket(slug, primary.ref, 'primary-prose-worker', { direct: true, reason: 'The same-file wave fixture requires a local direct claim.' }).ok, true);
-    fs.writeFileSync(docsPath, 'base\nprimary\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE.replace('top', 'top primary'));
     git(['add', 'docs/guide.md']);
     git(['commit', '-m', 'primary prose candidate']);
     const primaryCandidate = git(['rev-parse', 'HEAD']);
@@ -1011,7 +1015,7 @@ test('SQ-2429: pending candidates block a singleton without invalidation while a
     git(['reset', '--hard', baseline]);
     const sibling = addTicket('submitted prose sibling', { files: ['docs'] });
     assert.strictEqual(store.claimTicket(slug, sibling.ref, 'submitted-prose-worker', { direct: true, reason: 'The same-file wave fixture requires a local direct claim.' }).ok, true);
-    fs.writeFileSync(docsPath, 'base\n\nsibling\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE.replace('bottom', 'bottom sibling'));
     git(['add', 'docs/guide.md']);
     git(['commit', '-m', 'submitted prose sibling']);
     const siblingCandidate = git(['rev-parse', 'HEAD']);
@@ -1212,7 +1216,7 @@ test('SQ-2463: wave assembly replaces a stale wave baseline with the current tar
   try {
     const docsPath = path.join(PROJECT_DIR, 'docs', 'wave-baseline.md');
     fs.mkdirSync(path.dirname(docsPath), { recursive: true });
-    fs.writeFileSync(docsPath, 'base\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE);
     git(['add', 'docs/wave-baseline.md']);
     git(['commit', '-m', 'wave baseline fixture']);
     const candidateBaseline = git(['rev-parse', 'HEAD']);
@@ -1226,7 +1230,7 @@ test('SQ-2463: wave assembly replaces a stale wave baseline with the current tar
 
     const primary = addTicket('primary stale-wave candidate', { files: ['docs'] });
     assert.strictEqual(store.claimTicket(slug, primary.ref, 'primary-wave-worker', { direct: true, reason: 'The stale wave fixture requires a local direct claim.' }).ok, true);
-    fs.writeFileSync(docsPath, 'base\nprimary\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE.replace('top', 'top primary'));
     git(['add', 'docs/wave-baseline.md']);
     git(['commit', '-m', 'primary stale-wave candidate']);
     const primaryCandidate = git(['rev-parse', 'HEAD']);
@@ -1243,7 +1247,7 @@ test('SQ-2463: wave assembly replaces a stale wave baseline with the current tar
     git(['reset', '--hard', candidateBaseline]);
     const sibling = addTicket('sibling stale-wave candidate', { files: ['docs'] });
     assert.strictEqual(store.claimTicket(slug, sibling.ref, 'sibling-wave-worker', { direct: true, reason: 'The stale wave fixture requires a local direct claim.' }).ok, true);
-    fs.writeFileSync(docsPath, 'base\nsibling\n');
+    fs.writeFileSync(docsPath, SAME_FILE_BASE.replace('bottom', 'bottom sibling'));
     git(['add', 'docs/wave-baseline.md']);
     git(['commit', '-m', 'sibling stale-wave candidate']);
     const siblingCandidate = git(['rev-parse', 'HEAD']);

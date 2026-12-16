@@ -12,7 +12,7 @@ const { assembleWave, openWave, recordAssembledWaveGate, recordWaveDelivery } = 
 const { AWAITING_MERGE_OUTCOME, isSafeBranchName, isSafeRefComponent, validateWavePullRequest, waveBranchName } = require('../kernel/pr-delivery.js');
 const { createGhPrPort, PrDeliveryUnavailableError } = require('../ports/github-pr.js');
 const { isInScope, scopedPaths } = require('../scope-match');
-const { parseWorktreeList } = require('../worktrees.js');
+const { parseWorktreeList, provisionDependencyDirectory } = require('../worktrees.js');
 const backupRefs = require('../backup-refs');
 const os = require('node:os');
 import type { VerificationResult } from '../kernel/verification.js';
@@ -4931,26 +4931,151 @@ function verifyDeliveredWave(slug: any, tickets: any[], opts?: any) {
   return sequencedWaveVerification(requirement.components, (component) => verifyDeliveredSubmission(slug, owners.get(component.participants[0]) || first, opts));
 }
 
-function authoritativeWaveVerification(slug: any, tickets: any[], waveId: string, supplied: any, opts?: any) {
+/*
+ * SQ-495: the wave gate verifies the assembled wave, so it needs a tree that IS the
+ * assembled wave: the reported baseline plus every participant's pinned candidate.
+ * Before this, a multi-participant gate ran in the board's shared checkout at whatever
+ * HEAD it was on, which contained no participant commit (a verifier could not find its
+ * own participant's new test file, or ran without a sibling's change to the same file)
+ * and could sit on a stale local branch the reported baseline had moved past. A
+ * singleton gate ran in the candidate's own worktree, on its dispatch base, so it never
+ * saw the target's newer fixes. This builds a detached scratch worktree at the baseline,
+ * merges each participant in order (exactly as PR delivery builds the wave branch),
+ * provisions configured dependency paths and setup, and reports the tree it built so
+ * the gate can record what it tested. The caller always runs cleanup.
+ *
+ * Returns { ok: true, cwd: null } when the wave is not Git-backed: there is no tree to
+ * assemble, and the gate keeps its project-defined working directory.
+ */
+type WaveGateTree =
+  | { ok: true; cwd: string | null; tree: any; cleanup: () => void }
+  | { ok: false; reason: string; message: string; conflictedPaths?: string[]; participant?: string };
+
+// `git cherry HEAD <commit>` lists the candidate's commits missing from HEAD, marking
+// each "-" when an equivalent patch is already there. No "+" line means nothing of
+// the candidate is left to merge. Any git failure answers false, so the merge runs.
+function candidatePatchesLanded(worktree: string, commit: string) {
+  try {
+    const lines = integrationGit(worktree, ['cherry', 'HEAD', commit]).split(/\r?\n/).filter(Boolean);
+    return !lines.some((line: string) => line.startsWith('+'));
+  } catch (_) {
+    return false;
+  }
+}
+
+function assembledWaveGateTree(slug: any, tickets: any[], baseline: any, waveId: string, setupTimeoutMs: number): WaveGateTree {
+  const noTree = { ok: true as const, cwd: null, tree: null, cleanup: () => {} };
+  const baselineCommit = baseline?.revision?.source === 'git' ? String(baseline.revision.value || '').trim() : '';
+  if (!baselineCommit || tickets.some((ticket) => !submissionUsesGit(ticket))) return noTree;
+  const repo = String(readMeta(slug)?.path || '').trim();
+  if (!repo) return noTree;
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'sidequest-wave-gate-'));
+  const worktree = path.join(parent, 'wave');
+  let added = false;
+  const cleanup = () => {
+    try {
+      // A `worktree add` killed mid-checkout leaves its registration locked, which
+      // prune skips; the second --force removes it (as buildPrWave does).
+      integrationGit(repo, ['worktree', 'remove', '--force', ...(added ? [] : ['--force']), worktree]);
+    } catch (_) { /* never registered, or already gone */ }
+    try { fs.rmSync(parent, { recursive: true, force: true }); } catch (_) { /* best effort */ }
+    try { integrationGit(repo, ['worktree', 'prune']); } catch (_) { /* best effort */ }
+  };
+  const refuse = (result: any) => { cleanup(); return result; };
+  try {
+    addIntegrationWorktree(repo, ['--detach', worktree, baselineCommit]);
+    added = true;
+  } catch (error: any) {
+    return refuse({
+      ok: false,
+      reason: 'assembled_wave_tree_unavailable',
+      message: `Wave ${waveId} could not build its gate tree at baseline ${baselineCommit}: ${integrationGitError(error)} No verifier ran and no candidate was rejected; retry once the baseline resolves in ${repo}.`,
+    });
+  }
+  const participants: Array<{ ref: string; commit: string; landed?: true }> = [];
+  for (const ticket of tickets) {
+    const commit = String(ticket.submission?.commit || '').trim().toLowerCase();
+    if (ticket.submission?.noOp || !commit) continue;
+    // A candidate whose every patch already sits on the tree (cherry-picked or
+    // rebased onto the target, then possibly edited there) is part of the
+    // baseline already; merging its original commits again would only conflict
+    // with the target's own later edits.
+    if (candidatePatchesLanded(worktree, commit)) {
+      participants.push({ ref: ticket.ref, commit, landed: true });
+      continue;
+    }
+    try {
+      integrationGit(worktree, ['merge', '--no-ff', '--no-edit', commit]);
+    } catch (error: any) {
+      const conflictedPaths = unmergedIntegrationPaths(worktree);
+      return refuse({
+        ok: false,
+        reason: conflictedPaths.length ? 'assembled_wave_conflict' : 'assembled_wave_tree_unavailable',
+        participant: ticket.ref,
+        conflictedPaths,
+        message: `Wave ${waveId} could not assemble its gate tree: merging ${ticket.ref} (${commit}) onto baseline ${baselineCommit}${participants.length ? ` after ${participants.map((entry) => entry.ref).join(', ')}` : ''} failed. ${integrationConflictMessage(error, conflictedPaths)} No verifier ran and every candidate stays parked; rebase ${ticket.ref} onto the other participants' changes and resubmit it, or assemble it in a separate wave.`,
+      });
+    }
+    participants.push({ ref: ticket.ref, commit });
+  }
+  const config = boardConfig(slug) || {};
+  try {
+    for (const dependency of config.worktreeDependencyPaths || []) provisionDependencyDirectory(repo, worktree, dependency);
+  } catch (error: any) {
+    return refuse({ ok: false, reason: 'assembled_wave_environment_problem', message: `Wave ${waveId} could not provision its gate tree: ${error?.message || error}. No verifier ran and no candidate was rejected.` });
+  }
+  const setup = String(config.worktreeSetup || '').trim();
+  if (setup) {
+    const result = spawnSync(setup, { cwd: worktree, shell: true, encoding: 'utf8', timeout: setupTimeoutMs, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    if (result.error || result.status !== 0) {
+      const detail = result.error ? String(result.error.message || result.error) : `exited with status ${result.status}`;
+      const stderrTail = String(result.stderr || '').trim().slice(-1_000);
+      return refuse({ ok: false, reason: 'assembled_wave_environment_problem', message: `Wave ${waveId} gate tree setup ${JSON.stringify(setup)} ${detail}.${stderrTail ? ` ${stderrTail}` : ''} No verifier ran and no candidate was rejected; fix the configured worktreeSetup and retry.` });
+    }
+  }
+  const treeHead = integrationGit(worktree, ['rev-parse', 'HEAD']).toLowerCase();
+  return {
+    ok: true,
+    cwd: worktree,
+    tree: Object.freeze({ baseline: baselineCommit, head: treeHead, participants: Object.freeze(participants.map((entry) => Object.freeze(entry))) }),
+    cleanup,
+  };
+}
+
+// Names the tree a failed gate actually ran on, so a reader can reproduce it.
+function assembledTreeNote(tree: any) {
+  if (!tree?.head) return '';
+  const refs = Array.isArray(tree.participants) ? tree.participants.map((entry: any) => entry.ref).join(', ') : '';
+  return ` The gate ran on assembled tree ${tree.head}: baseline ${tree.baseline}${refs ? ` plus ${refs}` : ''}.`;
+}
+
+function authoritativeWaveVerification(slug: any, tickets: any[], waveId: string, supplied: any, opts?: any, baseline?: any) {
   const requirement = waveVerificationRequirement(tickets);
   if (!requirement.ok) return requirement;
   if (opts?.skipVerify === true) return { ok: true, verification: skippedVerification(requirement.requirement, opts.verificationWaiver) };
   if (requirement.requirement.command) {
     const timeoutMilliseconds = normalizeIntegrationVerifyTimeoutMs(boardConfig(slug)?.integrationVerifyTimeoutMs);
-    const candidateWorktree = tickets.length === 1 ? String(tickets[0]?.submission?.worktree || '').trim() : '';
-    const runComponent = (componentRequirement: any, logRef: string) => phasedIntegrationVerification('candidate', opts, componentRequirement, {
-      cwd: candidateWorktree || readMeta(slug)?.path,
-      timeoutMilliseconds,
-      logPath: integrationVerifyLogPath(slug, { ref: logRef }),
-      outputTailBytes: INTEGRATION_VERIFY_OUTPUT_TAIL_BYTES,
-    });
-    if (requirement.components.length > 1) {
+    const gateTree = assembledWaveGateTree(slug, tickets, baseline, waveId, timeoutMilliseconds);
+    if (!gateTree.ok) return gateTree;
+    try {
+      // A wave with no Git tree to assemble keeps the project-defined working directory.
+      const cwd = gateTree.cwd || readMeta(slug)?.path;
+      const runComponent = (componentRequirement: any, logRef: string) => phasedIntegrationVerification('candidate', opts, componentRequirement, {
+        cwd,
+        timeoutMilliseconds,
+        logPath: integrationVerifyLogPath(slug, { ref: logRef }),
+        outputTailBytes: INTEGRATION_VERIFY_OUTPUT_TAIL_BYTES,
+      });
+      const verification = requirement.components.length > 1
+        ? sequencedWaveVerification(requirement.components, (component, index) => runComponent(component.requirement, `${waveId}-verifier-${index + 1}`))
+        : runComponent(requirement.requirement, waveId);
       return {
         ok: true,
-        verification: sequencedWaveVerification(requirement.components, (component, index) => runComponent(component.requirement, `${waveId}-verifier-${index + 1}`)),
+        verification: gateTree.tree ? Object.freeze(Object.assign({}, verification, { assembledTree: gateTree.tree })) : verification,
       };
+    } finally {
+      gateTree.cleanup();
     }
-    return { ok: true, verification: runComponent(requirement.requirement, waveId) };
   }
   if (!supplied || typeof supplied !== 'object' || String(supplied.kind || '') !== requirement.requirement.kind) {
     return {
@@ -5202,7 +5327,7 @@ function assembleSubmissionWave(slug?: any, refs?: any, opts?: any) {
       wave: { id: waveId, baseline: opened.baseline },
     };
   }
-  const verification = authoritativeWaveVerification(slug, tickets, waveId, opts?.verification, opts);
+  const verification = authoritativeWaveVerification(slug, tickets, waveId, opts?.verification, opts, opened.baseline);
   if (!verification.ok || !('verification' in verification)) return verification;
   const gate = recordAssembledWaveGate(decision.assembly, verification.verification);
   transaction(() => {
@@ -5251,7 +5376,7 @@ function assembleSubmissionWave(slug?: any, refs?: any, opts?: any) {
       reason: 'assembled_wave_gate_failed',
       message: gate.verification?.status === 'timeout'
         ? withVerificationTimeoutGuidance(slug, `Wave ${waveId} gate returned timeout.`, gate.verification)
-        : `Wave ${waveId} gate returned ${gate.verification.status}.${Array.isArray((gate.verification as any).components) ? ` ${gate.verification.evidence}` : ''} Refresh and reverify its candidates before delivery.`,
+        : `Wave ${waveId} gate returned ${gate.verification.status}.${Array.isArray((gate.verification as any).components) ? ` ${gate.verification.evidence}` : ''}${assembledTreeNote((gate.verification as any).assembledTree)} Refresh and reverify its candidates before delivery.`,
       wave,
       assembly: decision.assembly,
       gate,

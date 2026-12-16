@@ -1863,7 +1863,8 @@ test('a missing assembled-wave command reports the gate environment and its setu
   cleanBranch();
   const missingCommand = `sidequest-missing-gate-command-${process.pid}-${Date.now()}`;
   const originalConfig = store.boardConfig(slug);
-  store.setBoardConfig(slug, { worktreeSetup: 'cd plugins/sidequest && npm ci' });
+  // SQ-495: the gate tree runs the configured setup before any verifier, so this setup must succeed there.
+  store.setBoardConfig(slug, { worktreeSetup: 'exit 0' });
   try {
     const ticket = addTicket('missing assembled-wave command', { files: ['lib/missing-gate-command.js'] });
     assert.strictEqual(store.claimTicket(slug, ticket.ref, 'missing-command-worker', { direct: true, reason: 'The submission fixture requires a local direct claim.' }).ok, true);
@@ -1885,8 +1886,16 @@ test('a missing assembled-wave command reports the gate environment and its setu
     assert.strictEqual(refused.reason, 'assembled_wave_environment_problem');
     assert.strictEqual(refused.gate.verification.status, 'toolchain_missing');
     assert.match(refused.message, new RegExp(missingCommand));
-    assert.match(refused.message, /cd plugins\/sidequest && npm ci/);
+    assert.match(refused.message, /Configured worktree setup "exit 0"/);
     assert.doesNotMatch(refused.message, /Refresh and reverify/);
+
+    // A setup that fails in the gate tree refuses as an environment problem before any verifier runs.
+    store.setBoardConfig(slug, { worktreeSetup: 'exit 3' });
+    const setupRefused = store.assembleSubmissionWave(slug, [ticket.ref]);
+    assert.strictEqual(setupRefused.ok, false);
+    assert.strictEqual(setupRefused.reason, 'assembled_wave_environment_problem');
+    assert.strictEqual(setupRefused.gate, undefined);
+    assert.match(setupRefused.message, /gate tree setup "exit 3" exited with status 3/);
   } finally {
     store.setBoardConfig(slug, { worktreeSetup: originalConfig.worktreeSetup });
   }
