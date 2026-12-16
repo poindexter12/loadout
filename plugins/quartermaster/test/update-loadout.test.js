@@ -833,7 +833,10 @@ test('reports version transitions and gateway interruption before setup', () => 
   });
 
   assert.match(lines.join('\n'), /model-gateway@loadout 0\.2\.0 -> 0\.3\.0/);
-  assert.match(lines.join('\n'), /stable updater swaps the proxy by rename/);
+  // SQ-519: claude-code-proxy left model-gateway in SQ-493, so the notice describes setup, not a proxy swap.
+  assert.doesNotMatch(lines.join('\n'), /swaps the proxy/);
+  assert.match(lines.join('\n'), /stable updater runs model-gateway setup/);
+  assert.match(lines.join('\n'), /retires a leftover claude-code-proxy that this tree's old gateway started \(leaving ~\/\.config\/claude-code-proxy alone\)/);
   assert.match(lines.join('\n'), /cannot reliably list commit subjects/);
 }));
 

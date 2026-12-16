@@ -183,6 +183,17 @@ test('unseeded fallback offers reuse with the same two approval boundaries, with
   assert.equal(fs.existsSync(path.join(f.project, '.claude')), false);
 });
 
+test('update-loadout describes the gateway update without claude-code-proxy (SQ-519)', () => {
+  const update = readSkill('update-loadout');
+  // SQ-493 removed claude-code-proxy from model-gateway: nothing downloads or swaps it any more.
+  assert.doesNotMatch(update, /downloads and verifies the proxy/);
+  assert.doesNotMatch(update, /swaps it by rename/);
+  assert.match(update, /runs model-gateway `setup`/);
+  assert.match(update, /no longer downloads or runs\s+claude-code-proxy/);
+  assert.match(update, /retires a leftover one that this tree's old gateway started/);
+  assert.match(update, /leaves\s+`~\/\.config\/claude-code-proxy` alone/);
+});
+
 test('graphify prose keeps the opt-in gate and the two names the obvious guess gets wrong (SQ-313)', () => {
   const setup = readSkill('setup');
   const update = readSkill('update-loadout');
