@@ -561,6 +561,89 @@ test('not_pinned and not_logged_in refuse before any network call', async (t) =>
   assert.equal(gone.exchanged, 0);
 });
 
+// SQ-517: two trees pinned to the SAME login and user id. Tree B holds its own
+// token; tree A's credentials point at B's through a symlink. The identity
+// check alone cannot tell them apart, so the read itself must refuse.
+async function twinTrees(t) {
+  const { root } = sandbox(t);
+  const treeA = path.join(root, 'state-A');
+  const treeB = path.join(root, 'state-B');
+  const fake = fakeGitHub({ users: { [TOKEN_ALICE]: ALICE, [TOKEN_ALICE_2]: ALICE } });
+  await loginAs(fake, treeA, TOKEN_ALICE);
+  await loginAs(fake, treeB, TOKEN_ALICE_2);
+  assert.deepEqual(readJson(pinPath(treeA)).githubUserId, readJson(pinPath(treeB)).githubUserId);
+  return { fake, treeA, treeB };
+}
+
+function assertNoSecret(error) {
+  assert.ok(!error.message.includes(MARKER), `a secret leaked into: ${error.message}`);
+  assert.ok(!util.inspect(error).includes(MARKER), 'a secret leaked into the inspected error');
+}
+
+test('a $STATE/copilot that is a symlink to another tree (same pinned identity) is refused before any fetch, and logout unlinks only the link', async (t) => {
+  const { fake, treeA, treeB } = await twinTrees(t);
+  const storeA = path.join(treeA, 'copilot');
+  fs.rmSync(storeA, { recursive: true });
+  fs.symlinkSync(path.join(treeB, 'copilot'), storeA, 'dir');
+  const before = fake.calls.length;
+
+  await assert.rejects(session(fake, treeA, T0), authError('not_logged_in', (error) => {
+    assert.equal(error.reason, 'store_symlinked');
+    assert.ok(error.message.includes(storeA), error.message);
+    assert.match(error.message, /is a symlink, not this tree's own directory/);
+    assertNoSecret(error);
+  }));
+  assert.equal(fake.calls.length, before, 'no /user lookup or token exchange may run with the other tree\'s token');
+  assert.equal(fake.exchanged, 0);
+  assert.deepEqual(await copilotAuth.showCopilotAccount({ stateDir: treeA }), { pinned: true, githubLogin: 'alice-work', host: 'github.com', token: 'missing' });
+
+  // Login refuses to write its token through the link.
+  await assert.rejects(loginAs(fake, treeA, TOKEN_ALICE), /not a plain directory of this tree/);
+  assert.equal(readJson(tokenPath(treeB)).token, TOKEN_ALICE_2);
+
+  // Logout removes tree A's link, never tree B's token behind it.
+  assert.deepEqual(copilotAuth.logoutCopilotAccount({ stateDir: treeA }), { tokenRemoved: true, pinRemoved: true });
+  assert.equal(fs.existsSync(storeA), false);
+  assert.equal(readJson(tokenPath(treeB)).token, TOKEN_ALICE_2);
+  assert.equal((await session(fake, treeB, T0)).githubLogin, 'alice-work');
+  const exchanges = fake.calls.filter((call) => call.pathname === '/copilot_internal/v2/token');
+  assert.deepEqual(exchanges.map((call) => call.headers.authorization), [`token ${TOKEN_ALICE_2}`]);
+});
+
+test('a symlinked token file or pin file is refused, not followed, before any fetch', async (t) => {
+  const { fake, treeA, treeB } = await twinTrees(t);
+  fs.rmSync(tokenPath(treeA));
+  fs.symlinkSync(tokenPath(treeB), tokenPath(treeA));
+  const before = fake.calls.length;
+
+  await assert.rejects(session(fake, treeA, T0), authError('not_logged_in', (error) => {
+    assert.equal(error.reason, 'token_symlinked');
+    assert.ok(error.message.includes(tokenPath(treeA)), error.message);
+    assert.match(error.message, /is a symlink, not this tree's own file/);
+    assertNoSecret(error);
+  }));
+  assert.equal(fake.calls.length, before);
+  assert.equal((await copilotAuth.showCopilotAccount({ stateDir: treeA })).token, 'missing');
+
+  // Logging in again replaces the link with tree A's own file; B is untouched.
+  await loginAs(fake, treeA, TOKEN_ALICE);
+  assert.equal(fs.lstatSync(tokenPath(treeA)).isSymbolicLink(), false);
+  assert.equal(readJson(tokenPath(treeA)).token, TOKEN_ALICE);
+  assert.equal(readJson(tokenPath(treeB)).token, TOKEN_ALICE_2);
+
+  // A pin that is a symlink to another tree's pin names no account here.
+  fs.rmSync(pinPath(treeA));
+  fs.symlinkSync(pinPath(treeB), pinPath(treeA));
+  const pinned = fake.calls.length;
+  assert.throws(() => copilotAuth.readCopilotPin({ stateDir: treeA }), authError('not_pinned', (error) => {
+    assert.equal(error.reason, 'pin_symlinked');
+    assert.ok(error.message.includes(pinPath(treeA)), error.message);
+    assert.match(error.message, /a symlink, not this tree's own file/);
+  }));
+  await assert.rejects(session(fake, treeA, T0 + 1), authError('not_pinned', (error) => assert.equal(error.reason, 'pin_symlinked')));
+  assert.equal(fake.calls.length, pinned);
+});
+
 test('the token exchange maps 401/404 to no_seat or exchange_failed by status and body', async (t) => {
   const { state } = sandbox(t);
   const fake = fakeGitHub({ users: { [TOKEN_ALICE]: ALICE } });
