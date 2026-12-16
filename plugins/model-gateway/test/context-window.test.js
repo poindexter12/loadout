@@ -1353,3 +1353,81 @@ test('semver helpers compare numerically, and the proxy version floor is gone (S
   assert.equal(gw.semverLt(gw.parseSemver('v0.2.0'), floor), false);
   assert.equal(gw.parseSemver('not a version'), null);
 });
+
+// SQ-521: Claude Code sizes a gateway row's context from its id alone (200000
+// without `[1m]`, compacting about 33k below), so a Copilot seat row whose
+// backend window is under 200000 would overflow upstream before Claude Code
+// compacted. Such rows are never advertised: they are absent from the shim's
+// id list and the doctor window table, and doctor and `copilot-models refresh`
+// name them. The 400k row keeps its `[1m]` alias and backend window.
+test('SQ-521: Copilot rows under the 200k client window stay out of the advertised ids and the doctor table, and doctor names them', async (t) => {
+  const { writeAccountPin } = require(path.join(__dirname, '..', 'lib', 'account-pin.js'));
+  const { refreshCopilotModels } = require(path.join(__dirname, '..', 'lib', 'copilot-catalog.js'));
+  const { copilotCatalogRoster, gatewayModel } = require(path.join(__dirname, '..', 'lib', 'catalog.js'));
+  const { copilotDoctorLine, copilotModelsCommand, modelWindowPolicyRows } = require(COMMANDS);
+  const { registerCopilotCacheModels } = require(RUNTIME);
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sq521-copilot-window-'));
+  t.after(() => {
+    registerCopilotCacheModels([]);
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  const identity = { login: 'window-octo', id: 5210 };
+  const githubToken = 'gho_SENTINELsq521windowToken';
+  writeAccountPin({
+    stateDir,
+    provider: 'copilot',
+    record: { provider: 'copilot', host: 'github.com', githubLogin: identity.login, githubUserId: identity.id, pinnedAt: '2026-12-16T00:00:00.000Z' },
+  });
+  fs.mkdirSync(path.join(stateDir, 'copilot'), { mode: 0o700 });
+  fs.writeFileSync(path.join(stateDir, 'copilot', 'github-token.json'), JSON.stringify({
+    host: 'github.com', githubLogin: identity.login, githubUserId: identity.id, token: githubToken, savedAt: '2026-12-16T00:00:00.000Z',
+  }), { mode: 0o600 });
+
+  const row = (id, window) => ({
+    id, name: id, vendor: 'test', capabilities: { type: 'chat', limits: { max_context_window_tokens: window, max_output_tokens: 4096 }, supports: { tool_calls: true } },
+  });
+  const seat = { data: [row('gpt-3.5-turbo', 16384), row('gpt-4o', 128000), row('gpt-5.4', 400000)] };
+  const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  // An in-process fake GitHub: nothing reaches github.com or githubcopilot.com.
+  const fetchImpl = async (url, init = {}) => {
+    const target = new URL(url);
+    const credential = String((init.headers || {}).authorization || '');
+    if (target.pathname === '/user') return credential === `token ${githubToken}` ? json(200, identity) : json(401, { message: 'Bad credentials' });
+    if (target.pathname === '/copilot_internal/v2/token') {
+      return json(200, { token: 'tid=sq521-bearer', expires_at: Math.floor(Date.now() / 1000) + 3600, refresh_in: 1500, endpoints: { api: 'https://api.individual.githubcopilot.test' }, sku: 'monthly_subscriber' });
+    }
+    if (target.pathname === '/models') return json(200, seat);
+    return json(404, { message: 'unexpected' });
+  };
+
+  // `copilot-models refresh` caches every row and names the hidden ones.
+  const written = [];
+  await copilotModelsCommand({
+    argv: ['refresh'], stateDir, fetchImpl, write: (line) => written.push(line),
+    fail: (message) => { throw new Error(message); }, refreshCatalog: async () => 'catalog: skipped in test',
+  });
+  assert.match(written[0], /^copilot models: 1 listed for window-octo \(3 in /, written.join('\n'));
+  assert.ok(written[0].includes('; 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000))'), written[0]);
+
+  // The shim advertises only the 400k row, with its [1m] alias unchanged.
+  const liveIds = copilotCatalogRoster({ stateDir }).ids.map((id) => gatewayModel(id, 'copilot').id);
+  assert.deepEqual(liveIds, ['copilot-gpt-5.4[1m]']);
+  assert.deepEqual(gatewayModel('copilot-gpt-5.4', 'copilot'), {
+    id: 'copilot-gpt-5.4[1m]', display_name: 'Copilot · gpt-5.4', type: 'model', max_input_tokens: 400000,
+  });
+
+  // The doctor window table never shows a Copilot row whose client window
+  // exceeds its backend window below the 200k floor.
+  const copilotRows = modelWindowPolicyRows(liveIds).filter((policyRow) => policyRow.backend === 'copilot');
+  assert.deepEqual(copilotRows.map((policyRow) => [policyRow.backendId, policyRow.pickerId, policyRow.backendWindow]), [
+    ['gpt-5.4', 'copilot-gpt-5.4[1m]', 400000],
+  ]);
+  for (const policyRow of copilotRows) {
+    if (!policyRow.pickerId.endsWith('[1m]')) assert.ok(policyRow.clientWindow <= policyRow.backendWindow, JSON.stringify(policyRow));
+  }
+
+  // doctor's Copilot line counts the listed row and names the hidden ones.
+  const line = await copilotDoctorLine({ stateDir, fetchImpl });
+  assert.equal(line, 'copilot: window-octo (individual), 1 models; 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000)');
+  assert.equal(line.includes(githubToken) || line.includes('sq521-bearer'), false);
+});

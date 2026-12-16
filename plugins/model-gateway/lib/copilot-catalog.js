@@ -27,7 +27,7 @@ const {
   readCopilotPin: strictReadCopilotPin,
 } = require('./copilot-auth.js');
 const { copilotBaseFromId } = require('./pins.js');
-const { STATE, registerCopilotCacheModels } = require('./runtime.js');
+const { COPILOT_ADVERTISED_WINDOW_FLOOR, STATE, registerCopilotCacheModels } = require('./runtime.js');
 
 const COPILOT_PROVIDER = 'copilot';
 const COPILOT_MODELS_FILE = 'copilot-models.json';
@@ -103,6 +103,18 @@ function mapCopilotModel(row) {
 // with its policyState but is never listed.
 function isListable(model) {
   return model.policyState == null || model.policyState === 'enabled';
+}
+
+// SQ-521: why a usable row is kept out of the listing for its window, or null.
+// Claude Code gives an id without `[1m]` a 200000-token client window and
+// compacts about 33k below it; nothing per model can lower that. A row whose
+// backend window is smaller (or unrecorded, so assumed to be the 128k default)
+// would overflow upstream before Claude Code compacted, so it stays in the
+// cache, still routes when its id is typed, but is not advertised.
+function windowHiddenReason(model) {
+  const window = Number(model?.contextWindow);
+  if (!Number.isFinite(window) || window <= 0) return 'window_unknown';
+  return window < COPILOT_ADVERTISED_WINDOW_FLOOR ? 'window_below_floor' : null;
 }
 
 function nowMs(now) {
@@ -248,15 +260,45 @@ function readCopilotCache({ stateDir = STATE } = {}) {
       ...model,
       endpoints: Array.isArray(model.endpoints) ? model.endpoints.filter((e) => COPILOT_ENDPOINTS.includes(e)) : [],
       policyState: typeof model.policyState === 'string' && model.policyState ? model.policyState : null,
+    }))
+    // Why each row is not listed, or null for a listed row: a pending policy
+    // opt-in first, then the window floor.
+    .map((model) => ({
+      ...model,
+      hiddenReason: isListable(model) ? windowHiddenReason(model) : 'policy_opt_in',
     }));
   return { cache: { fetchedAt: raw.fetchedAt, githubLogin: raw.githubLogin, models }, state: 'ready', pin };
 }
 
-function listCopilotModels({ stateDir = STATE } = {}) {
+// The rows a `copilot-*` request may route to: every policy-enabled row of the
+// pinned login's cache, including the rows hidden for their window. Their
+// windows and names are registered with runtime.js, so a typed hidden id still
+// resolves to its own window rather than the default.
+function routableCopilotModels(stateDir) {
   const { cache } = readCopilotCache({ stateDir });
-  const listed = cache ? cache.models.filter(isListable) : [];
-  registerCopilotCacheModels(listed);
-  return listed;
+  const routable = cache ? cache.models.filter(isListable) : [];
+  registerCopilotCacheModels(routable);
+  return routable;
+}
+
+// The rows this tree advertises (/v1/models, catalog.json, the doctor count).
+function listCopilotModels({ stateDir = STATE } = {}) {
+  return routableCopilotModels(stateDir).filter((model) => !model.hiddenReason);
+}
+
+// The policy-enabled rows kept out of the listing by the window floor, each
+// with its hiddenReason, for doctor and the refresh report to name.
+function hiddenCopilotModels({ stateDir = STATE } = {}) {
+  return routableCopilotModels(stateDir).filter((model) => model.hiddenReason);
+}
+
+// One phrase naming the window-hidden rows, shared by doctor, the refresh
+// report and the catalog readiness: `N hidden (context window under the
+// 200000-token client window): gpt-4o (128000), x (window unknown)`, or ''.
+function describeHiddenCopilotModels(hidden) {
+  if (!Array.isArray(hidden) || !hidden.length) return '';
+  const names = hidden.map((model) => `${model.id} (${model.hiddenReason === 'window_unknown' ? 'window unknown' : model.contextWindow})`);
+  return `${hidden.length} hidden (context window under the ${COPILOT_ADVERTISED_WINDOW_FLOOR}-token client window): ${names.join(', ')}`;
 }
 
 function gptMajor(id) {
@@ -289,7 +331,7 @@ function chooseCopilotEndpoint(upstreamId, endpoints = []) {
 function resolveCopilotModel(gatewayId, { stateDir = STATE } = {}) {
   const upstreamId = copilotBaseFromId(gatewayId);
   if (!upstreamId) return null;
-  const model = listCopilotModels({ stateDir }).find((entry) => entry.id === upstreamId);
+  const model = routableCopilotModels(stateDir).find((entry) => entry.id === upstreamId);
   if (!model) return null;
   return {
     upstreamId,
@@ -307,7 +349,9 @@ module.exports = {
   CopilotCatalogError,
   chooseCopilotEndpoint,
   copilotModelsPath,
+  describeHiddenCopilotModels,
   familyEndpoint,
+  hiddenCopilotModels,
   listCopilotModels,
   mapCopilotModel,
   readCopilotCache,

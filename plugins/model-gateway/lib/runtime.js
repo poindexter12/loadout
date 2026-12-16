@@ -291,12 +291,24 @@ function codexCachePolicy(policyId) {
 //
 // US-11: per-model windows for `copilot-*` ids come from the pinned GitHub
 // login's $STATE/copilot-models.json, registered by lib/copilot-catalog.js
-// whenever it lists that cache (only listable rows, and nothing at all when the
-// cache belongs to another login). Like the Codex map it is replaced whole on
+// whenever it lists that cache (every row a request may route to, which
+// includes rows hidden from the listing by the window floor below, and nothing
+// at all when the cache belongs to another login). Like the Codex map it is replaced whole on
 // every registration, so a model that left the cache stops overriding the
 // default. Kept outside MODEL_WINDOW_POLICY on purpose: that table is the
 // static, measured set the startup policy log and context-window tests walk.
 const COPILOT_DEFAULT_WINDOW = 128000;
+// SQ-521: the smallest backend window a `copilot-*` row may have and still be
+// advertised. Claude Code sizes its context from the id alone: an id without
+// `[1m]` gets a 200000-token client window and auto-compacts about 33k below
+// it, and there is no per-model window or compact point the gateway can send
+// (autoCompactWindow and CLAUDE_CODE_AUTO_COMPACT_WINDOW are global, and the
+// synthetic-413 sentry is Codex-only). A row whose backend window is smaller
+// than that client window (gpt-3.5-turbo at 16k, gpt-4o at 128k) would
+// overflow upstream before Claude Code compacted, so lib/copilot-catalog.js
+// keeps it in the cache but does not list it. A row with no recorded window
+// would fall to COPILOT_DEFAULT_WINDOW, which is below this floor too.
+const COPILOT_ADVERTISED_WINDOW_FLOOR = CODEX_UNKNOWN_MODEL_WINDOW;
 let copilotCacheModels = new Map();
 
 function registerCopilotCacheModels(models) {
@@ -583,7 +595,7 @@ module.exports = {
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
-  COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
+  COPILOT_ADVERTISED_WINDOW_FLOOR, COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
   registerCopilotCacheModels,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
