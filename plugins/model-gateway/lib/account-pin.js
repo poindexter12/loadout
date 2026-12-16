@@ -18,6 +18,8 @@
 // - refusePhysicalPath refuses a candidate that is, physically, one of the
 //   forbidden paths: the same path, a symlink to it, or a path a forbidden
 //   symlink points at.
+// - readOwnFile (and readAccountPin's noFollow option) reads a file only when
+//   it is a regular file at that path, never through a symlink.
 //
 // Providers (codex-auth.js today) wrap these with their own identity fields
 // and their own error codes and messages.
@@ -65,22 +67,70 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Reads a file only when it is a regular file of its own at that path: the
+// last path component is opened with O_NOFOLLOW, so a symlink there (even one
+// pointing at another tree's file) is refused instead of followed. Returns
+// {text} or {reason:'missing'|'symlinked'|'unreadable', error?}. Directories
+// above the file are the caller's to check. O_NONBLOCK only keeps a FIFO from
+// hanging the open; anything but a regular file is then refused.
+function readOwnFile(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (ABSENT_CODES.has(error?.code)) return { reason: 'missing', error };
+    if (error?.code === 'ELOOP' || error?.code === 'EMLINK') {
+      let link = false;
+      try { link = fs.lstatSync(file).isSymbolicLink(); } catch {}
+      if (link) return { reason: 'symlinked', error };
+    }
+    return { reason: 'unreadable', error };
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return { reason: 'unreadable' };
+    return { text: fs.readFileSync(fd, 'utf8') };
+  } catch (error) {
+    return { reason: 'unreadable', error };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
+}
+
 // `validate(parsed)` receives the parsed pin (always a plain object) and
 // returns the record to hand back, or a falsy value when the pin is not a
 // usable pin for this provider. A throw from validate propagates unchanged.
-function readAccountPin({ stateDir, provider, validate } = {}) {
+// `noFollow: true` refuses a pin file that is a symlink (pin_invalid with
+// reason 'symlinked'), so a tree can only be pinned by its own file. Codex
+// reads without it, unchanged.
+function readAccountPin({ stateDir, provider, validate, noFollow = false } = {}) {
   const file = accountPinPath(stateDir, provider);
   if (typeof validate !== 'function') {
     throw new TypeError('readAccountPin needs a validate callback; a pin is never returned unvalidated');
   }
   let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch (error) {
-    if (ABSENT_CODES.has(error?.code)) return null;
-    throw new AccountPinError('pin_invalid', `The ${provider} account pin at ${file} could not be read (${error?.code || 'unknown error'}).`, {
-      provider, file, reason: 'unreadable', cause: error,
-    });
+  if (noFollow) {
+    const read = readOwnFile(file);
+    if (read.reason === 'missing') return null;
+    if (read.reason === 'symlinked') {
+      throw new AccountPinError('pin_invalid', `The ${provider} account pin at ${file} is a symlink, not this tree's own file.`, {
+        provider, file, reason: 'symlinked',
+      });
+    }
+    if (read.reason) {
+      throw new AccountPinError('pin_invalid', `The ${provider} account pin at ${file} could not be read (${read.error?.code || 'not a regular file'}).`, {
+        provider, file, reason: 'unreadable', cause: read.error,
+      });
+    }
+    text = read.text;
+  } else {
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (error) {
+      if (ABSENT_CODES.has(error?.code)) return null;
+      throw new AccountPinError('pin_invalid', `The ${provider} account pin at ${file} could not be read (${error?.code || 'unknown error'}).`, {
+        provider, file, reason: 'unreadable', cause: error,
+      });
+    }
   }
   let parsed;
   try { parsed = JSON.parse(text); } catch {
@@ -215,6 +265,7 @@ module.exports = {
   assertPinnedIdentity,
   physicalPath,
   readAccountPin,
+  readOwnFile,
   refusePhysicalPath,
   samePhysicalPath,
   writeAccountPin,
