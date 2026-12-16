@@ -5,17 +5,15 @@ const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const test = require('node:test');
-const { startGateway } = require('./support.js');
-const {
-  codexRateLimitBody, codexRateLimitMessage, upstreamConnectErrorMessage,
-} = require('../lib/request-worker.js');
+const { codexSse, startCodexStub, startGateway } = require('./support.js');
+const { upstreamConnectErrorMessage } = require('../lib/request-worker.js');
 
-// SQ-21 + SQ-22: closest analogs are gateway-drain.test.js (spawns a real
-// `serve-shim` worker against a fake proxy on CODEX_GATEWAY_PROXY_PORT) and
-// gateway-process-isolation.test.js. Both new error-classification helpers
-// are exercised at the unit level (fast, precise about wording) and end to
-// end through a real worker process (proves the wiring actually reaches
-// the client response).
+// SQ-21 + SQ-22: the connect-error classifier is exercised at the unit level
+// (fast, precise about wording), and the Codex error paths end to end through a
+// real `serve-shim` worker against a stand-in Codex backend
+// (CODEX_GATEWAY_CODEX_ENDPOINT), which proves the wiring reaches the client.
+// The SQ-22 429 wording itself is the direct backend's rateLimitMessage
+// (test/codex-backend.test.js); claude-code-proxy's rewrite left with SQ-493.
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -80,105 +78,58 @@ test('SQ-21: an external upstream failure is not misnamed as the local gateway p
   assert.match(message, /https:\/\/api\.anthropic\.com/);
 });
 
-// --- SQ-22: unit coverage for the 429 rewrite ---
-
-test('SQ-22: codex 429 body names the backend, disclaims Anthropic, and offers both remedies', () => {
-  const upstreamBody = Buffer.from(JSON.stringify({ error: { message: 'rate limited' } }));
-  const message = codexRateLimitMessage(upstreamBody, { 'retry-after': '5' });
-  assert.match(message, /codex backend is rate limiting/);
-  assert.match(message, /not an Anthropic usage limit/);
-  assert.match(message, /Claude subscription is unaffected/);
-  assert.match(message, /All 20 gpt-\* picker models route to this same codex backend/);
-  assert.match(message, /sibling gpt-\* model is worth trying/);
-  assert.match(message, /claude-\*.*Anthropic.*grok-4\.5.*Grok|grok-4\.5.*claude-\*/);
-  assert.match(message, /Retry-After: 5s/);
-  assert.match(message, /Upstream said: "rate limited"/);
-});
-
-// Guards the correction itself: an earlier revision asserted a shared account
-// rate pool and told the reader a sibling gpt-* "will NOT help". Measured data
-// contradicted that (gpt-5.6-luna: 140 requests, 0 429s, same backend, same day
-// gpt-6-astra took 420). Never reintroduce the claim without pool-level evidence.
-test('SQ-22: codex 429 body does not claim a shared rate pool or rule out sibling gpt-* models', () => {
-  const message = codexRateLimitMessage(Buffer.from('{}'), {});
-  assert.doesNotMatch(message, /rate pool/i);
-  assert.doesNotMatch(message, /will NOT help/);
-});
-
-test('SQ-22: codex 429 message still names the backend with no retry-after header or JSON body', () => {
-  const message = codexRateLimitMessage(Buffer.from('not json'), {});
-  assert.match(message, /codex backend is rate limiting/);
-  assert.match(message, /no Retry-After hint/);
-});
-
-test('SQ-22: the rewritten body is well-formed JSON carrying a rate_limit_error type', () => {
-  const body = JSON.parse(codexRateLimitBody(Buffer.from('{}'), {}).toString());
-  assert.equal(body.type, 'error');
-  assert.equal(body.error.type, 'rate_limit_error');
-  assert.match(body.error.message, /codex backend is rate limiting/);
-});
-
 // --- SQ-22: end-to-end through a real worker process ---
 
-test('SQ-22 e2e: a 429 from the codex proxy is rewritten before it reaches the client', async (t) => {
-  const proxy = http.createServer((req, res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3' });
-      res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited' } }));
-    });
+test('SQ-22 e2e: a Codex 429 reaches the client as a rate_limit_error that names Codex, not Anthropic', async (t) => {
+  const codex = await startCodexStub(t, (req, res) => {
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3' });
+    res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limited' } }));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
-
   const { gatewayTestEnvironment } = require('./support.js');
   const environment = gatewayTestEnvironment(t);
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
 
   const response = await post(shimPort, '/v1/messages', {
-    model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1,
+    model: 'claude-gpt-5.6-terra', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1,
   });
 
   assert.equal(response.status, 429);
   const parsed = JSON.parse(response.body);
   assert.equal(parsed.error.type, 'rate_limit_error');
-  assert.match(parsed.error.message, /codex backend is rate limiting/);
+  assert.match(parsed.error.message, /Codex is rate limiting this account/);
   assert.match(parsed.error.message, /not an Anthropic usage limit/);
-  assert.match(parsed.error.message, /All 20 gpt-\* picker models route to this same codex backend/);
-  assert.doesNotMatch(parsed.error.message, /^Rate limited$/, 'must not be the raw opaque upstream body');
+  assert.match(parsed.error.message, /Upstream said: "Rate limited"/);
+  assert.match(parsed.error.message, /resets in about 3 seconds/);
+  assert.doesNotMatch(parsed.error.message, /claude-code-proxy/);
 });
 
-test('SQ-21 e2e: an unreachable local proxy produces the named-component 502', async (t) => {
+test('SQ-21 e2e: an unreachable Codex endpoint produces a 502 that names the Codex upstream', async (t) => {
   const { gatewayTestEnvironment } = require('./support.js');
   const environment = gatewayTestEnvironment(t);
   // Port 1 is deliberately unserved: this test needs a refused connection,
   // not a bind/close reservation whose released ephemeral port another worker
   // could take before the shim tries it.
-  const deadPort = 1;
-
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(deadPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: 'http://127.0.0.1:1/backend-api/codex/responses',
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
 
   const response = await post(shimPort, '/v1/messages', {
-    model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1,
+    model: 'claude-gpt-5.6-terra', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1,
   });
 
   assert.equal(response.status, 502);
   const parsed = JSON.parse(response.body);
-  assert.match(parsed.error.message, /local gateway proxy/);
-  assert.match(parsed.error.message, /temporarily unreachable \(ECONNREFUSED\)/);
-  assert.match(parsed.error.message, /recovery is automatic/i);
+  assert.equal(parsed.error.type, 'api_error');
+  assert.match(parsed.error.message, /Codex upstream/);
+  assert.doesNotMatch(parsed.error.message, /claude-code-proxy|local gateway proxy/);
 });
 
 test('SQ-29 e2e: aborting a streaming client destroys the upstream socket promptly', async (t) => {
@@ -186,7 +137,7 @@ test('SQ-29 e2e: aborting a streaming client destroys the upstream socket prompt
   const upstreamReady = new Promise((resolve) => { signalUpstreamReady = resolve; });
   let signalUpstreamClosed;
   const upstreamClosed = new Promise((resolve) => { signalUpstreamClosed = resolve; });
-  const proxy = http.createServer((req, res) => {
+  const codex = http.createServer((req, res) => {
     req.socket.once('close', () => {
       res.end();
       signalUpstreamClosed({
@@ -198,38 +149,34 @@ test('SQ-29 e2e: aborting a streaming client destroys the upstream socket prompt
     res.flushHeaders();
     signalUpstreamReady();
   });
-  const proxyPort = await listen(proxy);
+  const codexPort = await listen(codex);
   t.after(() => {
-    proxy.closeAllConnections?.();
-    proxy.close();
+    codex.closeAllConnections?.();
+    codex.close();
   });
 
   const { gatewayTestEnvironment } = require('./support.js');
   const environment = gatewayTestEnvironment(t);
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${codexPort}/backend-api/codex/responses`,
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
 
   const body = Buffer.from(JSON.stringify({
-    model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1,
+    model: 'claude-gpt-5.6-terra', stream: true, messages: [{ role: 'user', content: 'hi' }], max_tokens: 1,
   }));
-  let signalClientAborted;
-  const clientAborted = new Promise((resolve) => { signalClientAborted = resolve; });
   const client = http.request({
     host: '127.0.0.1', port: shimPort, method: 'POST', path: '/v1/messages', agent: false,
     headers: { 'content-type': 'application/json', 'content-length': body.length },
   });
-  client.once('response', () => {
-    client.socket.destroy();
-    signalClientAborted();
-  });
   client.once('error', () => {});
   client.end(body);
+  // The direct backend sends the client no headers until Codex produces
+  // output, so the client aborts as soon as the upstream holds the request.
   await upstreamReady;
-  await clientAborted;
+  client.destroy();
 
   const closed = await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('upstream socket remained open after the client aborted')), 1000);
@@ -249,7 +196,15 @@ test('SQ-30 e2e: the parsed routing table preserves each route and only malforme
       res.end(JSON.stringify(response));
     });
   });
-  const codex = upstream('codex', { type: 'message', model: 'gpt-5.6-terra', content: [] });
+  const codex = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received.codex.push(Buffer.concat(chunks).toString());
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(codexSse({ model: 'gpt-5.6-terra' }));
+    });
+  });
   const grok = upstream('grok', { id: 'resp_test', model: 'grok-4.5', output: [], usage: {} });
   const antigravity = upstream('antigravity', { type: 'message', model: 'gemini-2.5-pro', content: [] });
   const anthropic = upstream('anthropic', { type: 'message', model: 'claude-sonnet-4-5', content: [] });
@@ -266,7 +221,7 @@ test('SQ-30 e2e: the parsed routing table preserves each route and only malforme
   }));
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(codexPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${codexPort}/backend-api/codex/responses`,
       CODEX_GATEWAY_GROK_ENDPOINT: `http://127.0.0.1:${grokPort}/v1/responses`,
       CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT: `http://127.0.0.1:${antigravityPort}`,
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,

@@ -216,7 +216,7 @@ test('after pinning, a missing, malformed or email-less id_token is an identity 
 });
 
 // SQ-501 finding 3: identity errors name emails only, never account ids.
-test('identity, refresh and proxy refusals name emails and never an account id', async (t) => {
+test('identity and refresh refusals name emails and never an account id', async (t) => {
   const { homedir, codexHome } = sandbox(t);
   const noIds = (error) => {
     assert.equal(error.message.includes(PINNED.accountId), false, `no pinned account id: ${error.message}`);
@@ -240,30 +240,15 @@ test('identity, refresh and proxy refusals name emails and never an account id',
   const failing = recordingRequest(() => ({ status: 500, body: { error: 'server_error' } }));
   await assert.rejects(codexAuth.codexAccessToken({ account: pinned(codexHome), now: NOW, request: failing.request, homedir }),
     (error) => refusesWith('refresh-failed', /worker@example\.test/)(error) && noIds(error));
-
-  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), OTHER.accountId),
-    (error) => refusesWith('proxy-identity-mismatch', /worker@example\.test/)(error) && noIds(error));
-  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), null),
-    (error) => refusesWith('proxy-identity-unreadable', /worker@example\.test/)(error) && noIds(error));
 });
 
-// SQ-501 finding 1 (shared surface): claude-code-proxy's `codex auth status`
-// prints `Account: <id>`; that id must be the pinned account.
-test('claude-code-proxy auth status parsing and the proxy login check', (t) => {
-  const { codexHome } = sandbox(t);
-  const status = `Account: ${PINNED.accountId}\nExpires: 2026-12-15T00:00:00.000Z (in 3600s)\nStorage: /home/u/.config/claude-code-proxy/codex/auth.json\n`;
-  assert.equal(codexAuth.parseProxyAuthStatus(status), PINNED.accountId);
-  assert.equal(codexAuth.parseProxyAuthStatus('Not authenticated\n'), null);
-  assert.equal(codexAuth.parseProxyAuthStatus(''), null);
-  assert.equal(codexAuth.parseProxyAuthStatus(undefined), null);
-  assert.equal(codexAuth.parseProxyAuthStatus('Account:\n'), null, 'an empty Account line is unreadable');
-  assert.deepEqual(codexAuth.assertProxyLogin(pinned(codexHome), PINNED.accountId), pinned(codexHome));
-  assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), OTHER.accountId),
-    refusesWith('proxy-identity-mismatch', /Unset CODEX_GATEWAY_CODEX_BACKEND/));
-  for (const unreadable of [null, undefined, '']) {
-    assert.throws(() => codexAuth.assertProxyLogin(pinned(codexHome), unreadable),
-      refusesWith('proxy-identity-unreadable', /could not be read.*Refusing the proxy backend/));
-  }
+// SQ-493: claude-code-proxy is gone, so is SQ-501's check of its login.
+// The pinned Codex home is the only login this module reads.
+test('the claude-code-proxy login check is gone with the proxy', () => {
+  assert.equal(codexAuth.parseProxyAuthStatus, undefined);
+  assert.equal(codexAuth.assertProxyLogin, undefined);
+  const source = fs.readFileSync(require.resolve('../lib/codex-auth.js'), 'utf8');
+  assert.doesNotMatch(source, /CODEX_GATEWAY_CODEX_BACKEND|proxy-identity-/);
 });
 
 test('refresh near expiry posts the refresh grant and writes auth.json atomically, preserving other fields', async (t) => {

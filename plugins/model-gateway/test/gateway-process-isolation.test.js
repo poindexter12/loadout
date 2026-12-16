@@ -8,8 +8,8 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync, startGateway } = require('./support.js');
-const { commandIncludesFile, commandResultAsync, createProxyRecovery, installBelongsToThisPlugin, isDescendantOfAsync } = require('../lib/process-supervision.js');
+const { gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync, startCodexStub, startGateway } = require('./support.js');
+const { commandIncludesFile, commandResultAsync, installBelongsToThisPlugin, isDescendantOfAsync } = require('../lib/process-supervision.js');
 const { canReplaceInstalledCliPath } = require('../lib/runtime.js');
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
@@ -194,7 +194,7 @@ async function waitForProcessesToExit(processIds, timeout = 1000) {
 
 function recordedGatewayFixturePids(home) {
   const state = path.join(home, '.claude', 'model-gateway');
-  return [...new Set(['guardian', 'shim', 'proxy'].map((name) => {
+  return [...new Set(['guardian', 'shim'].map((name) => {
     try { return Number(fs.readFileSync(path.join(state, `${name}.pid`), 'utf8').trim()) || null; } catch { return null; }
   }).filter(Boolean))];
 }
@@ -202,11 +202,11 @@ function recordedGatewayFixturePids(home) {
 function gatewayFixturePids(home) {
   const fixtureRoot = fs.realpathSync(home);
   const result = spawnSync('ps', ['-Ao', 'pid=,command='], { encoding: 'utf8' });
-  const fixtureProxyPids = String(result.stdout).split(/\r?\n/).flatMap((line) => {
+  const fixtureRootPids = String(result.stdout).split(/\r?\n/).flatMap((line) => {
     const match = line.trim().match(/^(\d+)\s+(.+)$/);
     return match && commandIncludesFile(match[2], fixtureRoot) ? [Number(match[1])] : [];
   });
-  return [...new Set([...recordedGatewayFixturePids(home), ...fixtureProxyPids])];
+  return [...new Set([...recordedGatewayFixturePids(home), ...fixtureRootPids])];
 }
 
 async function stopGatewayFixture(home, environment, expectedPids) {
@@ -235,20 +235,23 @@ async function waitForGatewayFixturePids(home) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     const pids = recordedGatewayFixturePids(home);
-    if (pids.length === 3 && pids.every(processIsRunning)) return pids;
+    if (pids.length === 2 && pids.every(processIsRunning)) return pids;
     await pause(25);
   }
   const pids = recordedGatewayFixturePids(home);
-  assert.equal(pids.length, 3, `fixture recorded ${pids.length} of its three gateway processes`);
+  assert.equal(pids.length, 2, `fixture recorded ${pids.length} of its two gateway processes (guardian, worker)`);
   assert.deepEqual(pids.filter(processIsRunning), pids, 'fixture recorded a gateway process that is no longer running');
   return pids;
 }
 
-function installNodeProxy(home) {
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
-  fs.mkdirSync(path.dirname(proxyBinary), { recursive: true });
-  fs.copyFileSync(process.execPath, proxyBinary);
-  fs.chmodSync(proxyBinary, 0o755);
+// A copy of node under the fixture home: a process run from it is found by the
+// reaper through its command line alone.
+function installFixtureNode(home) {
+  const binary = path.join(home, '.claude', 'model-gateway', 'bin', 'fixture-node');
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.copyFileSync(process.execPath, binary);
+  fs.chmodSync(binary, 0o755);
+  return binary;
 }
 
 function runGatewayCli(cliPath, command, environment, { arguments: commandArguments = [], cwd } = {}) {
@@ -410,7 +413,7 @@ function recordDescendants(parentPid, table) {
 function fixturePids(homes, seeded, table) {
   const pids = new Set(seeded.filter(Boolean));
   for (const home of homes) {
-    for (const name of ['guardian', 'shim', 'proxy']) {
+    for (const name of ['guardian', 'shim']) {
       try {
         const pid = Number(fs.readFileSync(path.join(home, '.claude', 'model-gateway', name + '.pid'), 'utf8').trim());
         if (pid) pids.add(pid);
@@ -709,7 +712,7 @@ function setOuterGatewayEnvironment(t, home, endpointPort) {
     CODEX_HOME: codexHome,
     CODEX_GATEWAY_PORT: String(endpointPort),
     CODEX_GATEWAY_WORKER_PORT: String(endpointPort),
-    CODEX_GATEWAY_PROXY_PORT: String(endpointPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${endpointPort}/backend-api/codex/responses`,
     CODEX_GATEWAY_SOCKET_PATH: socketPath,
   };
   for (const [key, value] of Object.entries(values)) {
@@ -772,7 +775,8 @@ test('cache ownership resolves physical install roots before accepting sibling v
   assert.equal(installBelongsToThisPlugin(foreignMarketplace, currentSibling), false);
 });
 
-test('proxy command identity resolves the physical executable path', (t) => {
+// SQ-493: retiring a pre-SQ-493 proxy matches it by this tree's binary path.
+test('legacy proxy command identity resolves the physical executable path', (t) => {
   const home = trackFixtureHome(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-proxy-command-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const proxyBinary = path.join(home, 'bin', 'claude-code-proxy');
@@ -802,16 +806,10 @@ test('gateway fixture processes isolate outer body, socket, and Codex state', as
   assert.notEqual(isolatedEnvironment.CODEX_GATEWAY_PORT, String(defaultPort));
   assert.notEqual(isolatedEnvironment.CODEX_GATEWAY_SOCKET_PATH, process.env.CODEX_GATEWAY_SOCKET_PATH);
 
-  const proxy = http.createServer((proxyRequest, proxyResponse) => {
-    if (proxyRequest.url === '/v1/models') return proxyResponse.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    proxyRequest.resume();
-    proxyRequest.once('end', () => proxyResponse.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] })));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codex = await startCodexStub(t);
 
   const started = await startGateway(t, 'serve-shim', {
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
     CODEX_GATEWAY_REQUEST_LOG: '0',
   });
   assert.equal(await request(started.port, codexMessage()), 200);
@@ -825,7 +823,7 @@ test('gateway fixture processes isolate outer body, socket, and Codex state', as
   await stopSpawnedProcess(started.child);
 
   const negativeControl = await startGateway(t, 'serve-shim', {
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: codex.url,
     CODEX_GATEWAY_REQUEST_LOG: '0',
   }, { isolatedOverrides: { MODEL_GATEWAY_REQUEST_BODY_DIR: outer.bodyDirectory } });
   assert.equal(await request(negativeControl.port, codexMessage()), 200);
@@ -882,12 +880,8 @@ test('gateway fixture processes get an owner-probe budget that survives host loa
 test('isolated ensure preserves a foreign serve-shim process and cleans its own supervisor', async (t) => {
   const home = trackFixtureHome(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-ensure-isolation-')));
   const foreignScript = path.join(home, 'foreign-install', 'model-gateway', 'bin', 'model-gateway.js');
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
   fs.mkdirSync(path.dirname(foreignScript), { recursive: true });
-  fs.mkdirSync(path.dirname(proxyBinary), { recursive: true });
   fs.writeFileSync(foreignScript, "process.stdout.write('ready\\n'); setInterval(() => {}, 1000);\n");
-  fs.copyFileSync(process.execPath, proxyBinary);
-  fs.chmodSync(proxyBinary, 0o755);
   const foreign = spawn(process.execPath, [foreignScript, 'serve-shim'], { stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(async () => {
     await stopSpawnedProcess(foreign);
@@ -901,7 +895,6 @@ test('isolated ensure preserves a foreign serve-shim process and cleans its own 
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: '0',
       CODEX_GATEWAY_WORKER_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '0',
     },
   });
 
@@ -911,41 +904,21 @@ test('isolated ensure preserves a foreign serve-shim process and cleans its own 
   assert.equal(processIsRunning(guardianPid), false, 'sync fixture cleanup stopped its supervisor');
 });
 
-test('sibling ensure retires dead records without deleting replacement worker and proxy records', async (t) => {
+test('sibling ensure retires dead records without deleting the replacement worker record', async (t) => {
   // realpath the fixture home: the replacement worker's recorded command comes
   // from the ensure process's canonicalized __filename, so on macOS a /var/...
   // tmpdir home would never match the /private/var/... it logs.
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-sibling-record-replacement-'))));
   const { olderCli, newerCli } = installCachedGatewayCliVersions(home);
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
-  installNodeProxy(home);
-  fs.writeFileSync(path.join(home, 'serve'), "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n");
   // CODEX_GATEWAY_PORT starts at '0' (the environment default) so the older shim
   // picks its own free port with no reservation gap; the port it actually bound
   // is read back below and only then pinned into `environment` so the sibling
-  // `ensure` targets the exact same listener. PROXY_PORT stays at '0' throughout:
-  // this test only cares that a proxy process gets spawned and its pid record
-  // survives replacement, never that its port is dereferenced.
+  // `ensure` targets the exact same listener.
   const environment = gatewayTestEnvironment(null, { HOME: home, USERPROFILE: home }, {
     CODEX_GATEWAY_WORKER_PORT: '0',
     // Use the production ownership budget: this tests confirmed replacement,
     // not timeout refusal. A 100ms lsof deadline can expire before finding the
     // PID on macOS; dedicated ownership tests cover that conservative refusal.
-    //
-    // SQ-61: park the supervisor's periodic proxy recovery so the only writers
-    // of proxy.pid during this test are the one initial proxy start per
-    // supervisor and the sentinel this test plants. CODEX_GATEWAY_PROXY_PORT is
-    // '0' here (the fixture default), so `proxyModelsAnswering(0)` can never
-    // answer and every recovery tick "recovers" a proxy that was never sick:
-    // it spawns a fresh proxy, leaks the previous one, and rewrites proxy.pid
-    // with a live PID. The older sibling's tick lands ~3.6s after the sentinel
-    // is planted, which on a loaded macOS box beats the `ensure` process to the
-    // record and makes it retire a real PID instead of the sentinel
-    // (`pid record proxy retired because PID <real> is gone`). CI's faster
-    // `ensure` usually wins that race, which is why this only ever went red
-    // locally. Each supervisor still starts exactly one proxy, because
-    // runShim() calls monitorProxy() once inline before arming the interval.
-    CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS: '3600000',
   });
   const olderShim = spawn(process.execPath, [olderCli, 'serve-shim'], { cwd: home, env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
   let ensuring = null;
@@ -970,14 +943,11 @@ test('sibling ensure retires dead records without deleting replacement worker an
 
   const state = path.join(home, '.claude', 'model-gateway');
   await waitForPidRecord(path.join(state, 'shim.pid'));
-  await waitForPidRecord(path.join(state, 'proxy.pid'));
   const retiredGuardianPid = 987654321;
   const retiredWorkerPid = 987654320;
-  const retiredProxyPid = 987654319;
-  for (const pid of [retiredGuardianPid, retiredWorkerPid, retiredProxyPid]) assert.equal(processIsRunning(pid), false, `fixture pid ${pid} is unavailable`);
+  for (const pid of [retiredGuardianPid, retiredWorkerPid]) assert.equal(processIsRunning(pid), false, `fixture pid ${pid} is unavailable`);
   fs.writeFileSync(path.join(state, 'guardian.pid'), String(retiredGuardianPid));
   fs.writeFileSync(path.join(state, 'shim.pid'), String(retiredWorkerPid));
-  fs.writeFileSync(path.join(state, 'proxy.pid'), String(retiredProxyPid));
   ensuring = spawn(process.execPath, [newerCli, 'ensure', '--quiet'], { cwd: home, env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
   let ensureStdout = '';
   let ensureStderr = '';
@@ -990,41 +960,34 @@ test('sibling ensure retires dead records without deleting replacement worker an
   replacementGuardianPid = await waitForReplacementPidRecord(path.join(state, 'guardian.pid'), retiredGuardianPid)
     .catch((error) => { throw new Error(`${error.message}\nensure stdout: ${ensureStdout}\nensure stderr: ${ensureStderr}`); });
   const replacementWorkerPid = await waitForReplacementPidRecord(path.join(state, 'shim.pid'), retiredWorkerPid);
-  const replacementProxyPid = await waitForReplacementPidRecord(path.join(state, 'proxy.pid'), retiredProxyPid);
   await waitForPidRecordDetails(path.join(state, 'shim.pid.json'), replacementWorkerPid);
-  await waitForPidRecordDetails(path.join(state, 'proxy.pid.json'), replacementProxyPid);
   fs.writeFileSync(path.join(state, 'shim.pid.json'), JSON.stringify({ pid: replacementWorkerPid, command: 'replaced worker' }));
   if (ensuring.exitCode == null) ensuring.kill();
   const ensured = await ensuredResult;
   assert.equal(processIsRunning(olderShim.pid), false, 'ensure stopped the previous sibling supervisor');
   assert.equal(processIsRunning(replacementWorkerPid), true, 'ensure launched the replacement worker');
-  assert.equal(processIsRunning(replacementProxyPid), true, 'ensure launched the replacement proxy');
 
   const doctor = await runGatewayCli(newerCli, 'doctor', environment, { cwd: home });
   const updaterOutput = `${ensured.stderr}${doctor.stderr}`;
   const legacyUpdaterLogLines = [
     `model-gateway: stale pid file guardian: PID ${retiredGuardianPid} is now not a gateway process`,
     `model-gateway: stale pid file shim: PID ${retiredWorkerPid} is now not a gateway process`,
-    `model-gateway: stale pid file proxy: PID ${retiredProxyPid} is now not a gateway process`,
     `model-gateway: stale pid file shim: PID ${replacementWorkerPid} is now ${process.execPath} ${newerCli} serve-worker`,
-    `model-gateway: stale pid file proxy: PID ${replacementProxyPid} is now ${proxyBinary} serve --no-monitor`,
   ];
   const expectedPidRecordLines = [
     `model-gateway: pid record guardian retired because PID ${retiredGuardianPid} is gone`,
     `model-gateway: pid record shim retired because PID ${retiredWorkerPid} is gone`,
-    `model-gateway: pid record proxy retired because PID ${retiredProxyPid} is gone`,
     `model-gateway: pid record shim rewritten for replaced PID ${replacementWorkerPid}: ${process.execPath} ${newerCli} serve-worker`,
   ];
   const pidRecordLines = updaterOutput.split(/\r?\n/).filter((line) => line.startsWith('model-gateway: pid record'));
   const stalePidFileLines = updaterOutput.split(/\r?\n/).filter((line) => line.startsWith('model-gateway: stale pid file'));
 
   assert.deepEqual(pidRecordLines, expectedPidRecordLines);
-  assert.deepEqual(stalePidFileLines, [], `live replacement records must not produce:\n${legacyUpdaterLogLines.slice(3).join('\n')}`);
+  assert.deepEqual(stalePidFileLines, [], `live replacement records must not produce:\n${legacyUpdaterLogLines.slice(2).join('\n')}`);
   assert.equal(Number(fs.readFileSync(path.join(state, 'shim.pid'), 'utf8')), replacementWorkerPid, 'doctor retained the replacement worker record');
-  assert.equal(Number(fs.readFileSync(path.join(state, 'proxy.pid'), 'utf8')), replacementProxyPid, 'doctor retained the replacement proxy record');
   const stopped = await runGatewayCli(newerCli, 'stop', environment, { cwd: home });
   assert.equal(stopped.status, 0, stopped.stderr);
-  await waitForProcessesToExit([replacementGuardianPid, replacementWorkerPid, replacementProxyPid], 5000);
+  await waitForProcessesToExit([replacementGuardianPid, replacementWorkerPid], 5000);
 });
 
 // SQ-235 (2026-09-29 21:03:31Z): the SessionStart hook running `ensure` hit its
@@ -1112,20 +1075,14 @@ test('a supervisor launched from the SessionStart hook survives the hook timeout
 // mutated lifecycle state — one of them tore down a supervisor that had been
 // healthy for 16 hours. There was no lock, mutex, or pidfile serializing `ensure`
 // invocations. This spins up two REAL `ensure` processes (not two calls on one
-// in-process object — see gateway-drain.test.js's "concurrent supervisor checks
-// share one proxy recovery attempt", which only covers the latter) against a
+// in-process object) against a
 // shared, cold-start home and asserts that only one of them ever decides recovery
 // is needed: exactly one `ensure-recovery-started` lifecycle record, one guardian.
 test('two concurrent ensure OS processes never both decide the gateway needs recovery', async (t) => {
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-concurrent-ensure-'))));
-  installNodeProxy(home);
-  fs.writeFileSync(
-    path.join(home, 'serve'),
-    "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n",
-  );
   // Only the ensure that wins the SQ-23 lock actually calls startAll() and binds
   // anything; the loser never touches a socket. So there is no cross-process
-  // port to pre-arrange here, and the environment default of '0' for all three
+  // port to pre-arrange here, and the environment default of '0' for the
   // gateway ports is safe -- the shared home's ensure.lock file is the resource
   // both processes actually race over, not the port number.
   const environment = gatewayTestEnvironment(null, { HOME: home, USERPROFILE: home }, {
@@ -1170,11 +1127,11 @@ test('two concurrent ensure OS processes never both decide the gateway needs rec
 // Both ports are held open together so they differ, then released for the
 // gateway to bind. The gap is milliseconds, and these come from the OS
 // ephemeral range, which the 20000-27999 derived pairs never enter.
-async function unusedPortPair() {
-  const servers = [http.createServer(), http.createServer()];
-  const ports = await Promise.all(servers.map(listen));
-  await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
-  return ports;
+async function unusedPort() {
+  const server = http.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
 }
 
 function healthzStatus(port) {
@@ -1199,24 +1156,17 @@ function recordedPid(state, name) {
 // replaced on B's port. B must leave A's healthy gateway running and say why.
 test('an ensure that derives a different port leaves the healthy gateway recorded in its state dir running', async (t) => {
   const root = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-port-owner-'))));
-  installNodeProxy(root);
-  fs.writeFileSync(
-    path.join(root, 'serve'),
-    "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n",
-  );
   const homeB = path.join(root, 'home-b');
   fs.mkdirSync(homeB);
-  const [shimPort, proxyPort] = await unusedPortPair();
-  // Caller A pins a free pair. Caller B shares A's CLAUDE_CONFIG_DIR
+  const shimPort = await unusedPort();
+  // Caller A pins a free port. Caller B shares A's CLAUDE_CONFIG_DIR
   // (<root>/.claude) under a HOME with no .claude, and pins nothing, so it
-  // derives this config dir's hash pair instead.
+  // derives this config dir's hashed port instead.
   const environmentA = gatewayTestEnvironment(null, { HOME: root, USERPROFILE: root }, {
     CODEX_GATEWAY_PORT: String(shimPort),
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
   });
   const environmentB = gatewayTestEnvironment(null, { HOME: root, USERPROFILE: root }, { HOME: homeB, USERPROFILE: homeB });
   delete environmentB.CODEX_GATEWAY_PORT;
-  delete environmentB.CODEX_GATEWAY_PROXY_PORT;
   assert.equal(environmentA.CLAUDE_CONFIG_DIR, environmentB.CLAUDE_CONFIG_DIR, 'both callers share one config dir');
   let fixturePids = [];
   t.after(async () => {
@@ -1228,7 +1178,7 @@ test('an ensure that derives a different port leaves the healthy gateway recorde
   assert.equal(first.status, 0, `caller A ensure: ${first.stderr}`);
   const state = path.join(root, '.claude', 'model-gateway');
   fixturePids = await waitForGatewayFixturePids(root);
-  const before = Object.fromEntries(['guardian', 'shim', 'proxy'].map((name) => [name, recordedPid(state, name)]));
+  const before = Object.fromEntries(['guardian', 'shim'].map((name) => [name, recordedPid(state, name)]));
   assert.equal(await healthzStatus(shimPort), 200, 'caller A gateway is healthy before caller B runs');
 
   const second = await runGatewayCli(CLI, 'ensure', environmentB, { cwd: root, arguments: ['--quiet'] });
@@ -1242,9 +1192,9 @@ test('an ensure that derives a different port leaves the healthy gateway recorde
   assert.equal(await healthzStatus(shimPort), 200, "caller A's /healthz still answers 200 after caller B's ensure");
   const guardianRecord = JSON.parse(fs.readFileSync(path.join(state, 'guardian.pid.json'), 'utf8'));
   assert.equal(guardianRecord.shimPort, shimPort, 'the guardian record names the shim port it serves on');
-  assert.equal(guardianRecord.proxyPort, proxyPort, 'the guardian record names the proxy port it serves on');
+  assert.equal(Object.hasOwn(guardianRecord, 'proxyPort'), false, 'records name no proxy port (SQ-493)');
   assert.match(second.stderr, /port mismatch/, `caller B warns about the mismatch: ${second.stderr}`);
-  assert.ok(second.stderr.includes(`:${shimPort}/${proxyPort}`), `the warning names the recorded ports: ${second.stderr}`);
+  assert.ok(second.stderr.includes(`on :${shimPort},`), `the warning names the recorded port: ${second.stderr}`);
   assert.ok(second.stderr.includes(`HOME=${homeB}`), `the warning names the caller's HOME: ${second.stderr}`);
   assert.ok(second.stderr.includes('CODEX_GATEWAY_PORT='), `the warning names the fix: ${second.stderr}`);
 
@@ -1265,11 +1215,6 @@ test('an ensure that derives a different port leaves the healthy gateway recorde
 // reclaimed immediately, not held onto until the follower's wait timeout expires.
 test('ensure reclaims a stale lock left by a pid that is no longer running instead of deadlocking', async (t) => {
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-stale-ensure-lock-'))));
-  installNodeProxy(home);
-  fs.writeFileSync(
-    path.join(home, 'serve'),
-    "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n",
-  );
   const state = path.join(home, '.claude', 'model-gateway');
   fs.mkdirSync(state, { recursive: true });
   const deadPid = 987654318;
@@ -1323,11 +1268,6 @@ test('ensure reclaims a stale lock left by a pid that is no longer running inste
 // concurrency test above now covers under real racing load.
 test('ensure reclaims an old corrupt (unparseable) lock file instead of treating it as live', async (t) => {
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-corrupt-ensure-lock-'))));
-  installNodeProxy(home);
-  fs.writeFileSync(
-    path.join(home, 'serve'),
-    "require('node:http').createServer((request, response) => request.url === '/v1/models' ? response.end(JSON.stringify({ data: [] })) : response.end('{}')).listen(process.env.PORT, '127.0.0.1'); setInterval(() => {}, 1000);\n",
-  );
   const state = path.join(home, '.claude', 'model-gateway');
   fs.mkdirSync(state, { recursive: true });
   const lockPath = path.join(state, 'ensure.lock');
@@ -1519,7 +1459,6 @@ test('foreign configured-port supervisor is preserved and reported', async (t) =
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: String(port),
       CODEX_GATEWAY_WORKER_PORT: String(port),
-      CODEX_GATEWAY_PROXY_PORT: '0',
     },
   };
   const ensured = spawnGatewayProcessSync(process.execPath, [CLI, 'ensure', '--quiet'], testOptions);
@@ -1554,113 +1493,12 @@ test('cache-junction gateway process is preserved as a foreign port owner', asyn
   const environment = gatewayTestEnvironment(null, { HOME: home, USERPROFILE: home }, {
     CODEX_GATEWAY_PORT: String(port),
     CODEX_GATEWAY_WORKER_PORT: String(port),
-    CODEX_GATEWAY_PROXY_PORT: '0',
   });
   const stopped = await runGatewayCli(newerCli, 'stop', environment);
 
   assert.equal(stopped.status, 1, stopped.stderr);
   assert.match(stopped.stdout, /belongs to a different install root/);
   assert.equal(processIsRunning(foreign.pid), true, 'cache-junction foreign supervisor survived stop');
-});
-
-test('proxy recovery preserves a foreign configured-port proxy owner', async (t) => {
-  const home = trackFixtureHome(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-foreign-proxy-')));
-  const foreignScript = path.join(home, 'foreign-install', 'model-gateway', 'bin', 'model-gateway.js');
-  fs.mkdirSync(path.dirname(foreignScript), { recursive: true });
-  fs.writeFileSync(foreignScript, `const http = require('node:http'); const server = http.createServer((request, response) => { process.stdout.write('models\\n'); response.writeHead(503); response.end('unhealthy'); }); server.listen(0, '127.0.0.1', () => process.stdout.write('ready:' + server.address().port + '\\n'));`);
-  const foreign = spawn(process.execPath, [foreignScript], { stdio: ['ignore', 'pipe', 'ignore'] });
-  t.after(async () => {
-    await stopSpawnedProcess(foreign);
-  });
-  const port = await waitForReadyPort(foreign);
-  const proxyProbe = waitForOutput(foreign, 'models\n');
-  installNodeProxy(home);
-
-  const supervisor = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
-    env: {
-      HOME: home,
-      USERPROFILE: home,
-      CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_WORKER_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(port),
-      CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS: '20',
-    },
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
-  t.after(async () => {
-    await stopSpawnedProcess(supervisor);
-  });
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  t.after(() => assert.equal(
-    fs.existsSync(home),
-    false,
-    'fixture teardown removes the home after the supervisor and worker exit',
-  ));
-  await waitForReady(supervisor);
-  await proxyProbe;
-  await pause(2000);
-
-  assert.equal(processIsRunning(supervisor.pid), true, 'this install supervisor stays running after the conflict');
-  assert.equal(processIsRunning(foreign.pid), true, 'foreign configured-port proxy survives recovery');
-});
-
-test('proxy recovery replaces a shared proxy binary descended from its supervisor', async () => {
-  const proxyPid = 903;
-  let modelsAvailable = false;
-  const stopped = [];
-  const sharedProxyBinary = path.join(os.tmpdir(), 'model-gateway-shared-proxy');
-  const processes = new Map([
-    [proxyPid, { command: `${sharedProxyBinary} serve --no-monitor`, parentPid: process.pid, pid: proxyPid }],
-  ]);
-  const recovery = createProxyRecovery({
-    proxyBinary: sharedProxyBinary,
-    probe: async () => modelsAvailable,
-    listening: async () => true,
-    owner: async () => proxyPid,
-    inspectProcess: async (pid) => processes.get(pid) || null,
-    processTable: async () => processes,
-    stop: async (pid) => stopped.push(pid),
-    waitForRelease: async () => true,
-    start: async () => { modelsAvailable = true; },
-    binaryExists: () => true,
-    now: () => 0,
-    report: () => {},
-    probeFailureThreshold: 1,
-  });
-
-  assert.equal((await recovery.recover()).state, 'recovered');
-  assert.deepEqual(stopped, [proxyPid]);
-});
-
-test('proxy recovery preserves a foreign install proxy using the shared binary', async () => {
-  const proxyPid = 903;
-  const foreignSupervisorPid = 902;
-  const sharedProxyBinary = path.join(os.tmpdir(), 'model-gateway-shared-proxy');
-  const foreignInstallScript = path.join(os.tmpdir(), 'foreign-install', 'model-gateway', 'bin', 'model-gateway.js');
-  const processes = new Map([
-    [proxyPid, { command: `${sharedProxyBinary} serve --no-monitor`, parentPid: foreignSupervisorPid, pid: proxyPid }],
-    [foreignSupervisorPid, { command: `${process.execPath} ${foreignInstallScript} serve-shim`, parentPid: null, pid: foreignSupervisorPid }],
-  ]);
-  let stopped = false;
-  let started = false;
-  const recovery = createProxyRecovery({
-    proxyBinary: sharedProxyBinary,
-    probe: async () => false,
-    listening: async () => true,
-    owner: async () => proxyPid,
-    inspectProcess: async (pid) => processes.get(pid) || null,
-    processTable: async () => processes,
-    stop: async () => { stopped = true; },
-    start: async () => { started = true; },
-    binaryExists: () => true,
-    now: () => 0,
-    report: () => {},
-    probeFailureThreshold: 1,
-  });
-
-  assert.equal((await recovery.recover()).state, 'foreign-port-owner');
-  assert.equal(stopped, false, 'recovery leaves a foreign shared-binary proxy running');
-  assert.equal(started, false, 'recovery does not replace a foreign shared-binary proxy');
 });
 
 test('ensure and stop discard a stale guardian PID without killing its reused process', async (t) => {
@@ -1675,7 +1513,6 @@ test('ensure and stop discard a stale guardian PID without killing its reused pr
     fs.rmSync(ensureHome, { recursive: true, force: true });
     fs.rmSync(stopHome, { recursive: true, force: true });
   });
-  installNodeProxy(ensureHome);
   for (const [home, sleeper] of [[ensureHome, ensureSleeper], [stopHome, stopSleeper]]) {
     const state = path.join(home, '.claude', 'model-gateway');
     fs.mkdirSync(state, { recursive: true });
@@ -1688,7 +1525,6 @@ test('ensure and stop discard a stale guardian PID without killing its reused pr
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: '0',
       CODEX_GATEWAY_WORKER_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: '0',
     },
   });
   const stopped = spawnGatewayProcessSync(process.execPath, [CLI, 'stop'], {
@@ -1737,26 +1573,13 @@ test('setup restart path refuses a foreign shim before it can restart its worker
 });
 
 
-test('supervisor health remains responsive while a timed-out ownership probe defers recovery', async (t) => {
+// The supervisor's ownership probes (lsof/netstat/ps) run as async children, so
+// a probe that hangs until its deadline never holds up the supervisor's /healthz.
+test('supervisor health remains responsive while an ownership probe runs to its timeout', async (t) => {
   const supervisor = http.createServer((request, response) => response.end(JSON.stringify({ ok: true })));
   const supervisorPort = await listen(supervisor);
   t.after(() => supervisor.close());
-  const lifecycle = [];
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => false,
-    listening: async () => true,
-    owner: async () => {
-      const probe = await commandResultAsync(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { timeout: 20 });
-      return probe.timedOut ? undefined : null;
-    },
-    binaryExists: () => true,
-    recordLifecycle: (event, details) => lifecycle.push({ event, details }),
-    now: () => Date.now(),
-    report: () => {},
-    probeFailureThreshold: 1,
-  });
-  const recoveryAttempt = recovery.recover();
+  const probeAttempt = commandResultAsync(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { timeout: 200 });
   const startedAt = Date.now();
   const health = await new Promise((resolve, reject) => {
     http.get(`http://127.0.0.1:${supervisorPort}/healthz`, (response) => {
@@ -1764,36 +1587,24 @@ test('supervisor health remains responsive while a timed-out ownership probe def
       response.once('end', () => resolve({ status: response.statusCode, elapsedMs: Date.now() - startedAt }));
     }).once('error', reject);
   });
-  const outcome = await recoveryAttempt;
+  const probe = await probeAttempt;
 
   assert.equal(health.status, 200);
   assert.ok(health.elapsedMs < 500, `health waited ${health.elapsedMs}ms for the ownership probe`);
-  assert.equal(outcome.state, 'owner-unknown');
-  assert.equal(lifecycle.at(-1)?.details.outcome, 'owner-unknown');
+  assert.equal(probe.timedOut, true, 'the probe ran to its deadline while health answered');
 });
 
 test('supervisor shutdown reaps a timed probe child before fixture cleanup', async (t) => {
   const home = trackFixtureHome(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-probe-child-')));
   const supervisionPath = path.join(__dirname, '..', 'lib', 'process-supervision.js');
   const supervisorScript = `
-    const { commandResultAsync, createProbeChildRegistry, createProxyRecovery } = require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'process-supervision.js'))});
+    const { commandResultAsync, createProbeChildRegistry } = require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'process-supervision.js'))});
+    // The supervisor tracks its ownership probes in this registry and stops it on shutdown.
     const probeChildren = createProbeChildRegistry();
-    const recovery = createProxyRecovery({
-      probeChildren,
-      probe: async () => false,
-      listening: async () => true,
-      owner: async () => {
-        await commandResultAsync(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { timeout: 10000, probeChildren });
-        return undefined;
-      },
-      binaryExists: () => true,
-      report: () => {},
-      probeFailureThreshold: 1,
-    });
-    async function stop() { await recovery.stop(); process.exit(0); }
+    async function stop() { await probeChildren.stop(); process.exit(0); }
     process.once('SIGTERM', stop);
     process.once('message', stop);
-    void recovery.recover();
+    void commandResultAsync(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { timeout: 10000, probeChildren });
     process.stdout.write('ready\\n');
     setInterval(() => {}, 1000);
   `;
@@ -1840,35 +1651,34 @@ async function waitUntil(condition, message, timeout = 20000) {
 
 test('fixture teardown reaps every process spawned into a fixture home', async (t) => {
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-teardown-reaping-'))));
-  installNodeProxy(home);
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
+  const fixtureBinary = installFixtureNode(home);
 
   // Discovered by command line only: the pid is never handed to the reaper,
   // which is the case that matters for a supervisor's own children.
-  const unrecordedProxy = spawnIdleProcess(proxyBinary, home);
+  const unrecorded = spawnIdleProcess(fixtureBinary, home);
   // Discovered through the pid record only: its command names nothing under the
-  // fixture home, exactly like a real proxy binary resolved outside it.
+  // fixture home, exactly like a worker run by a node outside it.
   const recordedOnly = spawnIdleProcess(process.execPath, os.tmpdir());
-  fs.writeFileSync(path.join(home, '.claude', 'model-gateway', 'proxy.pid'), String(recordedOnly.pid));
+  fs.writeFileSync(path.join(home, '.claude', 'model-gateway', 'shim.pid'), String(recordedOnly.pid));
   // Neither recorded nor named by the fixture: the reaper must leave it alone.
   // A sweep that killed this would be free to kill the real gateway shim.
   const bystander = spawnIdleProcess(process.execPath, os.tmpdir());
   t.after(() => {
-    for (const child of [unrecordedProxy, recordedOnly, bystander]) {
+    for (const child of [unrecorded, recordedOnly, bystander]) {
       if (processIsRunning(child.pid)) { try { process.kill(child.pid, 'SIGKILL'); } catch {} }
     }
   });
   await waitUntil(
-    () => [unrecordedProxy, recordedOnly, bystander].every((child) => processIsRunning(child.pid)),
+    () => [unrecorded, recordedOnly, bystander].every((child) => processIsRunning(child.pid)),
     'fixture stand-in processes did not start',
   );
 
   const { reaped, survivors } = await reapFixtureHome(home);
 
   assert.deepEqual(survivors, [], 'teardown left a spawned fixture process running');
-  assert.equal(processIsRunning(unrecordedProxy.pid), false, 'teardown missed a process it could only find by command line');
+  assert.equal(processIsRunning(unrecorded.pid), false, 'teardown missed a process it could only find by command line');
   assert.equal(processIsRunning(recordedOnly.pid), false, 'teardown missed a process it could only find by pid record');
-  assert.ok(reaped.includes(unrecordedProxy.pid), `reaped pids ${reaped} omit the command-matched fixture process`);
+  assert.ok(reaped.includes(unrecorded.pid), `reaped pids ${reaped} omit the command-matched fixture process`);
   assert.ok(reaped.includes(recordedOnly.pid), `reaped pids ${reaped} omit the recorded fixture process`);
   assert.equal(processIsRunning(bystander.pid), true, 'teardown killed a process outside the fixture home');
   assert.ok(reaped.every((pid) => pid !== bystander.pid), 'teardown signalled a process outside the fixture home');
@@ -1877,15 +1687,14 @@ test('fixture teardown reaps every process spawned into a fixture home', async (
 
 test('the detached reaper reaps fixture processes when the harness dies before teardown', async (t) => {
   const home = trackFixtureHome(fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-abort-reaping-'))));
-  installNodeProxy(home);
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
+  const fixtureBinary = installFixtureNode(home);
   const registryPath = path.join(os.tmpdir(), `${FIXTURE_PREFIX}fixture-reaper-abort-${process.pid}-${Date.now()}.json`);
 
   // Stands in for this test file's own process: SIGKILLed below, the way the
   // runner's watchdog kills a test file, so no exit or signal handler of its
   // own ever runs.
   const harness = spawnIdleProcess(process.execPath, os.tmpdir());
-  const orphan = spawnIdleProcess(proxyBinary, home);
+  const orphan = spawnIdleProcess(fixtureBinary, home);
   const bystander = spawnIdleProcess(process.execPath, os.tmpdir());
   fs.writeFileSync(registryPath, JSON.stringify({ homes: [home], parentPid: harness.pid, pids: [] }));
   const reaper = spawnDetachedFixtureReaper(registryPath);

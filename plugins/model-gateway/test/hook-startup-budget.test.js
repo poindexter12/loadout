@@ -6,12 +6,11 @@ const test = require('node:test');
 
 const gateway = require(path.join(__dirname, '..', 'bin', 'model-gateway.js'));
 
-test('quiet ensure stops waiting inside its hook budget when the proxy never answers', async () => {
+test('quiet ensure stops waiting inside its hook budget when the shim never answers', async () => {
   let now = 0;
   const timeout = gateway.startupWaitMsFor(true);
   const result = await gateway.waitForStartupReadiness({
     timeout,
-    proxyAnswers: async () => false,
     shimReady: async () => false,
     shimFailureExists: () => false,
     now: () => now,
@@ -19,10 +18,9 @@ test('quiet ensure stops waiting inside its hook budget when the proxy never ans
   });
 
   assert.equal(timeout, 12000);
-  // SQ-63 added probeReason so a startup timeout can say WHY /v1/models never
-  // answered. A probe injected as a bare boolean has no reason to report, so it
-  // stays null here — the exact shape is still asserted, not loosened.
-  assert.deepEqual(result, { ok: false, timedOut: true, probeReason: null });
+  // SQ-493: the probeReason SQ-63 added was the claude-code-proxy /v1/models
+  // probe's; with the proxy gone a timeout is only the shim not answering.
+  assert.deepEqual(result, { ok: false, timedOut: true });
   assert.equal(now, timeout);
 });
 
@@ -49,12 +47,9 @@ test('quiet ensure bounds its lock and startup waits by what is left of the Sess
   assert.ok(lockWait + worstCaseAfterLock < ensureHook.timeout * 1000, `lock ${lockWait}ms + recovery ${worstCaseAfterLock}ms must finish inside the hook timeout`);
 });
 
-test('a current wired shim lets login leave its listener alone', () => {
-  const currentHealth = { proxyRecovery: true, supervisorVersion: gateway.PLUGIN_VERSION };
-
-  assert.match(gateway.loginSuccessMessage({ wired: true, health: currentHealth }), /next request/);
-  assert.doesNotMatch(gateway.loginSuccessMessage({ wired: true, health: currentHealth }), /setup/);
-  assert.match(gateway.loginSuccessMessage({ wired: false, health: currentHealth }), /setup/);
+// SQ-493: `login` signed claude-code-proxy in; it is gone with the proxy.
+test('the proxy login command and its success message are gone', () => {
+  assert.equal(gateway.loginSuccessMessage, undefined);
 });
 
 // ---------------------------------------------------------------------------
@@ -218,7 +213,10 @@ test('the detached child writes the registry breadcrumb and records ensure\'s se
   const record = JSON.parse(fs.readFileSync(hook.contextPath(state, project), 'utf8'));
   assert.equal(record.schemaVersion, hook.CONTEXT_SCHEMA_VERSION);
   assert.equal(record.project, fs.realpathSync(project));
-  assert.match(record.output.hookSpecificOutput.additionalContext, /installed but not set up\. Offer to run its setup/);
+  // What ensure reported for this never-set-up tree. Since the direct Codex
+  // backend (US-9) there is no proxy binary marking a tree "set up", so ensure
+  // starts the shim and reports that; the record is what matters here.
+  assert.match(record.output.hookSpecificOutput.additionalContext, /model-gateway/);
 
   // The next SessionStart in this project replays exactly that.
   const replayed = hook.sessionStartOutput({ state, projectDir: project });

@@ -18,7 +18,6 @@ process.env.USERPROFILE = isolatedHome;
 process.env.CLAUDE_CONFIG_DIR = path.join(isolatedHome, '.claude');
 process.env.CODEX_GATEWAY_PORT = '0';
 process.env.CODEX_GATEWAY_WORKER_PORT = '0';
-process.env.CODEX_GATEWAY_PROXY_PORT = '0';
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -27,11 +26,11 @@ const gateway = require('../lib/commands.js');
 test.after(() => { fs.rmSync(isolatedHome, { recursive: true, force: true }); });
 
 function healthyRecord() {
-  return { proxyRecovery: true, supervisorVersion: gateway.PLUGIN_VERSION };
+  return { supervised: true, supervisorVersion: gateway.PLUGIN_VERSION };
 }
 
-// SQ-23: commit e05f1947 gave the guardian recovery loop (createProxyRecovery)
-// three-consecutive-failure patience before it restarts the proxy, but startAll()
+// SQ-23: commit e05f1947 gave the guardian's (since removed, SQ-493) proxy
+// recovery loop three-consecutive-failure patience, but startAll()
 // never got the same treatment — a single bad /healthz probe went straight to
 // stopRunningSupervisor(), which is exactly how a supervisor healthy for 16 hours
 // got SIGTERM'd. This asserts the fix: two transient failures below the threshold
@@ -40,14 +39,12 @@ test('startAll tolerates transient shim-health probe failures below the threshol
   let healthCalls = 0;
   const result = await gateway.startAll({
     resolveOwner: async () => ({ state: 'same-install', pid: 4242, installRoot: 'fixture-install' }),
-    proxyExists: () => true,
     isPortBound: async () => true,
     probeShimHealth: async () => {
       healthCalls += 1;
       return healthCalls < 3 ? null : healthyRecord();
     },
     shimReady: async () => true,
-    proxyAnswers: async () => true,
     lifecycleOperation: 'ensure',
   });
 
@@ -67,11 +64,9 @@ test('startAll begins recovery once shim-health failures exceed the patience thr
   let healthCalls = 0;
   const result = await gateway.startAll({
     resolveOwner: async () => ({ state: 'same-install', pid: 4242, installRoot: 'fixture-install' }),
-    proxyExists: () => true,
     isPortBound: async () => true,
     probeShimHealth: async () => { healthCalls += 1; return null; },
     shimReady: async () => true,
-    proxyAnswers: async () => true,
     stopSupervisor: async () => ({ ok: true, pid: 4242 }),
     scheduleRecovery: () => { throw new Error('a confirmed stop needs no recovery controller'); },
     controllerActive: async () => false,
@@ -90,7 +85,6 @@ test('startAll begins recovery once shim-health failures exceed the patience thr
 function boundButUnresponsive(overrides = {}) {
   return {
     resolveOwner: async () => ({ state: 'same-install', pid: 4242, installRoot: 'fixture-install' }),
-    proxyExists: () => true,
     isPortBound: async () => true,
     probeShimHealth: async () => null,
     shimReady: async () => { throw new Error('a handed-off recovery must not wait for readiness'); },
@@ -159,10 +153,8 @@ test('startAll launches a cold-start supervisor through the reparenting launcher
   let readyChecks = 0;
   const result = await gateway.startAll({
     resolveOwner: async () => ({ state: 'unowned', pid: null }),
-    proxyExists: () => true,
     isPortBound: async () => false,
     shimReady: async () => { readyChecks += 1; return readyChecks > 1; },
-    proxyAnswers: async () => true,
     launchSupervisor: (...launchArgs) => { launched.push(launchArgs); return 5151; },
     startupWaitMs: () => 1000,
   });
@@ -233,21 +225,22 @@ test('the recovery controller leaves an incumbent that never releases alone afte
 // wait window expired but which can observe the gateway now serving must report
 // ready, not failed.
 test('startAll reports ready when its own wait window times out but the gateway is confirmed serving', async () => {
-  let proxyAnswerCalls = 0;
+  let shimReadyCalls = 0;
+  let launched = 0;
   const result = await gateway.startAll({
     resolveOwner: async () => ({ state: 'same-install', pid: 4242, installRoot: 'fixture-install' }),
-    proxyExists: () => true,
     isPortBound: async () => false,
     probeShimHealth: async () => null,
-    shimReady: async () => true,
-    // False during the wait loop (forcing a timeout), true on the authoritative
-    // recheck performed after the loop gives up.
-    proxyAnswers: async () => { proxyAnswerCalls += 1; return proxyAnswerCalls > 1; },
+    // Up for the pre-launch check (nothing to start), down for the wait loop
+    // (forcing a timeout), up again on the authoritative recheck after it.
+    shimReady: async () => { shimReadyCalls += 1; return shimReadyCalls !== 2; },
+    launchSupervisor: () => { launched += 1; },
     startupWaitMs: 10,
     lifecycleOperation: 'ensure',
   });
 
-  assert.ok(proxyAnswerCalls > 1, 'the wait loop must have run at least once before timing out');
+  assert.ok(shimReadyCalls >= 3, 'the wait loop must have run at least once before timing out');
+  assert.equal(launched, 0);
   assert.equal(result.ok, true, 'a racer whose own wait timed out but can now observe the gateway serving must report ready');
   assert.equal(result.recoveredAfterOwnTimeout, true);
 });
@@ -258,11 +251,10 @@ test('startAll reports ready when its own wait window times out but the gateway 
 test('startAll still reports failure when the authoritative recheck also finds nothing serving', async () => {
   const result = await gateway.startAll({
     resolveOwner: async () => ({ state: 'same-install', pid: 4242, installRoot: 'fixture-install' }),
-    proxyExists: () => true,
     isPortBound: async () => false,
     probeShimHealth: async () => null,
-    shimReady: async () => true,
-    proxyAnswers: async () => false,
+    shimReady: async () => false,
+    launchSupervisor: () => {},
     startupWaitMs: 10,
     lifecycleOperation: 'ensure',
   });

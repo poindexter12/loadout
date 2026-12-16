@@ -30,7 +30,7 @@ const grokBackend = require('./grok-backend.js');
 const { codexBaseFromId } = require('./pins.js');
 const {
   CODEX_FAMILY_RE, DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
-  codexBackendMode, codexContextWindow, codexTierVariants, gatewayAdvertisedWindow, gatewayClientModelId,
+  codexContextWindow, codexTierVariants, gatewayAdvertisedWindow, gatewayClientModelId,
   registerCodexCacheWindows, resolveGatewayModelPolicy,
 } = require('./runtime.js');
 
@@ -48,7 +48,6 @@ function catalogReadiness(readiness) {
     state: readiness.state,
     message: readiness.message,
     checks: readiness.checks,
-    upstreamBlocked: readiness.upstreamBlocked,
   };
 }
 
@@ -195,9 +194,9 @@ function providerCatalogReadiness(provider, readiness) {
   return unavailableProviderReadiness(provider);
 }
 
-// ------------------------------------------------------------ direct Codex roster
+// ------------------------------------------------------------ Codex roster
 //
-// In direct mode (US-9) the Codex ids this tree advertises, on the shim's
+// The Codex ids (US-9) this tree advertises, on the shim's
 // /v1/models and so in catalog.json, are the models the tree's PINNED account
 // last fetched into its own models_cache.json: listed models in the server's
 // priority order, each followed by its tier variants (codexTierVariants: -fast
@@ -211,19 +210,15 @@ function providerCatalogReadiness(provider, readiness) {
 //
 // When the pin is missing or the login on disk is another account, the roster
 // is EMPTY and the readiness says why, with the CodexAccountError code as its
-// state. There is deliberately no fallback: not the proxy roster, not
-// models.json, not DEFAULT_MODELS. Rows from another source are rows this
-// tree's account did not vouch for.
-//
-// Proxy mode returns null: the caller keeps today's proxy-roster path.
+// state. There is deliberately no fallback: not models.json, not
+// DEFAULT_MODELS. Rows from another source are rows this tree's account did
+// not vouch for.
 function codexCatalogRoster({
-  mode = codexBackendMode(),
   statePath = STATE,
   homedir = os.homedir(),
   verifyAccount = verifyCodexAccount,
   readModels = codexModelsFromCache,
 } = {}) {
-  if (mode === 'proxy') return null;
   let account;
   let models;
   try {
@@ -233,7 +228,6 @@ function codexCatalogRoster({
     registerCodexCacheWindows([]);
     const known = error instanceof CodexAccountError && typeof error.code === 'string' && error.code;
     return {
-      mode,
       ids: [],
       models: [],
       readiness: {
@@ -249,7 +243,6 @@ function codexCatalogRoster({
   if (!listed.length) {
     const cachePath = path.join(account.codexHome, 'models_cache.json');
     return {
-      mode,
       ids: [],
       models: [],
       readiness: {
@@ -260,7 +253,6 @@ function codexCatalogRoster({
     };
   }
   return {
-    mode,
     ids: listed.flatMap((model) => [model.id, ...codexTierVariants(model.id)]),
     models: listed,
     readiness: {

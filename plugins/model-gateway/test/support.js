@@ -92,7 +92,7 @@ async function stopGatewayFixtureProcess(home) {
 }
 
 function stopRecordedGatewayProcesses(home, pids = []) {
-  for (const name of ['shim', 'guardian', 'proxy']) {
+  for (const name of ['shim', 'guardian']) {
     let pid;
     try { pid = Number(fs.readFileSync(gatewayPidFile(home, name), 'utf8').trim()) || null; } catch { pid = null; }
     if (!pid || pids.includes(pid)) continue;
@@ -250,7 +250,6 @@ function createGatewayTestEnvironment(overrides = {}, isolatedOverrides = {}) {
     no_proxy: '*',
     CODEX_GATEWAY_PORT: '0',
     CODEX_GATEWAY_WORKER_PORT: '0',
-    CODEX_GATEWAY_PROXY_PORT: '0',
     CODEX_GATEWAY_COMPAT_PORT: '0',
     CODEX_GATEWAY_SOCKET_PATH: testSocketPath(home),
     CODEX_GATEWAY_GROK_HOME: path.join(home, '.grok'),
@@ -271,15 +270,10 @@ function createGatewayTestEnvironment(overrides = {}, isolatedOverrides = {}) {
     // an idle host pays nothing. A test that exercises the timeout refusal
     // itself lowers this again through isolatedOverrides.
     CODEX_GATEWAY_PROBE_TIMEOUT_MS: FIXTURE_PROBE_TIMEOUT_MS,
-    // US-9: production defaults to the direct Codex backend, but the suites
-    // that spawn a shim against a stub claude-code-proxy (upstream errors,
-    // compaction, context window, usage, telemetry, dispatch, tool handling)
-    // exercise the proxy forward, so fixtures pin the proxy backend. Direct-mode
-    // routing has its own suite, test/codex-routing.test.js, which opts in with
-    // isolatedOverrides { CODEX_GATEWAY_CODEX_BACKEND: null } (null deletes a
-    // key, so the shim sees the production default: unset). SQ-493 removes this
-    // pin together with the proxy.
-    CODEX_GATEWAY_CODEX_BACKEND: 'proxy',
+    // SQ-493: Codex requests go only to the direct backend. A test that
+    // forwards one points this at startCodexStub's URL; the default is a
+    // closed port so nothing ever reaches chatgpt.com.
+    CODEX_GATEWAY_CODEX_ENDPOINT: 'http://127.0.0.1:9/backend-api/codex/responses',
   });
   for (const [key, value] of Object.entries(overrides)) {
     if (!isInheritedGatewayOverride(key, value)) environment[key] = value;
@@ -299,14 +293,14 @@ function gatewayTestEnvironment(t, overrides = {}, isolatedOverrides = {}) {
 }
 
 function spawnGatewayProcess(t, command, args, options = {}) {
-  // A shim or a bare worker is what forwards Codex requests (SQ-501 seeding).
+  // A shim or a bare worker is what forwards Codex requests (SQ-493 seeding).
   const servesRequests = (args || []).some((arg) => arg === 'serve-shim' || arg === 'serve-worker' || /\.runWorker\(\)/.test(String(arg)));
-  const { env: overrides, isolatedOverrides, proxyLogin = servesRequests, ...spawnOptions } = options;
+  const { env: overrides, isolatedOverrides, codexAccount = servesRequests, ...spawnOptions } = options;
   const existingTestEnvironment = gatewayTestEnvironments.get(overrides);
   const environment = existingTestEnvironment
     ? applyIsolatedOverrides({ ...overrides }, isolatedOverrides)
     : gatewayTestEnvironment(t, overrides, isolatedOverrides);
-  if (proxyLogin && environment.CODEX_GATEWAY_CODEX_BACKEND === 'proxy') seedProxyLogin(environment);
+  if (codexAccount) seedCodexAccount(environment);
   const child = spawn(command, args, { ...spawnOptions, env: environment });
   if (existingTestEnvironment?.ownsHome) gatewayFixtureProcesses.set(existingTestEnvironment.home, child);
   else {
@@ -327,46 +321,93 @@ function spawnGatewayProcessSync(command, args, options = {}) {
   }
 }
 
-// SQ-501: on CODEX_GATEWAY_CODEX_BACKEND=proxy the worker forwards a Codex
-// request only when this tree is pinned and claude-code-proxy's own login
-// (`codex auth status` -> `Account: <id>`) is that pinned account. The proxy
-// suites above exercise the forward itself, so a proxy-mode shim gets a pin
-// and a stand-in binary whose status names the pinned account. Both are
-// written only when absent: a test that writes its own pin or binary (or
-// tests the refusals, test/codex-routing.test.js, which passes
-// { proxyLogin: false }) keeps what it wrote. The
-// stand-in answers nothing else (exit 1, no output), as close to a missing
-// binary as the identity check allows.
-const FIXTURE_PROXY_ACCOUNT = { accountId: 'acct-fixture-proxy', email: 'fixture-proxy@example.test' };
+// SQ-493: a Codex request is forwarded only for a tree pinned to a Codex
+// login (codex-account.json naming a dedicated Codex home whose auth.json is
+// that account). Suites that forward Codex requests through a shim get one:
+// a fixture home with a far-future access token and the catalog fixture's
+// models_cache.json, so the shim advertises the cached Codex rows. Written
+// only when the pin is absent: a test that writes its own pin (or tests the
+// refusals, test/codex-routing.test.js, which passes { codexAccount: false })
+// keeps what it wrote.
+const FIXTURE_CODEX_ACCOUNT = { accountId: 'acct-fixture-codex', email: 'fixture-codex@example.test' };
+const CODEX_MODELS_CACHE = path.join(__dirname, 'fixtures', 'codex', 'catalog', 'models_cache.json');
 
-function seedProxyLogin(environment, account = FIXTURE_PROXY_ACCOUNT) {
-  const state = path.join(environment.MODEL_GATEWAY_CLAUDE_HOME || environment.CLAUDE_CONFIG_DIR, 'model-gateway');
-  const pinFile = path.join(state, 'codex-account.json');
-  if (!fs.existsSync(pinFile)) {
-    fs.mkdirSync(state, { recursive: true });
-    fs.writeFileSync(pinFile, JSON.stringify({ codexHome: path.join(environment.HOME, '.fixture-proxy-codex'), ...account }));
-  }
-  const bin = path.join(state, 'bin', 'claude-code-proxy');
-  if (!fs.existsSync(bin)) {
-    fs.mkdirSync(path.dirname(bin), { recursive: true });
-    fs.writeFileSync(bin, [
-      `#!${process.execPath}`,
-      "if (process.argv.slice(2).join(' ') === 'codex auth status') {",
-      `  process.stdout.write(${JSON.stringify(`Account: ${account.accountId}\nStorage: fixture\n`)});`,
-      '} else {',
-      '  process.exitCode = 1;',
-      '}',
-      '',
-    ].join('\n'), { mode: 0o755 });
-  }
+function fixtureJwt(payload) {
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  return `${encode({ alg: 'none' })}.${encode(payload)}.sig`;
 }
 
-function startGateway(t, command, environment, { cliPath = CLI, isolatedOverrides, proxyLogin } = {}) {
+function writeCodexLogin(codexHome, account = FIXTURE_CODEX_ACCOUNT) {
+  fs.mkdirSync(codexHome, { recursive: true });
+  const claim = { 'https://api.openai.com/auth': { chatgpt_account_id: account.accountId } };
+  fs.writeFileSync(path.join(codexHome, 'auth.json'), JSON.stringify({
+    auth_mode: 'chatgpt',
+    tokens: {
+      id_token: fixtureJwt({ email: account.email, ...claim }),
+      access_token: fixtureJwt({ exp: Math.floor(Date.now() / 1000) + 24 * 3600, ...claim }),
+      refresh_token: 'rt-fixture',
+      account_id: account.accountId,
+    },
+  }));
+  if (!fs.existsSync(path.join(codexHome, 'models_cache.json'))) {
+    fs.copyFileSync(CODEX_MODELS_CACHE, path.join(codexHome, 'models_cache.json'));
+  }
+  return codexHome;
+}
+
+function seedCodexAccount(environment, account = FIXTURE_CODEX_ACCOUNT) {
+  const state = path.join(environment.MODEL_GATEWAY_CLAUDE_HOME || environment.CLAUDE_CONFIG_DIR, 'model-gateway');
+  const pinFile = path.join(state, 'codex-account.json');
+  if (fs.existsSync(pinFile)) return null;
+  const codexHome = writeCodexLogin(path.join(environment.HOME, '.fixture-codex'), account);
+  fs.mkdirSync(state, { recursive: true });
+  fs.writeFileSync(pinFile, JSON.stringify({ codexHome, ...account }));
+  return codexHome;
+}
+
+// A Responses SSE stream that the direct backend translates into one
+// Anthropic text message: `text` as the answer and `usage` as its token
+// counts (Responses field names).
+function codexSse({ text = 'ok', model = 'gpt-6-astra', usage = { input_tokens: 10, output_tokens: 2 } } = {}) {
+  const events = [
+    { type: 'response.created', response: { id: 'resp_stub', object: 'response', status: 'in_progress', model, output: [] } },
+    { type: 'response.output_item.added', output_index: 0, item: { id: 'msg_stub', type: 'message', role: 'assistant', status: 'in_progress', content: [] } },
+    { type: 'response.content_part.added', item_id: 'msg_stub', output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', item_id: 'msg_stub', output_index: 0, content_index: 0, delta: text },
+    { type: 'response.output_text.done', item_id: 'msg_stub', output_index: 0, content_index: 0, text },
+    { type: 'response.output_item.done', output_index: 0, item: { id: 'msg_stub', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] } },
+    { type: 'response.completed', response: { id: 'resp_stub', object: 'response', status: 'completed', model, output: [], usage } },
+  ];
+  return events.map((event, index) => `event: ${event.type}\ndata: ${JSON.stringify({ ...event, sequence_number: index })}\n\n`).join('');
+}
+
+// A stand-in Codex backend on an ephemeral port. `respond(req, res, body)`
+// answers; the default streams codexSse(). Every request is recorded.
+async function startCodexStub(t, respond = null) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString();
+      calls.push({ method: req.method, url: req.url, headers: req.headers, body });
+      if (respond) return respond(req, res, body);
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(codexSse());
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  t.after(() => new Promise((resolve) => { server.closeAllConnections?.(); server.close(resolve); }));
+  return { server, port, calls, url: `http://127.0.0.1:${port}/backend-api/codex/responses` };
+}
+
+function startGateway(t, command, environment, { cliPath = CLI, isolatedOverrides, codexAccount } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnGatewayProcess(t, process.execPath, [cliPath, command], {
       env: environment,
       isolatedOverrides,
-      ...(proxyLogin === undefined ? {} : { proxyLogin }),
+      ...(codexAccount === undefined ? {} : { codexAccount }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     child.fixtureShutdown = command === 'serve-shim';
@@ -428,4 +469,4 @@ async function startCountingProxy(t) {
   return { url: `http://127.0.0.1:${port}`, connectionCount: () => connectionCount, targets: () => [...targets] };
 }
 
-module.exports = { FIXTURE_PROXY_ACCOUNT, gatewayTestEnvironment, seedProxyLogin, spawnGatewayProcess, spawnGatewayProcessSync, startCountingProxy, startGateway };
+module.exports = { FIXTURE_CODEX_ACCOUNT, codexSse, fixtureJwt, gatewayTestEnvironment, seedCodexAccount, spawnGatewayProcess, spawnGatewayProcessSync, startCodexStub, startCountingProxy, startGateway, writeCodexLogin };

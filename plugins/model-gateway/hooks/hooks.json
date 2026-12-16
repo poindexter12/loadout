@@ -1,5 +1,5 @@
 {
-  "description": "model-gateway: keep the local Codex gateway (proxy + shim) alive so sessions routed through it never start against a dead port. One SessionStart hook returns at once with the last recorded gateway status; the registry breadcrumb and ensure run in one detached child.",
+  "description": "model-gateway: keep the local Codex gateway shim alive so sessions routed through it never start against a dead port. One SessionStart hook returns at once with the last recorded gateway status; the registry breadcrumb and ensure run in one detached child.",
   "hooks": {
     "SessionStart": [
       {

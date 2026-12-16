@@ -4,16 +4,14 @@
  * model-gateway: put your ChatGPT/Codex subscription models in Claude Code's
  * /model picker.
  *
- * Two local processes make that happen:
- *   1. claude-code-proxy (raine/claude-code-proxy) translates the Anthropic
- *      Messages API to the Codex subscription backend. It owns the OAuth.
- *   2. This file's `serve-shim` mode, a router in front of it. Claude Code's
- *      ANTHROPIC_BASE_URL points HERE. Requests for `claude-gpt-*` models
- *      are un-prefixed and sent to the proxy; everything else passes through
- *      to api.anthropic.com untouched (claude.ai login keeps working). The
- *      shim's /v1/models advertises the proxy's Codex models under a bare
- *      `claude-` prefix because Claude Code's gateway model discovery drops
- *      ids that don't start with "claude" or "anthropic".
+ * This file's `serve-shim` mode is a local router. Claude Code's
+ * ANTHROPIC_BASE_URL points HERE. Requests for `claude-gpt-*` models go
+ * straight to the ChatGPT Codex backend with this tree's pinned Codex login
+ * (lib/codex-backend.js, US-9); everything else passes through to
+ * api.anthropic.com untouched (claude.ai login keeps working). The shim's
+ * /v1/models advertises the pinned account's Codex models under a bare
+ * `claude-` prefix because Claude Code's gateway model discovery drops ids
+ * that don't start with "claude" or "anthropic".
  *
  * Default mode above is zero-admin and always available, but Claude Code's
  * built-in /remote-control only lights up when ANTHROPIC_BASE_URL is exactly
@@ -32,6 +30,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const https = require('node:https');
+const os = require('node:os');
 const path = require('node:path');
 const { writeFileAtomically } = require('./atomic-file.js');
 const grokBackend = require('./grok-backend.js');
@@ -40,11 +39,11 @@ const {
   gatewayAdvertisedWindow, gatewayClientModelId, gatewayDiscoveryModels, readGatewayDiscoveryCache,
   resolveGatewayModelPolicy, sameGatewayDiscoveryModels, SOCKET_PATH, resolveNewestInstalledCliPath,
   syncGatewayDiscoveryCache,
-  STATE, LOGS, BIN_DIR, WIRING_CONFIG_PATH, SHIM_FAILURE_PATH, CODEX_UPSTREAM_BLOCK_PATH, PLUGIN_VERSION,
-  PROXY_BIN, REPO, MIN_PROXY_VERSION, REQUEST_ROUTE_LOG_PATH,
-  codexAccountSetCommand, codexBackendMode, suggestedCodexHome,
+  STATE, LOGS, BIN_DIR, WIRING_CONFIG_PATH, SHIM_FAILURE_PATH, PLUGIN_VERSION,
+  LEGACY_PROXY_BIN, REQUEST_ROUTE_LOG_PATH,
+  codexAccountSetCommand, suggestedCodexHome,
 } = require('./runtime.js');
-const { CodexAccountError, assertProxyLogin, parseProxyAuthStatus, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const { CodexAccountError, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
@@ -76,11 +75,10 @@ const ENSURE_LOCK_WRITE_GRACE_MS = 2000;
 // after startupWaitMsFor + 8s (~20s) -- so a slow-but-live holder is never robbed
 // mid-recovery.
 const ENSURE_LOCK_MAX_AGE_MS = 150 * ENSURE_LOCK_WRITE_GRACE_MS; // 5 minutes
-const PROXY_SERVING_VERSION_PATH = path.join(STATE, 'proxy-serving-version.txt');
 // Per-account ports (SQ-175): one definition, in runtime.js. This file used to
-// carry its own fixed 18764/18765 copy, which would have kept every account on
+// carry its own fixed 18764 copy, which would have kept every account on
 // one listener even after runtime.js learned to separate them.
-const { PROXY_PORT, PUBLIC_SHIM_PORT, SHIM_PORT } = require('./runtime.js');
+const { PUBLIC_SHIM_PORT, SHIM_PORT } = require('./runtime.js');
 const QUIET_STARTUP_WAIT_MS = 12000;
 
 const {
@@ -101,14 +99,15 @@ const LEGACY_ENV_BLOCK = {
 
 const USAGE = `usage: model-gateway.js <command>
 
-  setup            start the shim and wire Claude Code; with CODEX_GATEWAY_CODEX_BACKEND=proxy
-                   it also downloads the claude-code-proxy binary (v-latest) into ${BIN_DIR}
+  setup            start the shim and wire Claude Code; also retires a claude-code-proxy left by
+                   an older model-gateway (its binary in ${BIN_DIR} and the process it started;
+                   ~/.config/claude-code-proxy is left alone)
   codex-account set --codex-home <dir> | codex-account show
                    pin (or show) the Codex login this tree uses: <dir>/auth.json, from
-                   \`CODEX_HOME=<dir> codex login\`. Required by the default direct backend;
+                   \`CODEX_HOME=<dir> codex login\`. Required for Codex models;
                    ~/.codex is refused. Nothing pins automatically.
-  login [--device] proxy backend only: run the ChatGPT OAuth flow (--device for headless device-code)
-  start | stop     start/stop the shim, plus the proxy on the proxy backend (detached, logs in ${LOGS})
+  login            print the Codex CLI login and codex-account set commands for this tree
+  start | stop     start/stop the shim (detached, logs in ${LOGS})
   ensure [--quiet] start whatever isn't running; used by the SessionStart hook
                    lifecycle changes require confirmed listener ownership;
                    unknown listeners are untouched: restore process inspection, retry
@@ -139,11 +138,9 @@ const USAGE = `usage: model-gateway.js <command>
                    manage the opt-in hosts-file compatibility mode
   serve-shim       (internal) run the router in the foreground
 
-  Codex backend (CODEX_GATEWAY_CODEX_BACKEND):
-    unset or direct  Codex requests go straight to the ChatGPT Codex backend with this
-                     tree's pinned login (codex-account set); models come from that
-                     login's models_cache.json; claude-code-proxy is never started.
-    proxy            one-release escape hatch: route Codex through claude-code-proxy.
+  Codex backend:
+    Codex requests go straight to the ChatGPT Codex backend with this tree's pinned
+    login (codex-account set); models come from that login's models_cache.json.
 
   Request route logging (on by default; set CODEX_GATEWAY_REQUEST_LOG=0 to opt out):
     CODEX_GATEWAY_REQUEST_LOG=0
@@ -299,7 +296,7 @@ function releaseEnsureLock(outcome) {
 }
 
 const {
-  confirmProbeDown, createProbeChildRegistry, createProxyRecovery, createWakeDetector, dropPooledSockets, fetchUrl, foreignPortOwner, foreignShimOwner, foreignShimOwnerMessage, killPidAsync, portListening, postJson, probeFailureReason, probeSucceeded, processOwningPort, processOwningPortAsync, proxyModelsProbe, recordedGatewayPids, reapGatewayOrphans, resolvePortOwner, portOwnerRefusal,
+  confirmProbeDown, createProbeChildRegistry, createWakeDetector, dropPooledSockets, fetchUrl, foreignPortOwner, foreignShimOwner, foreignShimOwnerMessage, killPidAsync, portListening, postJson, processOwningPort, processOwningPortAsync, recordedGatewayPids, retireLegacyProxyProcess, reapGatewayOrphans, resolvePortOwner, portOwnerRefusal,
   removePid, restartWorkerWithDrain, shimHealthy, spawnDetached, stopAll, stopProcess, stopRunningSupervisor,
   stopShimWithDrain, waitForShimExit, writePidRecordAsync, readPid, writePidRecord, processIsOwnedByThisInstallAsync,
   healthyRecordedGateway, recordedPortMismatchWarning,
@@ -323,15 +320,13 @@ const {
   addManagedHostsBlock, configureRemoteControl, detectHostsCompat, findConflictingHostsMappings, hostsFilePath,
   managedHostsBlock, parseHostsCompatBlock, parseHostsCompatEntry, removeManagedHostsBlock, remoteControlCommand,
 } = require('./remote-control.js');
-// The upstream-block/readiness helpers, the shim health probe and dispatch-route
+// The readiness helpers, the shim health probe and dispatch-route
 // parsing have one copy, in request-worker.js; this module imports (and
 // re-exports) them instead of keeping copies that drift (SQ-35).
 const {
-  clearUpstreamBlocked, codexAccountCheck, codexReadinessMessage, directCodexReadiness, DispatchSessionRouteCache,
+  codexAccountCheck, DispatchSessionRouteCache,
   dispatchModelFromRawBody, dispatchRouteFromMessages,
-  effectiveCodexSentryPolicy, fetchShimHealth, hasOpenAiRejectionEvidence, noteCodexRequestSuccess,
-  noteCodexUpstreamRejection, readinessState, readUpstreamBlocked, runWorker, servingShimVersion,
-  setUpstreamBlocked,
+  effectiveCodexSentryPolicy, fetchShimHealth, getCodexReadiness: workerCodexReadiness, runWorker, servingShimVersion,
 } = require('./request-worker.js');
 function compatibilityPortOwnerIdentifiers() {
   const portLookup = spawnSync('lsof', ['-nP', `-iTCP:${COMPAT_PORT}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8', windowsHide: true });
@@ -381,108 +376,26 @@ function installScope() {
   } catch { return 'unknown'; }
 }
 
-function isAuthed() {
-  const r = spawnSync(PROXY_BIN, ['codex', 'auth', 'status'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-  return r.status === 0 && /account/i.test((r.stdout || '') + (r.stderr || ''));
-}
-
 const CODEX_READINESS_MESSAGES = {
-  'binary-missing': () => `Codex dispatch refused: claude-code-proxy is missing. Run \`node "${CLI_PATH}" setup\`, then retry. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
-  'auth-missing': () => `Codex dispatch refused: ChatGPT sign-in is required. Run \`node "${CLI_PATH}" login\`, finish browser OAuth, then run \`node "${CLI_PATH}" setup\` and retry. Credentials live in \`~/.config/claude-code-proxy/\`. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
-  // The probe reason is the whole point of SQ-63: "not answering" alone sends an
-  // operator to a log file to guess, while "no answer within 2000ms" and
-  // "ECONNREFUSED" point at two different problems.
-  'proxy-down': (checks) => `Codex dispatch refused: claude-code-proxy is not answering on /v1/models${checks?.proxyModelsReason ? ` (${checks.proxyModelsReason})` : ''}. The running shim supervisor retries recovery with bounded backoff; check ${path.join(LOGS, 'guardian.log')} if it does not recover. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
   'shim-down': () => `Codex dispatch refused: the model-gateway shim is down. Run \`node "${CLI_PATH}" ensure\`, then retry. No Anthropic fallback was used.`,
   // SQ-175: a port held by another install root (usually another Claude account's
   // gateway) used to fall through to serving-version-mismatch, which prescribed an
   // `ensure` that can only refuse to stop the foreign process.
   'foreign-shim-owner': (checks) => foreignShimOwnerMessage(checks?.foreignShimOwner, PUBLIC_SHIM_PORT),
   'serving-version-mismatch': () => `Codex dispatch refused: model-gateway is serving a stale shim version. Run \`node "${resolveNewestInstalledCliPath()}" ensure\`, then retry. No Anthropic fallback was used.`,
-  'upstream-blocked': () => `Codex is blocked by an OpenAI rejection. Run \`node "${CLI_PATH}" setup\`; if it persists, wait for a claude-code-proxy update or explicitly re-route this ticket. Codex tickets remain blocked.`,
 };
 
-// The probe itself now lives in lib/process-supervision.js. This file used to keep a
-// private byte-identical copy whose `catch { return false; }` made a timeout, a
-// refused connection and a non-200 status indistinguishable (SQ-63).
-
-// Direct mode (US-9) checks the pinned Codex account instead of the proxy; see
-// directCodexReadiness in lib/request-worker.js, which this shares.
-async function getCodexReadiness({
-  backend = codexBackendMode(),
-  binaryPresent = fs.existsSync(PROXY_BIN),
-  probeProxyModels = proxyModelsProbe,
-  authStatus = isAuthed,
-  shimHealth = undefined,
-  fetchHealth = fetchShimHealth,
-  foreignOwner = foreignShimOwner,
-  verifyAccount = undefined,
-} = {}) {
-  if (backend === 'direct') {
-    return directCodexReadiness({ binaryPresent, shimHealth, fetchHealth, foreignOwner, verifyAccount, messages: CODEX_READINESS_MESSAGES });
-  }
-  const proxyBinary = Boolean(binaryPresent);
-  const [proxyProbe, health] = await Promise.all([
-    proxyBinary ? probeProxyModels() : false,
-    shimHealth === undefined ? fetchHealth() : shimHealth,
-  ]);
-  // probeSucceeded keeps an injected `async () => true` working alongside the detail
-  // record the real probe returns.
-  const proxyModels = probeSucceeded(proxyProbe);
-  const codexAuth = proxyBinary ? Boolean(authStatus()) : false;
-  const shimRunning = Boolean(health?.ok);
-  const servingVersion = servingShimVersion(health);
-  const checks = {
-    backend: 'proxy',
-    proxyBinary,
-    proxyModels,
-    proxyModelsReason: proxyModels ? null : probeFailureReason(proxyProbe),
-    codexAuth,
-    shimRunning,
-    servingVersion,
-    installedVersion: PLUGIN_VERSION,
-    servingVersionMatches: shimRunning && servingVersionIsCurrentOrNewer(servingVersion, PLUGIN_VERSION),
-  };
-  checks.foreignShimOwner = shimRunning
-    ? foreignOwner({ health, servingVersionMatches: checks.servingVersionMatches })
-    : null;
-  const upstreamBlocked = readUpstreamBlocked();
-  const state = readinessState(checks, upstreamBlocked);
-  return {
-    ready: state === 'ready',
-    state,
-    message: codexReadinessMessage(state, checks, CODEX_READINESS_MESSAGES),
-    checks,
-    upstreamBlocked,
-    health,
-  };
+// One readiness, in lib/request-worker.js (getCodexReadiness): the pinned Codex
+// account and its login on disk, the shim, and the serving version. This file
+// only supplies its own message table, whose commands name this CLI's path.
+function getCodexReadiness(options = {}) {
+  return workerCodexReadiness({ ...options, messages: CODEX_READINESS_MESSAGES });
 }
 
 // ------------------------------------------------------------------- setup
 
-function proxyVersion(version) {
-  return Array.isArray(version) ? version.join('.') : null;
-}
-
-function currentProxyVersion(binary = PROXY_BIN) {
-  return proxyVersion(parseSemver((spawnSync(binary, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || '').trim()));
-}
-
-function oldProxyPath(currentPath, version, now = Date.now()) {
-  return `${currentPath}.old-${version || 'unknown'}-${now}`;
-}
-
-function sweepOldProxyBinaries({ directory = BIN_DIR, basename = path.basename(PROXY_BIN), fsImpl = fs } = {}) {
-  let entries;
-  try { entries = fsImpl.readdirSync(directory); } catch { return; }
-  for (const entry of entries) {
-    if (!String(entry).startsWith(`${basename}.old-`)) continue;
-    try { fsImpl.rmSync(path.join(directory, entry)); } catch {}
-  }
-}
-
 // Nothing ever capped the gateway's own append-only logs: on the maintainer's
-// machine proxy.log reached 19MB, guardian.log 8.7MB, and request-routes.jsonl
+// machine the old proxy.log reached 19MB, guardian.log 8.7MB, and request-routes.jsonl
 // 5.0MB, all still growing. 10MB per file keeps days of history for a
 // postmortem while bounding each log at twice the cap on disk (the live file
 // plus the single `.1` predecessor below). Do not read the observed sizes as
@@ -491,10 +404,9 @@ const LOG_ROTATION_CAP_BYTES = 10 * 1024 * 1024;
 
 // The append-only logs this plugin owns and writes without bound. shim.log and
 // lifecycle.jsonl are deliberately absent: both were kilobytes when these were
-// megabytes, and lifecycle.jsonl is the exit evidence `doctor` reads. Note the
-// structured proxy log under ~/.local/state is a different file with a
-// different owner — this list is the model-gateway stdout mirror only.
-const ROTATED_LOG_NAMES = ['proxy.log', 'guardian.log'];
+// megabytes, and lifecycle.jsonl is the exit evidence `doctor` reads. proxy.log left with
+// claude-code-proxy (SQ-493); retireLegacyProxy removes a leftover one.
+const ROTATED_LOG_NAMES = ['guardian.log'];
 
 function rotatableLogPaths({
   directory = LOGS,
@@ -504,9 +416,9 @@ function rotatableLogPaths({
   return [...new Set([...names.map((name) => path.join(directory, name)), routeLogPath])];
 }
 
-// Copy-then-truncate rather than rename: the proxy and every supervisor hold
-// their log open in append mode for their whole lifetime
-// (spawnSupervisedProxy/spawnDetached in process-supervision.js), so a rename
+// Copy-then-truncate rather than rename: every supervisor holds its log open
+// in append mode for its whole lifetime (spawnDetached in
+// process-supervision.js), so a rename
 // would leave those writers pointed at the renamed inode and the cap would
 // never bind on a gateway that stays up for days — exactly the case that
 // produced the 19MB proxy.log. Truncating the inode they already hold leaves
@@ -527,8 +439,7 @@ function rotateOversizedLog(filePath, { capBytes = LOG_ROTATION_CAP_BYTES, fsImp
   return { path: filePath, previousPath, rotatedBytes: size };
 }
 
-// Swept from `ensure` next to sweepOldProxyBinaries, for the same reason that
-// sweep lives there: `ensure` is the command that runs often, already holds the
+// Swept from `ensure`: it is the command that runs often, already holds the
 // ensure lock, and already owns this kind of housekeeping. Exactly one
 // predecessor is kept per log — a rotation overwrites the previous `.1`.
 function sweepOversizedLogs({
@@ -545,52 +456,76 @@ function sweepOversizedLogs({
   return rotated;
 }
 
-function replaceProxyBinary({ currentPath = PROXY_BIN, stagedPath, currentVersion, fsImpl = fs, now = Date.now() } = {}) {
-  const hadExistingProxy = fsImpl.existsSync(currentPath);
-  const previousPath = hadExistingProxy ? oldProxyPath(currentPath, proxyVersion(currentVersion), now) : null;
-  if (hadExistingProxy) fsImpl.renameSync(currentPath, previousPath);
+// ------------------------------------------- legacy claude-code-proxy (SQ-493)
+//
+// Until SQ-493 the gateway downloaded claude-code-proxy into $STATE/bin and its
+// supervisor ran it. Nothing does now. A tree updated from that version can
+// still hold the binary and its leftovers, and a proxy its old supervisor
+// started. setup, ensure and stop retire them: the process only through
+// retireLegacyProxyProcess (the `proxy` pid record plus this tree's own binary
+// path, never the port, so another tool's claude-code-proxy -- muximus runs its
+// own on 127.0.0.1:18765 -- is never touched), then the files below.
+// ~/.config/claude-code-proxy is claude-code-proxy's own login, not this
+// gateway's, and is deliberately left alone.
+const LEGACY_PROXY_CONFIG_DIR = path.join(os.homedir(), '.config', 'claude-code-proxy');
+
+function legacyProxyLeftovers({ binDir = BIN_DIR, state = STATE, logs = LOGS, fsImpl = fs } = {}) {
+  const found = [];
+  let entries = [];
+  try { entries = fsImpl.readdirSync(binDir); } catch { /* no bin dir */ }
+  const binaryName = path.basename(LEGACY_PROXY_BIN);
+  // The binary, its .old-<version>-<ms> predecessors, and setup's stage-* dirs.
+  for (const entry of entries.map(String)) {
+    if (entry.startsWith(binaryName) || entry.startsWith('stage-')) found.push(path.join(binDir, entry));
+  }
+  for (const file of [
+    path.join(state, 'proxy-serving-version.txt'),
+    path.join(state, 'codex-upstream-blocked.json'),
+    path.join(logs, 'proxy.log'),
+    path.join(logs, 'proxy.log.1'),
+  ]) {
+    if (fsImpl.existsSync(file)) found.push(file);
+  }
+  return found;
+}
+
+// Returns what it did; prints only when it did something, unless `announce`
+// (setup, which the updater runs) asks for the ~/.config note regardless.
+function retireLegacyProxy({
+  announce = false,
+  retireProcess = retireLegacyProxyProcess,
+  leftovers = legacyProxyLeftovers,
+  configDir = LEGACY_PROXY_CONFIG_DIR,
+  binDir = BIN_DIR,
+  fsImpl = fs,
+  report = log,
+} = {}) {
+  const processResult = retireProcess();
+  const removed = [];
+  for (const file of leftovers({ fsImpl })) {
+    try {
+      fsImpl.rmSync(file, { recursive: true, force: true });
+      removed.push(file);
+    } catch (error) {
+      report(`model-gateway: could not remove leftover ${file}: ${error.code || error.message}`);
+    }
+  }
+  // An empty bin dir held only the proxy; drop it too.
   try {
-    fsImpl.renameSync(stagedPath, currentPath);
-  } catch (error) {
-    if (previousPath) fsImpl.renameSync(previousPath, currentPath);
-    throw new Error(`proxy upgrade failed (${error.code || error.message}); original proxy restored.`, { cause: error });
+    if (fsImpl.existsSync(binDir) && !fsImpl.readdirSync(binDir).length) fsImpl.rmdirSync(binDir);
+  } catch { /* not empty or already gone */ }
+  const acted = Boolean(processResult?.stopped) || removed.length > 0;
+  if (processResult?.stopped) {
+    report(`model-gateway: stopped the claude-code-proxy this tree's old gateway started (PID ${processResult.pid}); model-gateway no longer uses claude-code-proxy.`);
+  } else if (processResult?.running) {
+    report(`model-gateway: the legacy proxy pid record named PID ${processResult.pid}, which is not this tree's claude-code-proxy; left it running and dropped the record.`);
   }
-  return { hadExistingProxy, previousPath };
-}
-
-function readProxyServingVersion(file = PROXY_SERVING_VERSION_PATH) {
-  try { return fs.readFileSync(file, 'utf8').trim() || null; } catch { return null; }
-}
-
-function writeProxyServingVersion(version, file = PROXY_SERVING_VERSION_PATH) {
-  if (!version) return;
-  fs.writeFileSync(file, `${version}\n`);
-}
-
-async function waitForProxyExit({ listening = portListening, attempts = 7, delay = 100 } = {}) {
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    if (!(await listening(PROXY_PORT))) return true;
-    await new Promise((resolve) => setTimeout(resolve, delay));
+  if (removed.length) report(`model-gateway: removed ${removed.length} claude-code-proxy leftover${removed.length === 1 ? '' : 's'}: ${removed.join(', ')}`);
+  const configPresent = fsImpl.existsSync(configDir);
+  if ((acted || announce) && configPresent) {
+    report(`model-gateway: left ${configDir} alone: it is claude-code-proxy's own login, not model-gateway's, and another tool's claude-code-proxy may still use it. Remove it yourself if nothing else does.`);
   }
-  return false;
-}
-
-async function restartProxyForVersionChange({ previousVersion, currentVersion = currentProxyVersion(), listening = portListening, stop = stopProcess, start = spawnDetached } = {}) {
-  if (previousVersion) writeProxyServingVersion(previousVersion);
-  if (await listening(PROXY_PORT)) stop('proxy');
-  if (!(await waitForProxyExit({ listening }))) return false;
-  start('proxy', PROXY_BIN, ['serve', '--no-monitor'], { PORT: String(PROXY_PORT) });
-  writeProxyServingVersion(currentVersion);
-  return true;
-}
-
-async function restartProxyIfOutdated({ quiet = false } = {}) {
-  const onDisk = currentProxyVersion();
-  const serving = readProxyServingVersion() || onDisk;
-  if (!onDisk || !serving || onDisk === serving) return { restarted: false, onDisk, serving };
-  const restarted = await restartProxyForVersionChange({ previousVersion: serving, currentVersion: onDisk });
-  if (!restarted && !quiet) log(`proxy on disk: ${onDisk}   serving: ${serving}   restarts on next \`ensure\``);
-  return { restarted, onDisk, serving };
+  return { process: processResult, removed, configLeft: configPresent ? configDir : null };
 }
 
 // SQ-343. What setup says, and does instead of starting anything, when Claude
@@ -683,69 +618,13 @@ async function wiredProjectsCommand({
   return reportProjectWiring({ enablement, shimRunning, pruneWiredProjects });
 }
 
-// Downloads the latest claude-code-proxy release and swaps it in. Proxy mode only
-// (US-9): a direct-mode setup neither downloads nor restarts the proxy.
-async function installLatestProxy() {
-  sweepOldProxyBinaries();
-  const arch = process.arch === 'arm64' ? 'arm64' : 'amd64';
-  const plat = process.platform === 'darwin' ? 'darwin' : 'linux';
-  const assetName = `claude-code-proxy-${plat}-${arch}.tar.gz`;
-
-  log(`fetching latest release of ${REPO}...`);
-  const rel = await fetchUrl(`https://api.github.com/repos/${REPO}/releases/latest`);
-  if (rel.status !== 200) die(`GitHub API returned ${rel.status}`);
-  const release = JSON.parse(rel.body.toString());
-  const asset = (release.assets || []).find((a) => a.name === assetName);
-  if (!asset) die(`no asset ${assetName} in release ${release.tag_name}`);
-  const shaAsset = (release.assets || []).find((a) => a.name === assetName.replace(/\.tar\.gz$/, '.sha256'));
-
-  log(`downloading ${assetName} (${release.tag_name})...`);
-  const archive = await fetchUrl(asset.browser_download_url, { timeout: 120000 });
-  if (archive.status !== 200) die(`download failed with ${archive.status}`);
-
-  if (shaAsset) {
-    const shaBody = (await fetchUrl(shaAsset.browser_download_url)).body.toString();
-    const want = (shaBody.match(/[0-9a-f]{64}/i) || [])[0];
-    const got = crypto.createHash('sha256').update(archive.body).digest('hex');
-    if (want && want.toLowerCase() !== got) die(`sha256 mismatch: expected ${want}, got ${got}`);
-    log('sha256 verified');
-  }
-
-  const stage = fs.mkdtempSync(path.join(BIN_DIR, 'stage-'));
-  const archiveFile = path.join(stage, assetName);
-  fs.writeFileSync(archiveFile, archive.body);
-  const tar = spawnSync('tar', ['-xf', archiveFile], { encoding: 'utf8', cwd: stage, windowsHide: true });
-  if (tar.status !== 0) die(`extract failed: ${tar.stderr || tar.status}`);
-  const staged = fs.readdirSync(stage, { recursive: true })
-    .map(String).find((file) => path.basename(file) === path.basename(PROXY_BIN));
-  if (!staged) die(`extracted, but ${path.basename(PROXY_BIN)} not found in ${BIN_DIR}`);
-  const stagedProxy = path.join(stage, staged);
-  fs.chmodSync(stagedProxy, 0o755);
-  const currentVersion = parseSemver((spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || '').trim());
-  const stagedVersion = parseSemver((spawnSync(stagedProxy, ['--version'], { encoding: 'utf8', windowsHide: true }).stdout || '').trim());
-  const proxyChanged = !currentVersion || !stagedVersion || currentVersion.join('.') !== stagedVersion.join('.');
-
-  if (proxyChanged) {
-    const previousVersion = proxyVersion(currentVersion);
-    const installedVersion = proxyVersion(stagedVersion);
-    replaceProxyBinary({ stagedPath: stagedProxy, currentVersion });
-    const restarted = await restartProxyForVersionChange({ previousVersion, currentVersion: installedVersion });
-    if (!restarted) log(`proxy on disk: ${installedVersion || 'unknown'}   serving: ${previousVersion || 'unknown'}   restarts on next \`ensure\``);
-  } else {
-    log('model-gateway: proxy unchanged; keeping its authenticated process running.');
-  }
-  return stage;
-}
-
-async function setup({ enablement = gatewayPluginEnablement(), stillWired = projectsStillWired, backend = codexBackendMode() } = {}) {
+async function setup({ enablement = gatewayPluginEnablement(), stillWired = projectsStillWired } = {}) {
   if (!enablement.enabled) {
     log(disabledSetupMessage(enablement, stillWired()));
     return { skipped: 'plugin-disabled', enablement };
   }
   mkdirs();
-  const directCodex = backend === 'direct';
-  const stage = directCodex ? null : await installLatestProxy();
-  if (directCodex) log('codex backend: direct (the ChatGPT Codex backend with this tree\'s pinned Codex login; no claude-code-proxy download or ChatGPT proxy login is needed)');
+  log('codex backend: the ChatGPT Codex backend with this tree\'s pinned Codex login');
   const supervisorRestart = await restartShimIfOutdated({ operation: 'setup' });
   const restartOutcome = supervisorRestartOutcome(supervisorRestart);
   if (restartOutcome.fatal) die(restartOutcome.message);
@@ -754,32 +633,23 @@ async function setup({ enablement = gatewayPluginEnablement(), stillWired = proj
     const restarting = await restartWorkerWithDrain();
     if (!restarting.ok) die(`could not restart shim worker: ${restarting.reason}`);
   }
-  if (stage) {
-    fs.rmSync(stage, { recursive: true, force: true });
-    const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', windowsHide: true });
-    log(`installed: ${(v.stdout || v.stderr || '').trim() || PROXY_BIN}`);
-  }
 
   // one-shot: start everything, and finish the wiring when auth already works
-  const r = await startAll({ lifecycleOperation: 'setup', backend });
+  const r = await startAll({ lifecycleOperation: 'setup' });
   if (!r.ok) die(r.reason);
-  clearUpstreamBlocked();
-  if (directCodex) {
-    // The pinned account is the only Codex login this tree may use. Unpinned,
-    // setup prints this tree's exact `codex-account set` command and stops
-    // before wiring, as the proxy path does without a ChatGPT login.
-    const check = codexAccountCheck();
-    if (!check.ok) {
-      for (const line of directSetupAccountLines(check)) log(line);
-      return;
-    }
-    log(`Codex account: ${check.email}, Codex home ${check.codexHome}`);
-  } else if (!isAuthed()) {
-    log(`next: node "${CLI_PATH}" login   (ChatGPT browser sign-in), then setup again to wire Claude Code`);
+  // After the supervisor restart above, so an old supervisor cannot restart
+  // the proxy this just stopped (SQ-493). The updater runs setup, so this is
+  // where an update says what it removed and that ~/.config was left alone.
+  retireLegacyProxy({ announce: true });
+  // The pinned account is the only Codex login this tree may use. Unpinned,
+  // setup prints this tree's exact `codex-account set` command and stops
+  // before wiring.
+  const check = codexAccountCheck();
+  if (!check.ok) {
+    for (const line of directSetupAccountLines(check)) log(line);
     return;
-  } else {
-    log('ChatGPT auth: valid');
   }
+  log(`Codex account: ${check.email}, Codex home ${check.codexHome}`);
   await refreshDetectedPins({ force: true });
   const { mode } = await resolveIntendedMode();
   if (isWired()) {
@@ -822,13 +692,6 @@ function semverLt(a, b) {
   return false;
 }
 
-function servingVersionIsCurrentOrNewer(servingVersion, installedVersion) {
-  if (servingVersion === installedVersion) return true;
-  const serving = parseSemver(servingVersion);
-  const installed = parseSemver(installedVersion);
-  return Boolean(serving && installed && !semverLt(serving, installed));
-}
-
 function servingVersionIsNewer(servingVersion, installedVersion) {
   const serving = parseSemver(servingVersion);
   const installed = parseSemver(installedVersion);
@@ -841,21 +704,6 @@ function staleSessionReloadNotice(installedVersion, health) {
   return `model-gateway: this session loaded ${installedVersion}, but the serving shim is newer (${servingVersion}). Reload plugins with /reload-plugins or restart Claude Code; the newer shim was left running.`;
 }
 
-// Fail-soft: read the running proxy's --version and, if it's below
-// MIN_PROXY_VERSION, print exactly one stderr nudge. Never throws and never
-// blocks the session; a version we can't read/parse is treated as "don't nag".
-// Does NOT auto-download; that belongs in `setup`, not the 30s keepalive hook.
-function warnIfProxyOutdated() {
-  try {
-    const floor = parseSemver(MIN_PROXY_VERSION);
-    const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-    const got = parseSemver((v.stdout || '') + (v.stderr || ''));
-    if (got && floor && semverLt(got, floor)) {
-      console.error(`model-gateway: claude-code-proxy ${got.join('.')} is older than ${MIN_PROXY_VERSION}; Codex context-overflow recovery needs the newer proxy. Run the model-gateway skill setup to update (it downloads the latest).`);
-    }
-  } catch { /* fail-soft: a version check must never break the session */ }
-}
-
 function startupWaitMsFor(quiet) {
   return quiet
     ? QUIET_STARTUP_WAIT_MS
@@ -864,7 +712,6 @@ function startupWaitMsFor(quiet) {
 
 async function waitForStartupReadiness({
   timeout,
-  proxyAnswers = proxyModelsProbe,
   shimReady = shimHealthy,
   shimFailureExists = () => fs.existsSync(SHIM_FAILURE_PATH),
   readShimFailure = () => fs.readFileSync(SHIM_FAILURE_PATH, 'utf8').trim(),
@@ -872,17 +719,12 @@ async function waitForStartupReadiness({
   pause = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 } = {}) {
   const deadline = now() + timeout;
-  // The last probe's reason is carried out of the loop so a startup timeout can say
-  // WHY /v1/models never answered instead of only that it never did (SQ-63).
-  let probeReason = null;
   while (now() < deadline) {
-    const probe = await proxyAnswers();
-    probeReason = probeFailureReason(probe) ?? probeReason;
-    if (probeSucceeded(probe) && (await shimReady())) return { ok: true };
-    if (shimFailureExists()) return { ok: false, reason: readShimFailure(), timedOut: false, probeReason };
+    if (await shimReady()) return { ok: true };
+    if (shimFailureExists()) return { ok: false, reason: readShimFailure(), timedOut: false };
     await pause(300);
   }
-  return { ok: false, timedOut: true, probeReason };
+  return { ok: false, timedOut: true };
 }
 
 function reportSiblingSupervisorReplacement(stopped, quiet) {
@@ -1075,20 +917,12 @@ async function stopIncumbentForRecovery({ quiet, operation, incumbentPid, stopSu
   };
 }
 
-// The proxy answer the startup wait needs. Direct mode (US-9) never starts or
-// requires claude-code-proxy, so there it always answers yes and only the shim
-// decides; the proxy supervision itself stays until SQ-493 removes it.
-const directModeProxyAnswer = async () => true;
-
 async function startAll({
   quiet = false,
   lifecycleOperation = null,
   resolveOwner = resolvePortOwner,
-  backend = codexBackendMode(),
-  proxyExists = () => fs.existsSync(PROXY_BIN),
   probeShimHealth = fetchShimHealth,
   shimReady = shimHealthy,
-  proxyAnswers = backend === 'direct' ? directModeProxyAnswer : proxyModelsProbe,
   confirmDown = confirmProbeDown,
   isPortBound = portListening,
   // A number, or a function read when the wait begins, so a hook-bound caller can
@@ -1104,7 +938,6 @@ async function startAll({
   const owner = await resolveOwner(PUBLIC_SHIM_PORT);
   const reason = portOwnerRefusal(owner, PUBLIC_SHIM_PORT);
   if (reason) return { ok: false, reason };
-  if (backend !== 'direct' && !proxyExists()) return { ok: false, reason: 'proxy binary missing (run setup)' };
   let recoveryAttempted = false;
   const finishRecovery = (result) => {
     if (recoveryAttempted && lifecycleOperation) {
@@ -1155,7 +988,6 @@ async function startAll({
       recorded: {
         guardianPid: gateway.guardianPid,
         shimPort: gateway.shimPort,
-        proxyPort: gateway.proxyPort,
         portRecorded: gateway.portRecorded,
       },
       provenance: callerProvenance(),
@@ -1163,7 +995,7 @@ async function startAll({
     return finishRecovery({
       ok: true,
       started: [],
-      adoptedRecordedGateway: { guardianPid: gateway.guardianPid, shimPort: gateway.shimPort, proxyPort: gateway.proxyPort },
+      adoptedRecordedGateway: { guardianPid: gateway.guardianPid, shimPort: gateway.shimPort },
     });
   };
   mkdirs();
@@ -1173,8 +1005,7 @@ async function startAll({
   // they are unhealthy. The SQ-23 incident tore down a supervisor that had been
   // healthy for 16 hours on exactly one bad probe during a concurrent `ensure` race.
   // Only decide the supervisor is actually down after PROBE_FAILURE_THRESHOLD
-  // consecutive failures, mirroring the patience createProxyRecovery already applies
-  // to the proxy. A port that isn't bound at all needs no such patience — it is
+  // consecutive failures (PROBE_FAILURE_THRESHOLD in process-supervision.js). A port that isn't bound at all needs no such patience — it is
   // already unambiguous — so this never adds latency to a normal cold start.
   const portBound = await isPortBound(PUBLIC_SHIM_PORT);
   let health = null;
@@ -1256,7 +1087,7 @@ async function startAll({
     started.push('shim');
   }
   const waitMs = typeof startupWaitMs === 'function' ? startupWaitMs() : startupWaitMs;
-  const readiness = await waitForStartupReadiness({ timeout: waitMs, proxyAnswers, shimReady });
+  const readiness = await waitForStartupReadiness({ timeout: waitMs, shimReady });
   if (readiness.ok) {
     if (!quiet && started.length) log(`started: ${started.join(', ')}`);
     await writeCatalog().catch(() => { /* advisory only; sidequest just won't see fresh models */ });
@@ -1265,26 +1096,27 @@ async function startAll({
   if (!readiness.timedOut) return finishRecovery({ ok: false, reason: readiness.reason });
   // Our own wait window can expire while the gateway is, in fact, serving — exactly
   // what happened in the SQ-23 incident, where both racing `ensure` processes
-  // reported "failed" while curl against :18765 returned HTTP 200 in under 1ms. One
+  // reported "failed" while the gateway answered HTTP 200 in under 1ms. One
   // last authoritative check of live server state before this reports a false
   // failure: a racer whose own wait timed out but which can observe the gateway now
   // serving must report ready, not failed.
-  const finalProbe = await proxyAnswers();
-  if (probeSucceeded(finalProbe) && (await shimReady())) {
+  if (await shimReady()) {
     await writeCatalog().catch(() => { /* advisory only; sidequest just won't see fresh models */ });
     return finishRecovery({ ok: true, started, recoveredAfterOwnTimeout: true });
   }
-  const probeReason = probeFailureReason(finalProbe) ?? readiness.probeReason;
   return finishRecovery({
     ok: false,
-    reason: `not healthy after ${Math.ceil(waitMs / 1000)}s${probeReason ? `; last /v1/models probe: ${probeReason}` : ''} (check logs in ${LOGS})`,
+    reason: `not healthy after ${Math.ceil(waitMs / 1000)}s (check logs in ${LOGS})`,
     started,
     waitCutShort: quiet,
   });
 }
 
+// Only the supervisor's /healthz carries `supervised`; a bare worker answer
+// (or a pre-SQ-493 supervisor, which set `proxyRecovery` and is older anyway)
+// is not proof the current supervisor is serving.
 function shimNeedsRestart(installedVersion, health) {
-  if (health?.proxyRecovery !== true) return true;
+  if (health?.supervised !== true) return true;
   const running = parseSemver(servingShimVersion(health));
   const installed = parseSemver(installedVersion);
   return !running || !installed || semverLt(running, installed);
@@ -1342,23 +1174,8 @@ async function resolveIntendedMode() {
 async function statusReport({ readiness = null } = {}) {
   const codex = readiness || await getCodexReadiness();
   const { checks, health } = codex;
-  const directCodex = checks.backend === 'direct';
-  if (directCodex) {
-    // US-9: the proxy is not part of a direct-mode tree, so its health is not
-    // reported here and never blocks Codex.
-    log('codex backend: direct (ChatGPT Codex backend with this tree\'s pinned login; claude-code-proxy is not used. CODEX_GATEWAY_CODEX_BACKEND=proxy switches back for one release)');
-  } else {
-    log('codex backend: proxy (CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it for the direct backend)');
-    log(`proxy (claude-code-proxy) on :${PROXY_PORT}: ${checks.proxyModels ? 'answering /v1/models' : 'DOWN'}`);
-  }
-  if (checks.shimRunning) {
-    log(`models advertised to Claude Code: ${health?.models ?? 'unavailable'}`);
-    if (!directCodex) {
-      log(health?.proxyRecovery
-        ? 'proxy recovery: shim supervisor probes /v1/models and restarts a proxy that stays unavailable across consecutive checks, with bounded backoff'
-        : 'proxy recovery: unavailable until the shim supervisor is refreshed');
-    }
-  }
+  log('codex backend: ChatGPT Codex backend with this tree\'s pinned login');
+  if (checks.shimRunning) log(`models advertised to Claude Code: ${health?.models ?? 'unavailable'}`);
   log(`shim (model router) on :${SHIM_PORT}: ${checks.shimRunning ? `running${checks.servingVersion ? ` (serving ${checks.servingVersion})` : ' (serving version unavailable)'}` : 'DOWN'}`);
   const foreignOwner = foreignPortOwner(PUBLIC_SHIM_PORT);
   if (foreignOwner) log(`shim supervisor conflict: PID ${foreignOwner.pid} owns :${PUBLIC_SHIM_PORT} from a different install root (${foreignOwner.installRoot || 'unknown'}).`);
@@ -1703,17 +1520,7 @@ async function doctor({
 } = {}) {
   recordedGatewayPids();
   const readiness = suppliedReadiness || await getCodexReadiness();
-  if (readiness.checks.backend === 'direct') {
-    for (const line of codexAccountReportLines({ check: readiness.checks.codexAccount })) log(line);
-  } else {
-    log(`binary: ${readiness.checks.proxyBinary ? PROXY_BIN : 'MISSING (run setup)'}`);
-    if (readiness.checks.proxyBinary) {
-      const v = spawnSync(PROXY_BIN, ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
-      log(`version: ${(v.stdout || v.stderr || '').trim()}`);
-      log(`codex auth: ${readiness.checks.codexAuth ? 'authenticated' : 'MISSING'}`);
-    }
-    for (const line of proxyAccountReportLines()) log(line);
-  }
+  for (const line of codexAccountReportLines({ check: readiness.checks.codexAccount })) log(line);
   try {
     grokBackend.readGrokAuth();
     log(`grok auth: present (${grokBackend.readGrokVersion()})`);
@@ -1829,10 +1636,10 @@ async function doctor({
 
 // ----------------------------------------------------------- codex account
 //
-// US-9: in direct mode the Codex login a tree uses is decided by one file,
+// US-9: the Codex login a tree uses is decided by one file,
 // $STATE/codex-account.json, written only by `codex-account set`. Nothing pins
-// automatically and nothing falls back: not CODEX_HOME, not ~/.codex, not the
-// proxy's login. These are the doctor lines and the two subcommands.
+// automatically and nothing falls back: not CODEX_HOME, not ~/.codex, not
+// ~/.config/claude-code-proxy. These are the doctor lines and the two subcommands.
 
 // Doctor's account lines. `check` is readiness.checks.codexAccount (the pin
 // plus the identity check against the live auth.json); the pin is re-read on
@@ -1853,34 +1660,6 @@ function codexAccountReportLines({ check, readPin = () => readCodexAccount(), se
     lines.push(`codex login: ${path.join(check.codexHome, 'auth.json')} is the pinned identity (${check.email})`);
   } else if (pin) {
     lines.push(`codex login: REFUSED (${check?.state || 'unavailable'}): ${check?.message || 'the login could not be checked'}`);
-  }
-  return lines;
-}
-
-// SQ-501: CODEX_GATEWAY_CODEX_BACKEND=proxy uses claude-code-proxy's own
-// login, so doctor shows the pin and whether the proxy's login is that pinned
-// account; the worker refuses every proxy request otherwise. Emails only.
-function proxyStatusAccountId() {
-  const r = spawnSync(PROXY_BIN, ['codex', 'auth', 'status'], { encoding: 'utf8', timeout: 15000, windowsHide: true });
-  return r.status === 0 ? parseProxyAuthStatus((r.stdout || '') + (r.stderr || '')) : null;
-}
-
-function proxyAccountReportLines({ readPin = () => readCodexAccount(), proxyAccountId = proxyStatusAccountId, setCommand = codexAccountSetCommand() } = {}) {
-  let pin;
-  try {
-    pin = readPin();
-  } catch (error) {
-    return [
-      `codex account: NOT PINNED: ${error?.message || 'the pin could not be read'}`,
-      `codex account: the proxy backend refuses Codex until this tree is pinned: \`${setCommand}\``,
-    ];
-  }
-  const lines = [`codex account: pinned to ${pin.email}, Codex home ${pin.codexHome}`];
-  try {
-    assertProxyLogin(pin, proxyAccountId());
-    lines.push(`proxy login: claude-code-proxy's login is the pinned account (${pin.email})`);
-  } catch (error) {
-    lines.push(`proxy login: REFUSED (${error instanceof CodexAccountError ? error.code : 'unavailable'}): ${error?.message || 'the proxy login could not be checked'}`);
   }
   return lines;
 }
@@ -2055,18 +1834,16 @@ async function reportGatewayDiscoveryCache() {
   }
 }
 
-async function writeCatalog({ backend = codexBackendMode() } = {}) {
+async function writeCatalog() {
   const shimModels = await fetchShimModels();
   writeGatewayDiscoveryCache(shimModels);
   const ids = shimModels.map((model) => model.id).filter((id) => modelCatalogDetails(id) != null);
-  // Direct mode (US-9) writes the catalog even with no rows at all: an unpinned
-  // or mismatched tree still tells sidequest WHY Codex is absent, through
-  // providers.codex (ready false, the CodexAccountError state), instead of
-  // leaving a catalog that says nothing.
-  const direct = backend === 'direct';
-  if (!ids.length && !direct) return null;
-  const readiness = await getCodexReadiness({ backend });
-  const catalog = buildCatalog(ids, readiness, direct ? { reportProviders: ['codex'] } : {});
+  // US-9: written even with no rows at all: an unpinned or mismatched tree
+  // still tells sidequest WHY Codex is absent, through providers.codex (ready
+  // false, the CodexAccountError state), instead of leaving a catalog that says
+  // nothing.
+  const readiness = await getCodexReadiness();
+  const catalog = buildCatalog(ids, readiness, { reportProviders: ['codex'] });
   mkdirs();
   return writeCatalogFile(CATALOG_PATH, catalog);
 }
@@ -2084,9 +1861,8 @@ async function catalogCommand() {
     const healthy = await shimHealthy();
     if (healthy) {
       try {
-        const written = await writeCatalog();
-        if (written) catalog = written;
-        else if (refresh) die('catalog refresh failed: the shim advertised no gateway models; existing catalog was not refreshed');
+        // Always written (SQ-493): with no rows, providers.codex says why.
+        catalog = await writeCatalog();
       } catch (error) {
         if (refresh) throw new Error(`catalog refresh failed: ${error.message}`);
       }
@@ -2105,14 +1881,13 @@ function runShim() {
   mkdirs();
   const supervisorStartedAt = new Date().toISOString();
   const probeChildren = createProbeChildRegistry();
-  let proxyRecovery = null;
   recordGatewayLifecycle('supervisor-started', {
     component: 'supervisor',
     pid: process.pid,
     startedAt: supervisorStartedAt,
   });
   process.once('exit', (exitCode) => {
-    proxyRecovery?.stopSync();
+    probeChildren.stopSync();
     recordGatewayLifecycle('supervisor-exit', {
       component: 'supervisor',
       pid: process.pid,
@@ -2142,16 +1917,6 @@ function runShim() {
   let workerPortReportTimeout = null;
   let restarting = false;
   let stopped = false;
-  const recoveryIntervalMs = Math.max(1000, Number(process.env.CODEX_GATEWAY_PROXY_RECOVERY_INTERVAL_MS) || 5000);
-  proxyRecovery = createProxyRecovery({
-    probeChildren,
-    onStarted: (pid) => {
-      writeProxyServingVersion(currentProxyVersion());
-      if (pid) trackSupervisorWrite(writePidRecordAsync('proxy', pid, { probeChildren, stillActive: () => !stopped }));
-    },
-    recordLifecycle: recordGatewayLifecycle,
-  });
-  let proxyRecoveryTimer = null;
   let main = null;
   let compatServer = null;
   let shutdownPromise = null;
@@ -2199,9 +1964,8 @@ function runShim() {
         }
       }
       clearWorkerPortReportTimeout();
-      clearInterval(proxyRecoveryTimer);
       const stoppingWorker = worker;
-      await proxyRecovery.stop();
+      await probeChildren.stop();
       await Promise.all([...pendingSupervisorWrites]);
       await killPidAsync(stoppingWorker?.pid, { trusted: true });
       await waitForWorkerExit(stoppingWorker);
@@ -2272,16 +2036,21 @@ function runShim() {
     return portListening(workerPort, 100);
   }
 
-  function requestWorker(req, body, retry = 0, { timeoutMs = 0 } = {}) {
+  // `cancel` is the relay's record of its client: once the client has gone,
+  // no attempt or retry is made, and the in-flight worker request is left on
+  // it for the relay to destroy.
+  function requestWorker(req, body, retry = 0, { timeoutMs = 0, cancel = null } = {}) {
     return new Promise((resolve, reject) => {
+      if (cancel?.cancelled) return reject(Object.assign(new Error('client closed before the worker answered'), { code: 'ECLIENTCLOSED' }));
       if (!workerPort) {
-        if (retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs }).then(resolve, reject), 50);
+        if (retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs, cancel }).then(resolve, reject), 50);
         return reject(new Error('shim worker did not report a listener port'));
       }
       let timedOut = false;
       const upstream = http.request({
         host: '127.0.0.1', port: workerPort, method: req.method, path: req.url, headers: req.headers,
       }, (response) => resolve(response));
+      if (cancel) cancel.request = upstream;
       // SQ-239: a relay with no deadline turned a stalled worker into a /healthz
       // that never answered while :PUBLIC_SHIM_PORT stayed bound. A worker that is
       // not answering is not retried here: it gets a prompt 503 instead.
@@ -2292,20 +2061,35 @@ function runShim() {
         });
       }
       upstream.once('error', (error) => {
-        if (!timedOut && retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs }).then(resolve, reject), 50);
+        if (!cancel?.cancelled && !timedOut && retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs, cancel }).then(resolve, reject), 50);
         reject(error);
       });
       upstream.end(body);
     });
   }
 
+  // SQ-29/SQ-493: a client that disconnects must cancel its worker request, or
+  // the worker never sees the close and the Codex request behind it runs to
+  // completion. The direct Codex backend sends no headers until Codex produces
+  // output, so the close usually lands while this relay is still waiting on the
+  // worker (destroy the request), and otherwise mid-stream (destroy the
+  // response this relay is piping).
   async function relay(req, res) {
+    const cancel = { cancelled: false, request: null, response: null };
+    res.once('close', () => {
+      if (res.writableFinished) return;
+      cancel.cancelled = true;
+      cancel.response?.destroy();
+      cancel.request?.destroy();
+    });
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks);
     const isHealth = req.url.split('?')[0] === '/healthz';
     try {
-      const upstream = await requestWorker(req, body, 0, { timeoutMs: isHealth ? HEALTH_RELAY_TIMEOUT_MS : 0 });
+      const upstream = await requestWorker(req, body, 0, { timeoutMs: isHealth ? HEALTH_RELAY_TIMEOUT_MS : 0, cancel });
+      cancel.response = upstream;
+      if (cancel.cancelled) return upstream.destroy();
       if (isHealth) {
         const response = [];
         upstream.on('data', (chunk) => response.push(chunk));
@@ -2313,7 +2097,7 @@ function runShim() {
           const health = JSON.parse(Buffer.concat(response).toString());
           health.supervisorVersion = PLUGIN_VERSION;
           health.supervisorPid = process.pid;
-          health.proxyRecovery = true;
+          health.supervised = true;
           health.compat = { ...compatState };
           res.writeHead(upstream.statusCode || 502, upstream.headers);
           res.end(JSON.stringify(health));
@@ -2323,6 +2107,7 @@ function runShim() {
       res.writeHead(upstream.statusCode || 502, upstream.headers);
       upstream.pipe(res);
     } catch {
+      if (cancel.cancelled) return;
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'model-gateway is restarting; retry this request shortly' } }));
     }
@@ -2380,12 +2165,6 @@ function runShim() {
     return relay(req, res);
   }
 
-  function monitorProxy() {
-    void proxyRecovery.recover().catch((error) => {
-      console.error(`${new Date().toISOString()} model-gateway: proxy recovery failed: ${error.message}`);
-    });
-  }
-
   function listen(port, host, callback) {
     const server = http.createServer(handle);
     server.requestTimeout = 0;
@@ -2400,13 +2179,6 @@ function runShim() {
     try { fs.rmSync(SHIM_FAILURE_PATH); } catch {}
     console.log(`model-gateway shim supervisor listening on 127.0.0.1:${publicShimPort}`);
     startWorker();
-    // US-9: the direct Codex backend needs no claude-code-proxy, so the
-    // supervisor neither starts nor watches one (SQ-493 deletes this branch).
-    if (codexBackendMode() === 'proxy') {
-      monitorProxy();
-      proxyRecoveryTimer = setInterval(monitorProxy, recoveryIntervalMs);
-      proxyRecoveryTimer.unref();
-    }
     // SQ-239: the relay to the worker pools keep-alive sockets in the global agent;
     // drop the idle ones after a sleep or suspend, and leave a lifecycle record so a
     // post-wake incident can be lined up against the gap.
@@ -2475,28 +2247,13 @@ function sessionStartWiringNotice({ readiness, effectiveWiring, projectWirings }
   return `Claude Code is not wired to model-gateway, so your ChatGPT/Codex models are missing from /model. Run \`node "${CLI_PATH}" env --write-project\` to wire this project's .claude/settings.local.json, then restart Claude Code.`;
 }
 
-function loginSuccessMessage({ wired = isWired(), health = null } = {}) {
-  if (wired && health && !shimNeedsRestart(PLUGIN_VERSION, health)) {
-    return 'signed in; the proxy picks up the new credential on the next request';
-  }
-  return 'signed in; run setup once more to finish wiring Claude Code';
-}
-
 const commands = {
   setup: () => setup(),
   login: async () => {
-    if (codexBackendMode() === 'direct') {
-      // US-9: the direct backend uses the Codex CLI's own login in a dedicated
-      // Codex home, pinned per tree; the proxy's ChatGPT OAuth is not involved.
-      const home = suggestedCodexHome() || '<dir>';
-      log(`codex backend: direct. Log in with the Codex CLI into this tree's own Codex home (never ~/.codex): \`CODEX_HOME=${home} codex login\`, then pin it: ${codexAccountSetCommand()}`);
-      return;
-    }
-    if (!fs.existsSync(PROXY_BIN)) die('proxy binary missing, run setup first');
-    const mode = flag('--device') ? 'device' : 'login';
-    const result = spawnSync(PROXY_BIN, ['codex', 'auth', mode], { stdio: 'inherit', windowsHide: true });
-    if (result.status === 0) log(loginSuccessMessage({ health: await fetchShimHealth() }));
-    process.exitCode = result.status == null ? 1 : result.status;
+    // US-9: Codex uses the Codex CLI's own login in a dedicated Codex home,
+    // pinned per tree. model-gateway runs no OAuth flow of its own.
+    const home = suggestedCodexHome() || '<dir>';
+    log(`Log in with the Codex CLI into this tree's own Codex home (never ~/.codex): \`CODEX_HOME=${home} codex login\`, then pin it: ${codexAccountSetCommand()}`);
   },
   start: async () => {
     const result = await startAll({ lifecycleOperation: 'start' });
@@ -2512,6 +2269,7 @@ const commands = {
       process.exitCode = 1;
       return;
     }
+    retireLegacyProxy();
     log('stopped');
   },
   ensure: async ({ lockTimeoutMs } = {}) => {
@@ -2562,22 +2320,9 @@ const commands = {
     process.once('exit', () => releaseEnsureLock(lastOutcome));
     cleanLegacyEnvSettings();
     cleanLegacyGatewayModelCache();
-    sweepOldProxyBinaries();
     sweepOversizedLogs();
     const wired = isWired();
     const initialReadiness = await getCodexReadiness();
-    // US-9: the direct Codex backend has no proxy binary to install, so a tree
-    // without one is not "not set up"; Codex readiness below reports the pin.
-    const directCodex = initialReadiness.checks.backend === 'direct';
-    if (!directCodex && !initialReadiness.checks.proxyBinary) {
-      if (wired) {
-        noticeForUser(initialReadiness.message, { toStderr: true });
-        finish(1, initialReadiness.message);
-      }
-      noticeForUser('model-gateway is installed but not set up. Offer to run its setup (one command; needs a ChatGPT browser sign-in) to put the user\'s ChatGPT/Codex models in the /model picker. See the model-gateway skill.');
-      finish(0, 'model-gateway is installed but not set up.');
-    }
-    if (!directCodex) await restartProxyIfOutdated({ quiet });
     // startAll()'s port-ownership resolution exists to gate lifecycle
     // *mutation* (SQ-23: never kill/replace a listener whose owner can't be
     // confirmed) and, by design, runs unconditionally before anything else
@@ -2593,11 +2338,16 @@ const commands = {
     // (e.g. missing ChatGPT auth) behind "could not confirm the owner of the
     // port". This mirrors what startAll's own health branch would have
     // concluded (health && !shimNeedsRestart), except it doesn't require the
-    // supervisor-only proxyRecovery flag that shimNeedsRestart also checks:
+    // supervisor-only `supervised` flag that shimNeedsRestart also checks:
     // fetchShimHealth here can land on the internal worker port instead of
     // the public supervisor port (see CODEX_GATEWAY_WORKER_PORT), whose bare
     // health never carries that flag even when everything is fine.
-    const alreadyHealthy = initialReadiness.checks.shimRunning && initialReadiness.checks.servingVersionMatches;
+    // SQ-493: never when that shim belongs to another install root. Its
+    // /v1/models is another tree's (usually another account's) roster, and
+    // writeCatalog would copy it into this tree's picker cache. Before SQ-493
+    // the proxy-binary readiness check refused first and hid this.
+    const alreadyHealthy = initialReadiness.checks.shimRunning && initialReadiness.checks.servingVersionMatches
+      && !initialReadiness.checks.foreignShimOwner;
     const result = alreadyHealthy
       ? await writeCatalog().then(() => ({ ok: true, started: [] }), () => ({ ok: true, started: [] }))
       : await startAll({
@@ -2605,6 +2355,9 @@ const commands = {
         lifecycleOperation: 'ensure',
         ...(quiet ? { startupWaitMs: () => quietStartupWaitMsWithinHookBudget() } : {}),
       });
+    // SQ-493: after any supervisor replacement above, so an old supervisor
+    // cannot restart what this stops. Silent unless it removed something.
+    retireLegacyProxy();
     if (!result.ok) {
       if (quiet && result.waitCutShort) {
         if (result.started?.includes('shim') || result.handedOff) {
@@ -2633,7 +2386,6 @@ const commands = {
       noticeForUser(readiness.message, { toStderr: true });
       finish(1, readiness.message);
     }
-    if (!directCodex) warnIfProxyOutdated();
     const effectiveWiring = effectiveBaseUrl();
     if (!wired) {
       noticeForUser(sessionStartWiringNotice({
@@ -2693,7 +2445,6 @@ module.exports = {
   migrateLegacyProjectSettings,
   effectiveBaseUrl,
   sessionStartWiringNotice,
-  loginSuccessMessage,
   disabledSetupMessage,
   gatewayPluginEnablement,
   projectWiringReportLines,
@@ -2724,11 +2475,9 @@ module.exports = {
   semverLt,
   resolveNewestInstalledCliPath,
   staleSessionReloadNotice,
-  oldProxyPath,
-  replaceProxyBinary,
-  restartProxyForVersionChange,
-  restartProxyIfOutdated,
-  sweepOldProxyBinaries,
+  legacyProxyLeftovers,
+  retireLegacyProxy,
+  LEGACY_PROXY_CONFIG_DIR,
   LOG_ROTATION_CAP_BYTES,
   ROTATED_LOG_NAMES,
   rotatableLogPaths,
@@ -2741,21 +2490,13 @@ module.exports = {
   restartSupervisorForVersionMismatch,
   stopShimWithDrain,
   PLUGIN_VERSION,
-  MIN_PROXY_VERSION,
   getCodexReadiness,
   codexAccountCommand,
   codexAccountReportLines,
-  proxyAccountReportLines,
   directSetupAccountLines,
   writeCatalog,
   catalogReadiness,
   getGrokReadiness,
-  setUpstreamBlocked,
-  clearUpstreamBlocked,
-  noteCodexRequestSuccess,
-  hasOpenAiRejectionEvidence,
-  noteCodexUpstreamRejection,
-  CODEX_UPSTREAM_BLOCK_PATH,
   CATALOG_SCHEMA_VERSION,
   codexBaseFromId,
   isGatewayModelId,

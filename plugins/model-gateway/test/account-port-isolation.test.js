@@ -1,7 +1,7 @@
 'use strict';
 
 // SQ-175: two Claude accounts (config dirs) on one machine must not contend for
-// one fixed shim/proxy port, and a port held by another install root must be
+// one fixed shim port (SQ-493 removed the claude-code-proxy port), and a port held by another install root must be
 // reported as exactly that -- not as "a stale shim version" whose prescribed
 // `ensure` can only refuse to stop the foreign process.
 //
@@ -44,10 +44,10 @@ function runIn({ home, configDir, env = {} }, body) {
 
 const PORTS = `
   const r = req('lib/runtime.js');
-  return { shim: r.PUBLIC_SHIM_PORT, worker: r.SHIM_PORT, proxy: r.PROXY_PORT, baseUrl: r.DEFAULT_BASE_URL };
+  return { shim: r.PUBLIC_SHIM_PORT, worker: r.SHIM_PORT, baseUrl: r.DEFAULT_BASE_URL, proxyExports: ['PROXY_PORT', 'PROXY_BIN', 'LEGACY_PROXY_PORT', 'MIN_PROXY_VERSION', 'REPO'].filter((key) => key in r), derived: Object.keys(r.derivedGatewayPorts()) };
 `;
 
-test('SQ-175: two account config dirs get distinct shim and proxy ports', (t) => {
+test('SQ-175: two account config dirs get distinct shim ports', (t) => {
   const home = fixtureHome(t);
   const work = path.join(home, '.iarx', 'claude');
   const personal = path.join(home, '.claude-poindexter');
@@ -58,21 +58,20 @@ test('SQ-175: two account config dirs get distinct shim and proxy ports', (t) =>
   const b = runIn({ home, configDir: personal }, PORTS);
 
   assert.notEqual(a.shim, b.shim, 'two accounts must not share the public shim port');
-  assert.notEqual(a.proxy, b.proxy, 'two accounts must not share the proxy port');
   assert.notEqual(a.baseUrl, b.baseUrl, 'each account wires ANTHROPIC_BASE_URL to its own shim');
   for (const ports of [a, b]) {
     assert.equal(ports.worker, ports.shim);
-    assert.ok(new Set([ports.shim, ports.proxy, 18764, 18765, 18766]).size === 5
-      || (ports.shim === 18764 && ports.proxy === 18765), `derived ports stay off the fixed gateway ports: ${JSON.stringify(ports)}`);
+    assert.ok(![18764, 18765, 18766].includes(ports.shim), `derived ports stay off the fixed gateway ports: ${JSON.stringify(ports)}`);
+    assert.equal(ports.shim % 2, 0, 'the derived shim port keeps its pre-SQ-493 even-port derivation');
   }
   // Deterministic: the same tree always lands on the same pair.
   assert.deepEqual(runIn({ home, configDir: personal }, PORTS), b);
 });
 
-test('SQ-175: the default tree keeps 18764/18765, physically, so existing wiring is unchanged', (t) => {
+test('SQ-175: the default tree keeps 18764, physically, so existing wiring is unchanged', (t) => {
   const home = fixtureHome(t);
   fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
-  assert.deepEqual(runIn({ home }, PORTS), { shim: 18764, worker: 18764, proxy: 18765, baseUrl: 'http://127.0.0.1:18764' });
+  assert.deepEqual(runIn({ home }, PORTS), { shim: 18764, worker: 18764, baseUrl: 'http://127.0.0.1:18764', proxyExports: [], derived: ['shim'] });
   assert.equal(runIn({ home, configDir: path.join(home, '.claude') }, PORTS).shim, 18764);
 
   // ~/.claude as a symlink into an account tree: that tree IS the default tree.
@@ -88,8 +87,9 @@ test('SQ-175: explicit port env overrides still win', (t) => {
   const home = fixtureHome(t);
   const personal = path.join(home, '.claude-poindexter');
   fs.mkdirSync(personal, { recursive: true });
+  // SQ-493: CODEX_GATEWAY_PROXY_PORT is no longer read; it neither breaks nor changes anything.
   const ports = runIn({ home, configDir: personal, env: { CODEX_GATEWAY_PORT: '19001', CODEX_GATEWAY_PROXY_PORT: '19002' } }, PORTS);
-  assert.deepEqual(ports, { shim: 19001, worker: 19001, proxy: 19002, baseUrl: 'http://127.0.0.1:19001' });
+  assert.deepEqual(ports, { shim: 19001, worker: 19001, baseUrl: 'http://127.0.0.1:19001', proxyExports: [], derived: ['shim'] });
 });
 
 test('SQ-175: pre-fix wiring to the shared legacy URL is still the gateway\'s own, so ensure can migrate it', (t) => {
@@ -123,10 +123,8 @@ test('SQ-175: a shim held by a different install root is reported as foreign, no
     const foreign = { pid: 34373, installRoot: ${JSON.stringify(foreignRoot)} };
     const lookup = () => foreign;
     return getCodexReadiness({
-      binaryPresent: true,
-      probeProxyModels: async () => true,
-      authStatus: () => true,
-      shimHealth: { ok: true, supervisorVersion: '0.0.1', proxyRecovery: true },
+      shimHealth: { ok: true, supervisorVersion: '0.0.1', supervised: true },
+      verifyAccount: () => ({ codexHome: '/x/codex', accountId: 'acct-1', email: 'one@example.test' }),
       foreignOwner: (args) => supervision.foreignShimOwner({ ...args, lookup }),
     });
   `);
@@ -162,7 +160,8 @@ test('SQ-175: /healthz identity catches a foreign shim even when its version is 
   assert.equal(result.lookups, 0);
   // The install-root refusal is unchanged in substance and now names the remedy.
   assert.match(result.refusal, /^refusing to stop PID 4242 on :18764; it belongs to a different install root \(\/x\/0\.99\.0\)/);
-  assert.match(result.refusal, /CODEX_GATEWAY_PORT and CODEX_GATEWAY_PROXY_PORT/);
+  assert.match(result.refusal, /CODEX_GATEWAY_PORT/);
+  assert.doesNotMatch(result.refusal, /CODEX_GATEWAY_PROXY_PORT/, 'SQ-493: there is no proxy port to move');
 });
 
 // SQ-476: two callers sharing one physical config dir derived different ports
@@ -187,9 +186,8 @@ test('SQ-476: an overridden HOME derives the same ports for the config dir the p
   const a = runIn({ home: homeA, configDir }, stubPasswdHome + PORTS);
   const b = runIn({ home: homeB, configDir }, stubPasswdHome + PORTS);
   assert.deepEqual(b, a, 'HOME must not move the port of a shared config dir');
-  // homeA/.claude is the config dir, so both callers keep the historic pair.
+  // homeA/.claude is the config dir, so both callers keep the historic port.
   assert.equal(a.shim, 18764);
-  assert.equal(a.proxy, 18765);
 });
 
 test('SQ-476: a uid without a passwd entry falls back to $HOME alone', (t) => {
@@ -198,11 +196,10 @@ test('SQ-476: a uid without a passwd entry falls back to $HOME alone', (t) => {
   const a = runIn({ home: homeA, configDir }, noPasswdEntry + PORTS);
   const b = runIn({ home: homeB, configDir }, noPasswdEntry + PORTS);
   assert.equal(a.shim, 18764, 'the $HOME match still applies');
-  assert.notEqual(b.shim, 18764, 'without either home reaching the tree it gets the derived pair');
-  assert.equal(b.proxy, b.shim + 1);
+  assert.notEqual(b.shim, 18764, 'without either home reaching the tree it gets the derived port');
 });
 
-test('SQ-476: pid records carry the gateway ports; portless records still parse as unknown', (t) => {
+test('SQ-476: pid records carry the shim port; portless records still parse as unknown', (t) => {
   const home = fixtureHome(t);
   const configDir = path.join(home, 'acct');
   fs.mkdirSync(configDir, { recursive: true });
@@ -217,8 +214,9 @@ test('SQ-476: pid records carry the gateway ports; portless records still parse 
       garbage: s.recordedGatewayPorts({ pid: 1, shimPort: 'nope' }),
     };
   `);
-  assert.deepEqual(result.identity, { shimPort: 23456, proxyPort: 23457, stateDir: result.state });
-  assert.deepEqual(result.recorded, { shimPort: 23456, proxyPort: 23457, stateDir: result.state });
+  assert.deepEqual(result.identity, { shimPort: 23456, stateDir: result.state });
+  // SQ-493: a pre-SQ-493 record's proxyPort is ignored, not carried forward.
+  assert.deepEqual(result.recorded, { shimPort: 23456, stateDir: result.state });
   assert.equal(result.portless, null, 'a pre-SQ-476 record has an unknown port, not a broken one');
   assert.equal(result.garbage, null);
 });
@@ -257,7 +255,7 @@ test('SQ-476: only a healthy shim proven to be the recorded guardian\'s gateway 
   assert.deepEqual(result.recordedPortOnly, [18764], 'a ported record probes only the port it names');
   assert.equal(result.healthy.guardianPid, 4242);
   assert.equal(result.healthy.shimPort, 18764);
-  assert.equal(result.healthy.proxyPort, 18765);
+  assert.equal('proxyPort' in result.healthy, false);
   assert.equal(result.healthy.portRecorded, true);
   assert.equal(result.unhealthy, null, 'an unanswering recorded gateway may still be reaped');
   assert.equal(result.otherStateDir, null, 'a shim serving another state dir is not this record\'s gateway');
@@ -267,7 +265,7 @@ test('SQ-476: only a healthy shim proven to be the recorded guardian\'s gateway 
   assert.equal(result.portlessOwn.shimPort, 18764, 'a portless record finds its gateway on a candidate port by identity');
   assert.equal(result.portlessOwn.portRecorded, false);
   assert.equal(result.noGuardian, null);
-  for (const fragment of [':18764/18765', ':23456/23457', 'HOME=/tmp/homeB', result.configDir, 'guardian PID 4242', 'unset its HOME override', 'CODEX_GATEWAY_PORT=18764', 'CODEX_GATEWAY_PROXY_PORT=18765']) {
+  for (const fragment of [':18764', ':23456', 'HOME=/tmp/homeB', result.configDir, 'guardian PID 4242', 'unset its HOME override', 'CODEX_GATEWAY_PORT=18764']) {
     assert.ok(result.warning.includes(fragment), `warning names ${fragment}: ${result.warning}`);
   }
 });
