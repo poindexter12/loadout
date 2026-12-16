@@ -340,6 +340,47 @@ function copilotPolicy(id) {
   };
 }
 
+// ------------------------------------------------------------ Copilot test hosts
+//
+// Tests only. CODEX_GATEWAY_COPILOT_TEST_HOSTS, a JSON object of base URLs
+// ({github, api, copilotApi}), points a spawned gateway's Copilot calls at
+// listen(0) stubs. It reaches copilot-auth as that module's `hosts` option
+// together with a fetch that refuses anything but loopback, so the override can
+// never carry a GitHub token or a Copilot bearer off this machine, and a host
+// it leaves out fails closed instead of reaching GitHub. A value that is set but
+// is not such an object throws: the request worker then refuses the Copilot
+// request rather than fall back to the real hosts.
+const COPILOT_TEST_HOSTS_ENV = 'CODEX_GATEWAY_COPILOT_TEST_HOSTS';
+const COPILOT_TEST_HOST_NAMES = new Set(['github', 'api', 'copilotApi']);
+const LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function isLoopbackUrl(value) {
+  let url;
+  try { url = new URL(String(value)); } catch { return false; }
+  return (url.protocol === 'http:' || url.protocol === 'https:')
+    && LOOPBACK_HOSTNAMES.has(url.hostname.toLowerCase())
+    && !url.username && !url.password;
+}
+
+function copilotTestSessionOptions(env = process.env) {
+  const raw = env[COPILOT_TEST_HOSTS_ENV];
+  if (raw === undefined || raw === '') return {};
+  let hosts = null;
+  try { hosts = JSON.parse(raw); } catch {}
+  if (!hosts || typeof hosts !== 'object' || Array.isArray(hosts)) {
+    throw new TypeError(`${COPILOT_TEST_HOSTS_ENV} must be a JSON object of loopback base URLs`);
+  }
+  for (const [name, value] of Object.entries(hosts)) {
+    if (!COPILOT_TEST_HOST_NAMES.has(name) || !isLoopbackUrl(value)) {
+      throw new TypeError(`${COPILOT_TEST_HOSTS_ENV}.${name} must be one of github, api, copilotApi, set to a loopback http(s) base URL`);
+    }
+  }
+  const fetchImpl = (url, init) => (isLoopbackUrl(url)
+    ? globalThis.fetch(url, init)
+    : Promise.reject(new Error(`${COPILOT_TEST_HOSTS_ENV} confines Copilot calls to loopback`)));
+  return { hosts, fetchImpl };
+}
+
 function resolveGatewayModelPolicy(id) {
   if (typeof id === 'string' && id.startsWith(COPILOT_PREFIX)) return copilotPolicy(id);
   const backendId = gatewayBackendModelId(id);
@@ -424,10 +465,14 @@ function codexAccountSetCommand({ cliPath = CLI_PATH, ...options } = {}) {
   return `node "${cliPath}" codex-account set --codex-home ${suggestedCodexHome(options) || '<dir>'}`;
 }
 
+// Claude Code's gateway discovery cache. Every `copilot-*` row is kept (US-11):
+// its upstream id may name no Claude model (copilot-gpt-*, copilot-gemini-*),
+// yet the gateway serves it like any other row.
 function gatewayDiscoveryModels(models) {
   if (!Array.isArray(models)) return [];
   return models.flatMap((model) => {
-    if (!model || typeof model.id !== 'string' || !/(claude|anthropic)/i.test(model.id)) return [];
+    if (!model || typeof model.id !== 'string') return [];
+    if (!/(claude|anthropic)/i.test(model.id) && !model.id.startsWith(COPILOT_PREFIX)) return [];
     const entry = { id: gatewayClientModelId(model.id) };
     if (typeof model.display_name === 'string') entry.display_name = model.display_name;
     return [entry];
@@ -538,7 +583,8 @@ module.exports = {
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
-  COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, copilotCachedModel, registerCopilotCacheModels,
+  COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
+  registerCopilotCacheModels,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,

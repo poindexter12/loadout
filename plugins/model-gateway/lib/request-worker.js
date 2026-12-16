@@ -13,25 +13,28 @@ const { writeFileAtomically } = require('./atomic-file.js');
 const { createGatewayUsageEmitter, recordRequestBodyHighWater } = require('./usage-observability.js');
 const grokBackend = require('./grok-backend.js');
 const codexBackend = require('./codex-backend.js');
+const copilotBackend = require('./copilot-backend.js');
 const { CodexAccountError, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const { CopilotAuthError, getCopilotSession, invalidateCopilotSession, readCopilotPin } = require('./copilot-auth.js');
+const { readCopilotCache, resolveCopilotModel } = require('./copilot-catalog.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
 const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot } = require('./process-supervision.js');
 const { effectiveBaseUrl, wiredMode } = require('./settings-wiring.js');
 const { detectHostsCompat } = require('./remote-control.js');
-const { codexBaseFromId, ourBaseUrls } = require('./pins.js');
+const { codexBaseFromId, copilotBaseFromId, ourBaseUrls } = require('./pins.js');
 const {
   ANTHROPIC_UPSTREAM, ANTIGRAVITY_ENDPOINT, AUTH_HEADERS, COMPAT_HOST,
   COMPAT_PORT, DISPATCH_ROUTE_CACHE_PATH, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX, LIST_DISPATCH_MODEL,
   PLUGIN_VERSION, PREFIX, PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG,
   REQUEST_ROUTE_LOG_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_PORT, SOCKET_PATH,
   MODEL_WINDOW_POLICY, STATE, syncGatewayDiscoveryCache, TRACE_HEADERS,
-  codexAccountSetCommand, codexContextWindow, codexContextWindowModelId, mkdirs,
+  codexAccountSetCommand, codexContextWindow, codexContextWindowModelId, copilotTestSessionOptions, mkdirs,
   resolveGatewayModelPolicy, resolveNewestInstalledCliPath,
 } = require('./runtime.js');
 // Catalog row/readiness shape is shared with commands.js — see catalog.js. The
 // catalog write/read shells live only in commands.js (SQ-35).
 const {
-  catalogReadiness, codexCatalogRoster, gatewayModel, getGrokReadiness,
+  catalogReadiness, codexCatalogRoster, copilotCatalogRoster, gatewayModel, getGrokReadiness,
 } = require('./catalog.js');
 
 // Both the boot catalog and refreshModels() gate their Grok rows on this, and
@@ -728,13 +731,15 @@ function runWorker() {
     // refreshModels() alike, so this window and the steady state agree.
     // The Codex rows are the pinned account's own roster from the start
     // (codexCatalogRoster reads local files only): an unpinned tree advertises
-    // no Codex rows even for a moment.
+    // no Codex rows even for a moment. The Copilot rows (US-11) likewise come
+    // only from the pinned GitHub login's copilot-models.json.
     data: [
       ...[...codexCatalogRoster().ids, ...(LIST_DISPATCH_MODEL ? ['auto'] : [])].map((id) => gatewayModel(id)),
       ...(grokIsAdvertisable() ? DEFAULT_GROK_MODELS.map((model) => gatewayModel(model.id, 'grok')) : []),
+      ...copilotCatalogRoster().ids.map((id) => gatewayModel(id, 'copilot')),
     ].filter(Boolean),
   };
-  const counters = { models: 0, codex: 0, grok: 0, gemini: 0, anthropic: 0 };
+  const counters = { models: 0, codex: 0, grok: 0, gemini: 0, copilot: 0, anthropic: 0 };
   const dispatchRoutes = new DispatchSessionRouteCache({ cachePath: DISPATCH_ROUTE_CACHE_PATH });
   const usageEmitter = createGatewayUsageEmitter();
   const settingsWiring = wiredMode();
@@ -928,6 +933,9 @@ function runWorker() {
           .filter((id) => typeof id === 'string' && /^gemini-/.test(id));
       }
     } catch { /* antigravity proxy down; advertise none */ }
+    // US-11: the pinned GitHub login's listable copilot-models.json rows, and
+    // nothing for an unpinned tree or a cache another login fetched.
+    const copilotIds = copilotCatalogRoster().ids;
     modelCache = {
       at: Date.now(),
       data: [
@@ -939,6 +947,9 @@ function runWorker() {
           .map((model) => gatewayModel(model.id, 'grok')),
         ...geminiIds
           .map((id) => gatewayModel(id, 'antigravity'))
+          .filter(Boolean),
+        ...copilotIds
+          .map((id) => gatewayModel(id, 'copilot'))
           .filter(Boolean),
       ],
     };
@@ -957,7 +968,7 @@ function runWorker() {
   // dropped on wake.
   createWakeDetector({
     onWake: ({ gapMs }) => {
-      const dropped = dropPooledSockets([httpAgent, httpsAgent, http.globalAgent, https.globalAgent, ...codexBackend.upstreamAgents()]);
+      const dropped = dropPooledSockets([httpAgent, httpsAgent, http.globalAgent, https.globalAgent, ...codexBackend.upstreamAgents(), ...copilotBackend.upstreamAgents()]);
       console.error(`${new Date().toISOString()} model-gateway: worker resumed after a ${Math.round(gapMs / 1000)}s gap (sleep or suspend); dropped ${dropped} pooled idle socket${dropped === 1 ? '' : 's'}`);
     },
   });
@@ -1525,6 +1536,130 @@ function runWorker() {
     });
   }
 
+  // Why a `copilot-*` id did not resolve, from the pinned login's
+  // copilot-models.json. The catalog's own pin reader only explains here; the
+  // auth decision was readCopilotPin's.
+  function copilotModelRefusal(gatewayId, upstreamId, pin) {
+    const { cache, state, cacheLogin } = readCopilotCache({ stateDir: STATE });
+    const row = cache?.models.find((model) => model.id === upstreamId);
+    if (row && row.policyState && row.policyState !== 'enabled') {
+      return copilotBackend.policyDisabledRefusal({ upstreamId, githubLogin: pin.githubLogin, policyState: row.policyState });
+    }
+    if (state === 'pin_mismatch') {
+      return {
+        status: 404,
+        type: 'not_found_error',
+        message: `model-gateway: copilot-models.json was fetched for ${cacheLogin || 'another GitHub login'}, but this tree is pinned to ${pin.githubLogin}, so ${gatewayId} does not resolve. Run \`model-gateway copilot-models refresh\`. No Anthropic fallback was used.`,
+      };
+    }
+    return {
+      status: 404,
+      type: 'not_found_error',
+      message: `model-gateway: ${upstreamId} is not a model the GitHub Copilot seat of ${pin.githubLogin} offers (per copilot-models.json). Run \`model-gateway copilot-models refresh\` to update the list. No Anthropic fallback was used.`,
+    };
+  }
+
+  // copilot-auth log entries name the login, never a token; the cache hit on
+  // every request is left out.
+  function copilotLog(entry) {
+    if (entry?.event === 'copilot.session.cached') return;
+    console.log(`model-gateway: ${JSON.stringify(entry)}`);
+  }
+
+  // US-11 direct backend: a `copilot-*` request goes to this tree's pinned
+  // GitHub Copilot seat (lib/copilot-backend.js), never to Anthropic. Only
+  // /v1/messages is forwarded; /v1/messages/count_tokens is estimated locally,
+  // as for Codex. Order: the pin (copilot-auth's readCopilotPin, never the
+  // catalog's looser reader), then the model from the pinned login's
+  // copilot-models.json (a policy-gated row is refused here, before any network
+  // call), then getCopilotSession, which re-checks the pinned identity before
+  // every token exchange. Each refusal names the command that fixes it.
+  async function forwardCopilotDirect({ req, res, pathOnly, raw, parsed, advertisedModel, upstreamBase, effort, routeTelemetry }) {
+    const writeJson = (status, payload, label) => {
+      const body = JSON.stringify(payload);
+      routeTelemetry.finish(status, label);
+      res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+      res.end(body);
+    };
+    const refuse = ({ status, type, message, code = null }) => (
+      writeJson(status, { type: 'error', error: { type, message, ...(code ? { code } : {}) } }, type)
+    );
+    if (pathOnly === '/v1/messages/count_tokens') {
+      return writeJson(200, { input_tokens: codexBackend.estimateInputTokens(parsed) });
+    }
+    if (pathOnly !== '/v1/messages') {
+      return refuse({
+        status: 404,
+        type: 'not_found_error',
+        message: `model-gateway: ${pathOnly} is not served for Copilot models; the Copilot backend answers only /v1/messages and /v1/messages/count_tokens. No Anthropic fallback was used.`,
+      });
+    }
+    let sessionOptions;
+    try {
+      sessionOptions = { stateDir: STATE, log: copilotLog, ...copilotTestSessionOptions() };
+    } catch (error) {
+      return refuse({ status: 500, type: 'api_error', message: `model-gateway: ${error.message}; no Copilot or Anthropic request was made.` });
+    }
+    let pin;
+    try {
+      pin = readCopilotPin({ stateDir: STATE });
+    } catch (error) {
+      return refuse(copilotBackend.copilotAuthRefusal(error));
+    }
+    if (!pin) {
+      return refuse(copilotBackend.copilotAuthRefusal(new CopilotAuthError(
+        'not_pinned',
+        `No GitHub Copilot account is pinned for this tree, so ${advertisedModel} is unavailable. Run \`model-gateway copilot-account login\` to sign in and pin one.`,
+      )));
+    }
+    const resolved = resolveCopilotModel(parsed.model, { stateDir: STATE });
+    if (!resolved) return refuse(copilotModelRefusal(advertisedModel, upstreamBase, pin));
+    let session;
+    try {
+      session = await getCopilotSession(sessionOptions);
+    } catch (error) {
+      return refuse(copilotBackend.copilotAuthRefusal(error));
+    }
+    if (resolved.endpoint !== 'messages') {
+      // The translated endpoints get the Codex preprocessing: deferred tools
+      // resolved, plan-mode tools hidden from a non-Claude model (escape
+      // hatch CODEX_GATEWAY_KEEP_PLAN_TOOLS=1). The native messages endpoint
+      // gets the client's body untouched apart from the model.
+      resolveCodexDeferredTools(parsed);
+      if (Array.isArray(parsed.tools) && process.env.CODEX_GATEWAY_KEEP_PLAN_TOOLS !== '1') {
+        parsed.tools = parsed.tools.filter((t) => !PLAN_TOOLS.includes(t && t.name));
+      }
+    }
+    counters.copilot++;
+    requestRouteLog(req, 'copilot', resolved.upstreamId, pathOnly, 'direct', effort);
+    const requestBodyBytes = raw?.length || 0;
+    recordRequestBodyHighWater(requestSessionId(req), requestBodyBytes);
+    const usageCapture = usageEmitter.enabled
+      ? usageEmitter.start({
+        payload: parsed,
+        requestBodyBytes,
+        requestHeaders: req.headers,
+        route: { requestedModel: advertisedModel, effectiveModel: resolved.upstreamId, backend: 'copilot', effort, via: 'direct' },
+      })
+      : null;
+    if (usageCapture) res.once('finish', () => usageCapture.finish());
+    return copilotBackend.forwardCopilot({
+      anthropicRequest: parsed,
+      res,
+      resolved,
+      session,
+      log: copilotLog,
+      refreshSession: async () => {
+        invalidateCopilotSession({ stateDir: STATE });
+        return getCopilotSession(sessionOptions);
+      },
+      clientHeaders: req.headers,
+      advertisedModel,
+      routeTelemetry,
+      usageCapture,
+    });
+  }
+
   function routeParsedPayload(req, res, pathOnly, raw, parsedPayload, requestedModel, requestedEffort, routeTelemetry) {
     const routingTable = {
       codex: {
@@ -1725,15 +1860,43 @@ function runWorker() {
               forwardedBody, AUTH_HEADERS, !keepPlanTools, advertisedModel, routeTelemetry, usageCapture);
         },
       },
+      copilot: {
+        forward: () => {
+          const parsed = parsedPayload;
+          const advertisedModel = parsed.model;
+          const upstreamBase = copilotBaseFromId(parsed.model);
+          const effort = typeof parsed.output_config?.effort === 'string' ? parsed.output_config.effort : null;
+          routeTelemetry.setRoute({
+            selectedModel: advertisedModel,
+            effectiveModel: upstreamBase,
+            backend: 'copilot',
+            effort,
+            fallback: false,
+            via: 'direct',
+          });
+          return forwardCopilotDirect({ req, res, pathOnly, raw, parsed, advertisedModel, upstreamBase, effort, routeTelemetry }).catch((error) => {
+            console.error(`model-gateway: Copilot request failed inside the gateway: ${error?.message || error}`);
+            if (res.headersSent) return res.destroy();
+            routeTelemetry.finish(502, 'api_error');
+            const body = JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'model-gateway: the Copilot request failed inside the gateway; no Anthropic fallback was used.' } });
+            res.writeHead(502, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+            return res.end(body);
+          });
+        },
+      },
     };
     const requestedBase = codexBaseFromId(parsedPayload.model);
-    const provider = requestedBase
-      ? 'codex'
-      : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GROK_PREFIX)
-        ? 'grok'
-        : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GEMINI_PREFIX)
-          ? 'antigravity'
-          : null;
+    // `copilot-` sits outside the `claude-` family, so no other rule can claim
+    // a Copilot id; it is still checked first.
+    const provider = copilotBaseFromId(parsedPayload.model)
+      ? 'copilot'
+      : requestedBase
+        ? 'codex'
+        : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GROK_PREFIX)
+          ? 'grok'
+          : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GEMINI_PREFIX)
+            ? 'antigravity'
+            : null;
     const route = provider ? routingTable[provider] : null;
     if (!route) {
       return forwardAnthropicPassthrough(req, res, pathOnly, raw, parsedPayload, requestedModel, requestedEffort, routeTelemetry);
