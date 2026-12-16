@@ -171,40 +171,6 @@ function assertIdentity(account, tokens) {
   }
 }
 
-// --- claude-code-proxy's login (CODEX_GATEWAY_CODEX_BACKEND=proxy) ---------
-//
-// The proxy keeps its own ChatGPT login (~/.config/claude-code-proxy or the
-// macOS Keychain), shared by every tree on the machine, so the escape hatch is
-// only safe when that login is this tree's pinned account. `claude-code-proxy
-// codex auth status` is the authority for which login the proxy serves with:
-// it prints `Account: <chatgpt account id>` (no email). An answer with no
-// Account line, a failed or hung status, or a missing binary is unreadable,
-// and unreadable refuses exactly like a mismatch: never fall back.
-function parseProxyAuthStatus(output) {
-  const match = /^\s*Account:\s*(\S+)\s*$/m.exec(typeof output === 'string' ? output : '');
-  return match ? match[1] : null;
-}
-
-function proxyGuidance(account) {
-  return `Unset CODEX_GATEWAY_CODEX_BACKEND to use the direct Codex backend with this tree's pinned login, or sign claude-code-proxy in as ${account.email} with \`model-gateway login\`.`;
-}
-
-function assertProxyLogin(account, proxyAccountId) {
-  if (typeof proxyAccountId !== 'string' || !proxyAccountId) {
-    throw new CodexAccountError(
-      'proxy-identity-unreadable',
-      `claude-code-proxy's stored ChatGPT login could not be read (\`claude-code-proxy codex auth status\` reported no account), so it cannot be checked against this tree's pinned ${describeIdentity(account.email)}. Refusing the proxy backend. ${proxyGuidance(account)}`,
-    );
-  }
-  if (proxyAccountId !== account.accountId) {
-    throw new CodexAccountError(
-      'proxy-identity-mismatch',
-      `claude-code-proxy's stored ChatGPT login is a different account than this tree's pinned ${describeIdentity(account.email)}. Refusing to send this tree's requests through another account's login. ${proxyGuidance(account)}`,
-    );
-  }
-  return account;
-}
-
 function readAuthFile(codexHome) {
   const file = codexAuthPath(codexHome);
   let text;
@@ -475,13 +441,11 @@ module.exports = {
   CODEX_TOKEN_ENDPOINT,
   CodexAccountError,
   accessTokenExpiresSoon,
-  assertProxyLogin,
   codexAccessToken,
   codexAccountPath,
   codexModelsFromCache,
   decodeJwtPayload,
   isDefaultCodexHome,
-  parseProxyAuthStatus,
   pinCodexAccount,
   readCodexAccount,
   refreshCodexAuth,

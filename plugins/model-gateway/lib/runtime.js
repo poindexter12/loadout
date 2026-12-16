@@ -10,7 +10,7 @@ const { writeFileAtomically } = require('./atomic-file.js');
 // Every gateway path hangs off the active config dir, never a hardcoded
 // ~/.claude. Account trees (a work tree and a personal tree) each run their own
 // gateway, so sharing one STATE dir would mean sharing one pid file, one unix
-// socket, one proxy binary, and one supervisor's view of the proxy port. This
+// socket, and one supervisor's view of the shim port. This
 // precedence matches hooks/registry-writer.js and the installed update.js.
 const CLAUDE_CONFIG_DIR = process.env.MODEL_GATEWAY_CLAUDE_HOME
   || process.env.CLAUDE_CONFIG_DIR
@@ -21,9 +21,10 @@ const BIN_DIR = path.join(STATE, 'bin');
 const WIRING_CONFIG_PATH = path.join(STATE, 'wiring.json');
 const PROJECT_WIRING_REGISTRY_PATH = path.join(STATE, 'wired-projects.json');
 const SHIM_FAILURE_PATH = path.join(STATE, 'shim-supervisor-failure.txt');
-const CODEX_UPSTREAM_BLOCK_PATH = path.join(STATE, 'codex-upstream-blocked.json');
-const PROXY_BIN = path.join(BIN_DIR, 'claude-code-proxy');
-// Ports are per account tree too (SQ-175). A fixed 18764/18765 for every
+// SQ-493: where a pre-SQ-493 gateway downloaded claude-code-proxy. Nothing runs
+// it any more; setup/ensure/stop only retire a leftover copy and its process.
+const LEGACY_PROXY_BIN = path.join(BIN_DIR, 'claude-code-proxy');
+// Ports are per account tree too (SQ-175). A fixed 18764 for every
 // config dir meant whichever account started first owned the listener, and the
 // other account's `ensure` correctly refused to stop a foreign install root's
 // supervisor -- leaving it with no gateway at all, while its sessions (wired to
@@ -33,7 +34,8 @@ const PROXY_BIN = path.join(BIN_DIR, 'claude-code-proxy');
 // The default tree (~/.claude, compared physically so a ~/.claude symlink into
 // an account tree counts as that tree) keeps the historic pair, so an existing
 // single-account install is never rewired. Any other tree gets a deterministic
-// even/odd pair derived from its physical path. The env overrides still win,
+// even port derived from its physical path (the odd port after it was the
+// claude-code-proxy port until SQ-493 and is no longer used). The env override still wins,
 // and remain the remedy for the rare hash collision.
 //
 // "~" is both $HOME and the passwd home (SQ-476). os.homedir() reads $HOME, so a
@@ -43,7 +45,6 @@ const PROXY_BIN = path.join(BIN_DIR, 'claude-code-proxy');
 // home only widens the legacy match: nobody's port moves unless it was already
 // flipping between the two.
 const LEGACY_SHIM_PORT = 18764;
-const LEGACY_PROXY_PORT = 18765;
 const DERIVED_PORT_BASE = 20000;
 const DERIVED_PORT_PAIRS = 4000; // 20000-27999: below every common ephemeral range
 
@@ -61,19 +62,19 @@ function legacyHomeDirs() {
   return [os.homedir(), passwdHomeDir()].filter(Boolean);
 }
 
-// The hash pair for a tree, ignoring the legacy match. Exposed so a caller
+// The hash port for a tree, ignoring the legacy match. Exposed so a caller
 // holding a portless pid record can name both ports its tree may have used.
 function derivedGatewayPorts(configDir = CLAUDE_CONFIG_DIR) {
   const digest = crypto.createHash('sha256').update(physicalConfigDir(configDir)).digest();
   const shim = DERIVED_PORT_BASE + 2 * (digest.readUInt32BE(0) % DERIVED_PORT_PAIRS);
-  return { shim, proxy: shim + 1 };
+  return { shim };
 }
 
 function defaultGatewayPorts(configDir = CLAUDE_CONFIG_DIR, homes = legacyHomeDirs()) {
   const physical = physicalConfigDir(configDir);
   const homeList = (Array.isArray(homes) ? homes : [homes]).filter(Boolean);
   if (homeList.some((home) => physical === physicalConfigDir(path.join(home, '.claude')))) {
-    return { shim: LEGACY_SHIM_PORT, proxy: LEGACY_PROXY_PORT };
+    return { shim: LEGACY_SHIM_PORT };
   }
   return derivedGatewayPorts(physical);
 }
@@ -81,7 +82,6 @@ function defaultGatewayPorts(configDir = CLAUDE_CONFIG_DIR, homes = legacyHomeDi
 const DEFAULT_GATEWAY_PORTS = defaultGatewayPorts();
 const PUBLIC_SHIM_PORT = Number(process.env.CODEX_GATEWAY_PORT || DEFAULT_GATEWAY_PORTS.shim);
 const SHIM_PORT = Number(process.env.CODEX_GATEWAY_WORKER_PORT || PUBLIC_SHIM_PORT);
-const PROXY_PORT = Number(process.env.CODEX_GATEWAY_PROXY_PORT || DEFAULT_GATEWAY_PORTS.proxy);
 const PREFIX = 'claude-';
 const GROK_PREFIX = 'claude-grok-';
 const GEMINI_PREFIX = 'claude-gemini-';
@@ -97,15 +97,8 @@ const CODEX_TIER_SUFFIX_RE = /-(?:ultra)?fast$/;
 // lists `priority` only), so this list is the one rule for both the catalog's
 // `-ultrafast` rows and the direct backend's 400 refusal (US-9).
 const CODEX_ULTRAFAST_MODELS = Object.freeze(['gpt-6-astra', 'gpt-6.1-sol']);
-// US-9 switch: `direct` calls the ChatGPT Codex backend with this tree's pinned
-// login and lists models from that login's models_cache.json; `proxy` is the
-// one-release escape hatch back to claude-code-proxy. Anything else is direct,
-// because the proxy path is the cross-account leak the switch exists to close.
-function codexBackendMode(env = process.env) {
-  return String(env.CODEX_GATEWAY_CODEX_BACKEND || '').trim().toLowerCase() === 'proxy' ? 'proxy' : 'direct';
-}
 // The tier-suffixed ids advertised next to a Codex base id, in the order the
-// proxy roster listed them: `-fast` always, then `-ultrafast` when allowlisted.
+// old claude-code-proxy roster listed them: `-fast` always, then `-ultrafast` when allowlisted.
 function codexTierVariants(id) {
   return [`${id}-fast`, ...(CODEX_ULTRAFAST_MODELS.includes(id) ? [`${id}-ultrafast`] : [])];
 }
@@ -140,14 +133,6 @@ const GROK_ENDPOINT = process.env.CODEX_GATEWAY_GROK_ENDPOINT || grokBackend.GRO
 // Local antigravity-claude-proxy (Anthropic Messages-native; Google OAuth is
 // its own concern). 18766 keeps it off Docker's common 8080 default.
 const ANTIGRAVITY_ENDPOINT = process.env.CODEX_GATEWAY_ANTIGRAVITY_ENDPOINT || 'http://127.0.0.1:18766';
-const REPO = 'raine/claude-code-proxy';
-// Earliest claude-code-proxy release that maps a context overflow to HTTP 413
-// request_too_large (commit 968cbe2, first tagged in v0.1.14; v0.1.13 has none).
-// Below this the proxy signals overflow with an older, differently-shaped error;
-// `ensure` nudges the user (once, fail-soft) to re-run setup, which fetches latest.
-// Compared numerically (see semverLt); a string compare would read '0.1.9' as
-// newer than '0.1.14'.
-const MIN_PROXY_VERSION = '0.1.14';
 const ANTHROPIC_UPSTREAM = process.env.CODEX_GATEWAY_ANTHROPIC_UPSTREAM || 'https://api.anthropic.com';
 const REQUEST_ROUTE_LOG = process.env.CODEX_GATEWAY_REQUEST_LOG !== '0';
 const REQUEST_ROUTE_LOG_PATH = process.env.CODEX_GATEWAY_REQUEST_LOG_PATH || path.join(LOGS, 'request-routes.jsonl');
@@ -179,7 +164,7 @@ const MODEL_WINDOW_POLICY = Object.freeze({
     backend: 'codex',
     backendId: 'default',
     backendWindow: 920000,
-    measurement: 'unmeasured default for Codex proxy rows absent from this table',
+    measurement: 'unmeasured default for Codex rows absent from this table',
     pickerAliasTemplate: 'claude-{backendId}[1m]',
     advertisedWindow: 920000,
     sentry: 'codex-synthetic-413',
@@ -261,9 +246,8 @@ function codexContextWindowModelId(id) {
 }
 
 // Per-model windows from the pinned account's models_cache.json, registered by
-// the direct-mode catalog (lib/catalog.js codexCatalogRoster). Empty in proxy
-// mode and until a direct roster has been read, so those paths resolve exactly
-// as before. Replaced whole on every registration: a model that left the cache
+// the Codex catalog (lib/catalog.js codexCatalogRoster). Empty until a roster
+// has been read, so lookups before then resolve to the static policy. Replaced whole on every registration: a model that left the cache
 // stops overriding the default.
 let codexCacheWindows = new Map();
 
@@ -477,22 +461,22 @@ function readPluginVersion() {
 const PLUGIN_VERSION = readPluginVersion();
 
 function mkdirs() {
-  for (const directory of [STATE, LOGS, BIN_DIR]) fs.mkdirSync(directory, { recursive: true });
+  for (const directory of [STATE, LOGS]) fs.mkdirSync(directory, { recursive: true });
 }
 
 module.exports = {
   ANTHROPIC_UPSTREAM, AUTH_HEADERS, BIN_DIR, CLAUDE_BIN, CODEX_CONTEXT_WINDOWS,
-  CODEX_FAMILY_RE, CODEX_UNKNOWN_MODEL_WINDOW, CODEX_UPSTREAM_BLOCK_PATH, COMPAT_BASE_URL, COMPAT_HOST, COMPAT_PORT,
-  DEFAULT_BASE_URL, DEFAULT_GATEWAY_PORTS, LEGACY_DEFAULT_BASE_URL, LEGACY_PROXY_PORT, LEGACY_SHIM_PORT, MODEL_WINDOW_POLICY,
+  CODEX_FAMILY_RE, CODEX_UNKNOWN_MODEL_WINDOW, COMPAT_BASE_URL, COMPAT_HOST, COMPAT_PORT,
+  DEFAULT_BASE_URL, DEFAULT_GATEWAY_PORTS, LEGACY_DEFAULT_BASE_URL, LEGACY_PROXY_BIN, LEGACY_SHIM_PORT, MODEL_WINDOW_POLICY,
   defaultGatewayPorts, derivedGatewayPorts, legacyHomeDirs, passwdHomeDir, physicalConfigDir,
   ANTIGRAVITY_ENDPOINT, DISPATCH_MODEL_ID, DISPATCH_ROUTE_CACHE_PATH, GATEWAY_MODELS_CACHE, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX,
   HOSTS_BLOCK_END, HOSTS_BLOCK_LINE, HOSTS_BLOCK_START, KNOWN_GOOD_PINS, LEGACY_CODEX_PREFIX,
-  LEGACY_ENV_BLOCK, LIST_DISPATCH_MODEL, LOGS, MIN_PROXY_VERSION, PIN_ALIASES, PIN_CACHE_PATH,
-  PIN_CACHE_TTL_MS, PIN_OVERRIDE_PATH, PIN_PROBE_TIMEOUT_MS, PLUGIN_VERSION, PREFIX, PROXY_BIN,
-  PROXY_PORT, PUBLIC_SHIM_PORT, REPO, REQUEST_ROUTE_LOG, REQUEST_ROUTE_LOG_PATH, LIFECYCLE_LOG_PATH,
+  LEGACY_ENV_BLOCK, LIST_DISPATCH_MODEL, LOGS, PIN_ALIASES, PIN_CACHE_PATH,
+  PIN_CACHE_TTL_MS, PIN_OVERRIDE_PATH, PIN_PROBE_TIMEOUT_MS, PLUGIN_VERSION, PREFIX,
+  PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG, REQUEST_ROUTE_LOG_PATH, LIFECYCLE_LOG_PATH,
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
-  CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexBackendMode, codexTierVariants, registerCodexCacheWindows,
+  CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,

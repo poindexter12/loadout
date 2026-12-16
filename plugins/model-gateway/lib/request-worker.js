@@ -1,6 +1,5 @@
 'use strict';
 
-const { spawn } = require('node:child_process');
 const { StringDecoder } = require('node:string_decoder');
 const crypto = require('node:crypto');
 const dns = require('node:dns');
@@ -14,25 +13,25 @@ const { writeFileAtomically } = require('./atomic-file.js');
 const { createGatewayUsageEmitter, recordRequestBodyHighWater } = require('./usage-observability.js');
 const grokBackend = require('./grok-backend.js');
 const codexBackend = require('./codex-backend.js');
-const { CodexAccountError, assertProxyLogin, parseProxyAuthStatus, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const { CodexAccountError, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
-const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot, probeFailureReason, probeSucceeded, proxyModelsProbe } = require('./process-supervision.js');
+const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot } = require('./process-supervision.js');
 const { effectiveBaseUrl, wiredMode } = require('./settings-wiring.js');
 const { detectHostsCompat } = require('./remote-control.js');
 const { codexBaseFromId, ourBaseUrls } = require('./pins.js');
 const {
-  ANTHROPIC_UPSTREAM, ANTIGRAVITY_ENDPOINT, AUTH_HEADERS, CODEX_FAMILY_RE, CODEX_UPSTREAM_BLOCK_PATH, COMPAT_HOST,
+  ANTHROPIC_UPSTREAM, ANTIGRAVITY_ENDPOINT, AUTH_HEADERS, COMPAT_HOST,
   COMPAT_PORT, DISPATCH_ROUTE_CACHE_PATH, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX, LIST_DISPATCH_MODEL,
-  LOGS, PLUGIN_VERSION, PREFIX, PROXY_BIN, PROXY_PORT, PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG,
+  PLUGIN_VERSION, PREFIX, PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG,
   REQUEST_ROUTE_LOG_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_PORT, SOCKET_PATH,
   MODEL_WINDOW_POLICY, STATE, syncGatewayDiscoveryCache, TRACE_HEADERS,
-  codexAccountSetCommand, codexBackendMode, codexContextWindow, codexContextWindowModelId, mkdirs,
+  codexAccountSetCommand, codexContextWindow, codexContextWindowModelId, mkdirs,
   resolveGatewayModelPolicy, resolveNewestInstalledCliPath,
 } = require('./runtime.js');
 // Catalog row/readiness shape is shared with commands.js — see catalog.js. The
 // catalog write/read shells live only in commands.js (SQ-35).
 const {
-  catalogReadiness, codexCatalogRoster, gatewayModel, getGrokReadiness, readJsonFile,
+  catalogReadiness, codexCatalogRoster, gatewayModel, getGrokReadiness,
 } = require('./catalog.js');
 
 // Both the boot catalog and refreshModels() gate their Grok rows on this, and
@@ -47,191 +46,25 @@ function grokIsAdvertisable() {
   return getGrokReadiness().ready;
 }
 
-// SQ-239: the worker's /healthz used to call a synchronous isAuthed(), a spawnSync of
-// `claude-code-proxy codex auth status`. That reads the macOS Keychain and took 0.7-1s
-// on an awake machine, and spawnSync blocks the worker's whole event loop meanwhile:
-// every request, not only the probe. `ensure` gives /healthz 1000ms. After a wake a
-// slow or locked Keychain held the loop for up to the 15s spawn timeout per probe, so
-// /healthz stopped answering while :PUBLIC_SHIM_PORT stayed bound (the post-sleep
-// wedge). The worker now asks asynchronously and serves the last answer while a
-// refresh runs; only the first answer after boot is awaited.
-function isAuthedAsync({ timeout = 15000, spawnProcess = spawn } = {}) {
-  return new Promise((resolve) => {
-    let output = '';
-    let settled = false;
-    const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
-    let child;
-    try {
-      child = spawnProcess(PROXY_BIN, ['codex', 'auth', 'status'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    } catch { return resolve(false); }
-    // Not unref'd: a hung check must still settle at its timeout even when
-    // nothing else holds the event loop open.
-    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(false); }, timeout);
-    child.stdout?.on('data', (chunk) => { output += chunk; });
-    child.stderr?.on('data', (chunk) => { output += chunk; });
-    child.once('error', () => finish(false));
-    child.once('close', (code) => finish(code === 0 && /account/i.test(output)));
-  });
-}
-
-const AUTH_STATUS_TTL_MS = 60000;
-function createAuthStatusCache({ check = isAuthedAsync, ttlMs = AUTH_STATUS_TTL_MS, now = Date.now } = {}) {
-  let value;
-  let checkedAt = 0;
-  let pending = null;
-  function refresh() {
-    if (!pending) {
-      pending = Promise.resolve()
-        .then(() => check())
-        .then((result) => { value = Boolean(result); checkedAt = now(); return value; }, () => {
-          // A failed check keeps the last answer rather than flipping readiness to
-          // auth-missing on a transient spawn error.
-          checkedAt = now();
-          if (value === undefined) value = false;
-          return value;
-        })
-        .finally(() => { pending = null; });
-    }
-    return pending;
-  }
-  return {
-    status() {
-      if (value === undefined) return refresh();
-      if (now() - checkedAt >= ttlMs) void refresh();
-      return value;
-    },
-    invalidate() { checkedAt = 0; },
-    refresh,
-  };
-}
-const authStatusCache = createAuthStatusCache();
-
-// SQ-501: CODEX_GATEWAY_CODEX_BACKEND=proxy sends Codex requests through
-// claude-code-proxy's own ChatGPT login, which every tree on the machine
-// shares. Before a request is forwarded there, the proxy's login must be this
-// tree's pinned account. readProxyAccountId asks the proxy which account it
-// holds (`codex auth status`, async for the SQ-239 reason above) and resolves
-// the Account id, or null when the binary is missing, the status fails or
-// hangs, or the answer names no account.
-function readProxyAccountId({ timeout = 15000, spawnProcess = spawn, bin = PROXY_BIN } = {}) {
-  return new Promise((resolve) => {
-    let output = '';
-    let settled = false;
-    const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value); } };
-    let child;
-    try {
-      child = spawnProcess(bin, ['codex', 'auth', 'status'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    } catch { return resolve(null); }
-    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(null); }, timeout);
-    child.stdout?.on('data', (chunk) => { output += chunk; });
-    child.stderr?.on('data', (chunk) => { output += chunk; });
-    child.once('error', () => finish(null));
-    child.once('close', (code) => finish(code === 0 ? parseProxyAuthStatus(output) : null));
-  });
-}
-
-// The proxy's account id, re-read at most once per ttlMs and never served
-// stale: past the TTL a request waits for a fresh answer (single flight), so a
-// `codex auth login` into another account is refused within ttlMs, not at the
-// next background refresh.
-const PROXY_IDENTITY_TTL_MS = 30000;
-function createProxyIdentityCache({ read = readProxyAccountId, ttlMs = PROXY_IDENTITY_TTL_MS, now = Date.now } = {}) {
-  let value = null;
-  let checkedAt = -Infinity;
-  let pending = null;
-  return {
-    accountId() {
-      if (now() - checkedAt < ttlMs) return Promise.resolve(value);
-      if (!pending) {
-        pending = Promise.resolve()
-          .then(() => read())
-          .then((result) => (typeof result === 'string' && result ? result : null), () => null)
-          .then((result) => { value = result; checkedAt = now(); return result; })
-          .finally(() => { pending = null; });
-      }
-      return pending;
-    },
-    invalidate() { checkedAt = -Infinity; },
-  };
-}
-
-// Resolves null when the proxy may serve this tree, or the refusal message.
-// The pin is required first (an unpinned tree has no identity to compare), then
-// the proxy's login must be that pinned account. No fallback either way.
-async function proxyCodexRefusal({ readAccount = () => readCodexAccount(), proxyAccountId } = {}) {
-  let account;
-  try {
-    account = readAccount();
-  } catch (error) {
-    const state = error instanceof CodexAccountError ? error.code : 'account-unavailable';
-    const pin = PIN_GUIDANCE_STATES.has(state) ? ` For this tree: \`${codexAccountSetCommand()}\`.` : '';
-    return `Codex dispatch refused: CODEX_GATEWAY_CODEX_BACKEND=proxy needs this tree's pinned Codex account too. ${error?.message || 'The pinned Codex account could not be read.'}${pin} No claude-code-proxy, direct-backend or Anthropic fallback was used.`;
-  }
-  try {
-    assertProxyLogin(account, await proxyAccountId());
-  } catch (error) {
-    return `Codex dispatch refused: ${error?.message || 'claude-code-proxy\'s login could not be checked.'} No direct-backend or Anthropic fallback was used.`;
-  }
-  return null;
-}
-
 const CODEX_READINESS_MESSAGES = {
-  'binary-missing': () => `Codex dispatch refused: claude-code-proxy is missing. Run \`node "${__filename}" setup\`, then retry. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
-  'auth-missing': () => `Codex dispatch refused: ChatGPT sign-in is required. Run \`node "${__filename}" login\`, finish browser OAuth, then run \`node "${__filename}" setup\` and retry. Credentials live in \`~/.config/claude-code-proxy/\`. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
-  // See lib/commands.js for the same clause: the probe reason is what makes a
-  // "not answering" report diagnosable rather than a prompt to go guess (SQ-63).
-  'proxy-down': (checks) => `Codex dispatch refused: claude-code-proxy is not answering on /v1/models${checks?.proxyModelsReason ? ` (${checks.proxyModelsReason})` : ''}. The running shim supervisor retries recovery with bounded backoff; check ${path.join(LOGS, 'guardian.log')} if it does not recover. No Anthropic fallback was used. This tree uses claude-code-proxy only because CODEX_GATEWAY_CODEX_BACKEND=proxy; unset it to use the direct Codex backend, which needs no proxy.`,
   'shim-down': () => `Codex dispatch refused: the model-gateway shim is down. Run \`node "${__filename}" ensure\`, then retry. No Anthropic fallback was used.`,
   // SQ-175: a port held by another install root (usually another Claude account's
   // gateway) used to fall through to serving-version-mismatch, which prescribed an
   // `ensure` that can only refuse to stop the foreign process.
   'foreign-shim-owner': (checks) => foreignShimOwnerMessage(checks?.foreignShimOwner, PUBLIC_SHIM_PORT),
   'serving-version-mismatch': () => `Codex dispatch refused: model-gateway is serving a stale shim version. Run \`node "${resolveNewestInstalledCliPath()}" ensure\`, then retry. No Anthropic fallback was used.`,
-  'upstream-blocked': () => `Codex is blocked by an OpenAI rejection. Run \`node "${__filename}" setup\`; if it persists, wait for a claude-code-proxy update or explicitly re-route this ticket. Codex tickets remain blocked.`,
 };
 
-function readUpstreamBlocked() {
-  const blocked = readJsonFile(CODEX_UPSTREAM_BLOCK_PATH);
-  return blocked?.state === 'upstream-blocked' ? blocked : null;
-}
-
-function setUpstreamBlocked({ statusCode, evidence }) {
-  mkdirs();
-  const blocked = {
-    state: 'upstream-blocked',
-    observedAt: new Date().toISOString(),
-    statusCode,
-    evidence,
-  };
-  fs.writeFileSync(CODEX_UPSTREAM_BLOCK_PATH, JSON.stringify(blocked) + '\n');
-  return blocked;
-}
-
-function clearUpstreamBlocked() {
-  try { fs.rmSync(CODEX_UPSTREAM_BLOCK_PATH); } catch { /* absent */ }
-}
-
-function noteCodexRequestSuccess() {
-  clearUpstreamBlocked();
-}
-
-// The probe itself now lives in lib/process-supervision.js alongside the guardian
-// loop that reads its failure reason. This file used to keep a private
-// byte-identical copy whose `catch { return false; }` threw that reason away (SQ-63).
-
-// ------------------------------------------------ direct Codex readiness (US-9)
+// ------------------------------------------------ Codex readiness (US-9)
 //
-// In direct mode (CODEX_GATEWAY_CODEX_BACKEND unset or "direct") Codex needs no
-// claude-code-proxy, so readiness neither probes the proxy's /v1/models nor asks
-// the proxy binary for its login. It checks what a request needs instead: this
+// Codex requests go straight to the ChatGPT Codex backend (claude-code-proxy was
+// removed in SQ-493), so readiness checks what a request needs: this
 // tree's pinned account (codex-account.json) and a load of that account's
 // auth.json tokens with the identity check, through verifyCodexAccount, so a
 // readiness failure carries the same CodexAccountError code (unpinned,
 // invalid-pin, default-home-refused, auth-missing, auth-invalid,
 // identity-mismatch) a request would be refused with. No network: an access
 // token near expiry is refreshed by the next request, not by a health probe.
-// The proxy-era upstream-blocked marker is not consulted: direct mode never
-// writes it, and a stale one would hold readiness false with nothing to clear it.
 function codexAccountCheck({ verifyAccount = () => verifyCodexAccount() } = {}) {
   try {
     const account = verifyAccount();
@@ -250,25 +83,21 @@ const PIN_GUIDANCE_STATES = new Set(['unpinned', 'invalid-pin', 'default-home-re
 
 function codexAccountRefusal(account) {
   const pin = PIN_GUIDANCE_STATES.has(account?.state) ? ` For this tree: \`${codexAccountSetCommand()}\`.` : '';
-  return `Codex dispatch refused: ${account?.message || 'The pinned Codex account could not be read.'}${pin} No claude-code-proxy or Anthropic fallback was used.`;
+  return `Codex dispatch refused: ${account?.message || 'The pinned Codex account could not be read.'}${pin} No Anthropic fallback was used.`;
 }
 
-const CODEX_READY_MESSAGES = {
-  direct: (checks) => `Codex readiness confirms the pinned Codex account${checks.codexAccount?.email ? ` (${checks.codexAccount.email})` : ''} and its login on disk, the shim, and the serving version; Codex requests go directly to the ChatGPT Codex backend with that login, no claude-code-proxy involved. It does not prove a streaming request will succeed.`,
-  proxy: () => 'Codex readiness confirms local binary, /v1/models, authentication, shim, and serving-version checks. It does not prove a streaming request will succeed.',
-};
+const CODEX_READY_MESSAGE = (checks) => `Codex readiness confirms the pinned Codex account${checks.codexAccount?.email ? ` (${checks.codexAccount.email})` : ''} and its login on disk, the shim, and the serving version; Codex requests go directly to the ChatGPT Codex backend with that login, no claude-code-proxy involved. It does not prove a streaming request will succeed.`;
 
 // Shared by this file and lib/commands.js, which pass their own message tables.
 function codexReadinessMessage(state, checks, messages) {
-  if (state === 'ready') return CODEX_READY_MESSAGES[checks.backend === 'direct' ? 'direct' : 'proxy'](checks);
-  if (checks.backend === 'direct' && checks.codexAccount && !checks.codexAccount.ok && state === checks.codexAccount.state) {
+  if (state === 'ready') return CODEX_READY_MESSAGE(checks);
+  if (checks.codexAccount && !checks.codexAccount.ok && state === checks.codexAccount.state) {
     return codexAccountRefusal(checks.codexAccount);
   }
   return messages[state](checks);
 }
 
-async function directCodexReadiness({
-  binaryPresent = false,
+async function getCodexReadiness({
   shimHealth = undefined,
   fetchHealth = fetchShimHealth,
   foreignOwner = foreignShimOwner,
@@ -283,10 +112,6 @@ async function directCodexReadiness({
     backend: 'direct',
     codexAccount,
     codexAuth: codexAccount.ok,
-    // Reported, never required: direct mode does not start or use the proxy.
-    proxyBinary: Boolean(binaryPresent),
-    proxyModels: null,
-    proxyModelsReason: null,
     shimRunning,
     servingVersion,
     installedVersion: PLUGIN_VERSION,
@@ -295,102 +120,23 @@ async function directCodexReadiness({
   checks.foreignShimOwner = shimRunning
     ? foreignOwner({ health, servingVersionMatches: checks.servingVersionMatches })
     : null;
-  const state = readinessState(checks, null);
+  const state = readinessState(checks);
   return {
     ready: state === 'ready',
     state,
     message: codexReadinessMessage(state, checks, messages),
     checks,
-    upstreamBlocked: null,
     health,
   };
 }
 
-function readinessState(checks, upstreamBlocked) {
-  if (checks.backend === 'direct') {
-    if (checks.foreignShimOwner) return 'foreign-shim-owner';
-    if (!checks.codexAccount?.ok) return checks.codexAccount?.state || 'account-unavailable';
-    if (!checks.shimRunning) return 'shim-down';
-    if (!checks.servingVersionMatches) return 'serving-version-mismatch';
-    return 'ready';
-  }
-  if (!checks.proxyBinary) return 'binary-missing';
-  // Before every other check: a foreign shim on this port also makes the proxy,
-  // auth and version answers describe the other account, not this one.
+function readinessState(checks) {
   if (checks.foreignShimOwner) return 'foreign-shim-owner';
-  if (!checks.proxyModels) return 'proxy-down';
-  if (!checks.codexAuth) return 'auth-missing';
+  if (!checks.codexAccount?.ok) return checks.codexAccount?.state || 'account-unavailable';
   if (!checks.shimRunning) return 'shim-down';
   if (!checks.servingVersionMatches) return 'serving-version-mismatch';
-  if (upstreamBlocked) return 'upstream-blocked';
   return 'ready';
 }
-
-async function getCodexReadiness({
-  backend = codexBackendMode(),
-  binaryPresent = fs.existsSync(PROXY_BIN),
-  probeProxyModels = proxyModelsProbe,
-  authStatus = () => authStatusCache.status(),
-  shimHealth = undefined,
-  fetchHealth = fetchShimHealth,
-  foreignOwner = foreignShimOwner,
-  verifyAccount = undefined,
-} = {}) {
-  if (backend === 'direct') return directCodexReadiness({ binaryPresent, shimHealth, fetchHealth, foreignOwner, verifyAccount });
-  const proxyBinary = Boolean(binaryPresent);
-  const [proxyProbe, health] = await Promise.all([
-    proxyBinary ? probeProxyModels() : false,
-    shimHealth === undefined ? fetchHealth() : shimHealth,
-  ]);
-  // probeSucceeded keeps an injected `async () => true` working alongside the detail
-  // record the real probe returns.
-  const proxyModels = probeSucceeded(proxyProbe);
-  const codexAuth = proxyBinary ? Boolean(await authStatus()) : false;
-  const shimRunning = Boolean(health?.ok);
-  const servingVersion = servingShimVersion(health);
-  const checks = {
-    backend: 'proxy',
-    proxyBinary,
-    proxyModels,
-    proxyModelsReason: proxyModels ? null : probeFailureReason(proxyProbe),
-    codexAuth,
-    shimRunning,
-    servingVersion,
-    installedVersion: PLUGIN_VERSION,
-    servingVersionMatches: shimRunning && servingVersionIsCurrentOrNewer(servingVersion, PLUGIN_VERSION),
-  };
-  checks.foreignShimOwner = shimRunning
-    ? foreignOwner({ health, servingVersionMatches: checks.servingVersionMatches })
-    : null;
-  const upstreamBlocked = readUpstreamBlocked();
-  const state = readinessState(checks, upstreamBlocked);
-  return {
-    ready: state === 'ready',
-    state,
-    message: codexReadinessMessage(state, checks, CODEX_READINESS_MESSAGES),
-    checks,
-    upstreamBlocked,
-    health,
-  };
-}
-
-function hasOpenAiRejectionEvidence(statusCode, headers, body) {
-  if (![401, 403, 429].includes(statusCode)) return false;
-  const headerNames = Object.keys(headers || {});
-  if (headerNames.some((name) => name.toLowerCase().startsWith('x-openai-') || name.toLowerCase() === 'openai-processing-ms')) return true;
-  return /\bopenai\b/i.test(Buffer.from(body || '').toString());
-}
-
-function noteCodexUpstreamRejection(statusCode, headers, body) {
-  if (!hasOpenAiRejectionEvidence(statusCode, headers, body)) return false;
-  const headerNames = Object.keys(headers || {}).map((name) => name.toLowerCase())
-    .filter((name) => name.startsWith('x-openai-') || name === 'openai-processing-ms' || name === 'content-type');
-  const evidence = headerNames.length ? `headers:${headerNames.join(',')}` : 'body:openai';
-  setUpstreamBlocked({ statusCode, evidence });
-  console.error(`model-gateway: Codex request had an unambiguous OpenAI rejection (status ${statusCode}; ${evidence}); readiness is upstream-blocked.`);
-  return true;
-}
-
 
 async function fetchShimHealth() {
   try {
@@ -414,14 +160,8 @@ function servingVersionIsCurrentOrNewer(servingVersion, installedVersion) {
   return true;
 }
 
-// claude-code-proxy v0.1.10 has no /v1/models route, so the shim owns the
-// catalog: $CLAUDE_CONFIG_DIR/model-gateway/models.json if present, else the Codex ids
-// its README documents. A future proxy /v1/models takes precedence over both.
 const PLAN_TOOLS = ['EnterPlanMode', 'ExitPlanMode'];
 
-const DEFAULT_MODELS = [
-  'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna', 'gpt-6-astra',
-];
 const DEFAULT_GROK_MODELS = grokBackend.GROK_MODELS;
 
 const CODEX_SENTRY_ENABLED = process.env.CODEX_GATEWAY_SENTRY !== '0';
@@ -459,119 +199,12 @@ const configuredSseHeartbeatSeconds = Number(process.env.CODEX_GATEWAY_SSE_HEART
 const SSE_HEARTBEAT_MS = Number.isFinite(configuredSseHeartbeatSeconds) && configuredSseHeartbeatSeconds >= 0
   ? configuredSseHeartbeatSeconds * 1000
   : 20000;
-const configuredWebSocketUpgradeRetries = Number(process.env.CODEX_GATEWAY_WS_UPGRADE_RETRIES);
-const WEBSOCKET_UPGRADE_RETRIES = Number.isInteger(configuredWebSocketUpgradeRetries) && configuredWebSocketUpgradeRetries >= 0
-  ? configuredWebSocketUpgradeRetries
-  : 2;
-const configuredWebSocketUpgradeRetryDelayMs = Number(process.env.CODEX_GATEWAY_WS_UPGRADE_RETRY_DELAY_MS);
-const WEBSOCKET_UPGRADE_RETRY_DELAY_MS = Number.isFinite(configuredWebSocketUpgradeRetryDelayMs) && configuredWebSocketUpgradeRetryDelayMs >= 0
-  ? configuredWebSocketUpgradeRetryDelayMs
-  : 250;
-
-// Claude Code's own compaction system prompt, verbatim from the querySource:
-// "compact" call site in CLI 2.1.220. claude-code-proxy keys its compaction
-// handling off the same literal, so the two stay in step.
-const COMPACTION_SYSTEM_PROMPT = 'You are a helpful AI assistant tasked with summarizing conversations.';
-// A Codex compaction turn dies mid-stream far more often than a normal turn,
-// and claude-code-proxy cannot recover it. Its streaming path is WebSocket-only
-// (config.rs codex_transport() defaults to WebSocket; mod.rs routes every
-// stream:true request to live_stream_response), and that path can only retry
-// BEFORE its first non-empty chunk. After that, an upstream socket that closes
-// without a terminal event becomes an SSE error carrying the raw detail slug
-// websocket_missing_terminal (websocket.rs missing_terminal_error), which
-// Claude Code surfaces as a failed compaction. Compaction is one long
-// single-shot generation over the largest body in the session, so it sits in
-// that unrecoverable window for minutes. Buffering the translated stream for
-// compaction only lets us retry the whole turn while the client has seen
-// nothing; normal turns keep streaming live.
-const COMPACT_STREAM_GUARD = process.env.CODEX_GATEWAY_COMPACT_STREAM_GUARD !== '0';
-const configuredCompactStreamRetries = Number(process.env.CODEX_GATEWAY_COMPACT_STREAM_RETRIES);
-const COMPACT_STREAM_RETRIES = Number.isInteger(configuredCompactStreamRetries) && configuredCompactStreamRetries >= 0
-  ? configuredCompactStreamRetries
-  : 2;
-const configuredCompactStreamRetryDelayMs = Number(process.env.CODEX_GATEWAY_COMPACT_STREAM_RETRY_DELAY_MS);
-const COMPACT_STREAM_RETRY_DELAY_MS = Number.isFinite(configuredCompactStreamRetryDelayMs) && configuredCompactStreamRetryDelayMs >= 0
-  ? configuredCompactStreamRetryDelayMs
-  : 250;
-const configuredCompactStreamMaxBytes = Number(process.env.CODEX_GATEWAY_COMPACT_STREAM_MAX_BYTES);
-const COMPACT_STREAM_MAX_BYTES = Number.isFinite(configuredCompactStreamMaxBytes) && configuredCompactStreamMaxBytes > 0
-  ? configuredCompactStreamMaxBytes
-  : 16 * 1024 * 1024;
-// Retrying these would re-send a body the backend has already refused on its
-// merits; they pass straight through to the client instead.
-const COMPACT_FATAL_ERROR_TYPES = new Set([
-  'invalid_request_error',
-  'authentication_error',
-  'permission_error',
-  'not_found_error',
-  'request_too_large',
-  'rate_limit_error',
-  'billing_error',
-]);
-
-function systemPromptText(system) {
-  if (typeof system === 'string') return system;
-  if (!Array.isArray(system)) return '';
-  return system.map((block) => (block && typeof block.text === 'string' ? block.text : '')).join('\n');
-}
-
-function isCompactionRequest(payload) {
-  return !!payload && payload.stream === true
-    && systemPromptText(payload.system).includes(COMPACTION_SYSTEM_PROMPT);
-}
-
-function sseErrorFrame(type, message) {
-  const event = { type: 'error', error: { type, message } };
-  return `event: error\ndata: ${JSON.stringify(event)}\n\n`;
-}
-
-// SQ-22: a bare codex 429 passed through opaquely renders in Claude Code as a
-// self-contradictory Anthropic-usage-limit message (the observed case named
-// "claude-gpt-6-astra" as if it were an Anthropic model over an Anthropic
-// limit), so the gateway names the real source here.
-//
-// On remedies the message deliberately stops short of certainty. All 20 gpt-*
-// picker ids do share one codex backend (see catalog.js / `model-gateway
-// doctor`), but that topology does NOT establish a shared rate pool, and the
-// observed data cuts the other way: on 2026-09-14 gpt-6-astra took 420 429s
-// across 2423 requests while sibling gpt-5.6-luna served 140 requests on the
-// same backend with zero. Throttling looked per-model, not per-account. One
-// day of one account is too thin to promise that, so the text offers a sibling
-// gpt-* as worth trying and a backend change as the reliable escape.
-function codexRateLimitMessage(upstreamBody, headers) {
-  let upstreamDetail = '';
-  try {
-    const parsed = JSON.parse(upstreamBody.toString());
-    const detail = parsed?.error?.message || parsed?.message;
-    if (typeof detail === 'string' && detail) upstreamDetail = ` Upstream said: "${detail}".`;
-  } catch { /* not JSON */ }
-  const retryAfter = headers?.['retry-after'];
-  const retryNote = retryAfter
-    ? ` Upstream sent Retry-After: ${retryAfter}s.`
-    : ' Upstream sent no Retry-After hint.';
-  return 'model-gateway: the codex backend is rate limiting this account '
-    + '(HTTP 429 from OpenAI/Codex — this is the upstream provider\'s limit, not an Anthropic usage limit; '
-    + 'your Claude subscription is unaffected).'
-    + retryNote + upstreamDetail
-    + ' All 20 gpt-* picker models route to this same codex backend, but observed throttling has been per-model '
-    + 'rather than account-wide, so a sibling gpt-* model is worth trying and may well work. The reliable escape '
-    + 'is a different backend: a claude-* model (Anthropic) or grok-4.5 (Grok) do not touch codex at all. '
-    + 'Otherwise wait for the codex rate limit to clear and retry this model.';
-}
-
-function codexRateLimitBody(upstreamBody, headers) {
-  return Buffer.from(JSON.stringify({
-    type: 'error',
-    error: { type: 'rate_limit_error', message: codexRateLimitMessage(upstreamBody, headers) },
-  }));
-}
-
 // SQ-21: a bare Node socket error reaching the client is indistinguishable
-// between "the local proxy is mid-restart and this recovers itself" and "the
-// proxy is dead, go fix it." Transient codes get wording that says wait;
+// between "a local upstream is mid-restart and this recovers itself" and "it
+// is dead, go fix it." Transient codes get wording that says wait;
 // everything else gets a concrete next step. This file has no visibility
-// into the caller's own retry budget (that lives in Claude Code's client and
-// in claude-code-proxy, both out of scope here), so we do not fabricate an
+// into the caller's own retry budget (that lives in Claude Code's client, out
+// of scope here), so we do not fabricate an
 // attempt number — only classify and point at the right command.
 const TRANSIENT_UPSTREAM_CONNECT_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EPIPE']);
 
@@ -592,24 +225,6 @@ function upstreamConnectErrorMessage(e, url) {
   return `model-gateway: ${component} failed${code ? ` (${code})` : ''}: ${e && e.message}. `
     + 'This does not look like a transient restart. Run `model-gateway status` to check its health, '
     + 'or `model-gateway doctor` for a full diagnosis.';
-}
-
-function upstreamErrorMessage(body, statusCode, headers) {
-  if (statusCode === 429) return codexRateLimitMessage(body, headers || {});
-  try {
-    const parsed = JSON.parse(body.toString());
-    const detail = parsed?.error?.message || parsed?.message;
-    if (typeof detail === 'string' && detail) return `model-gateway: upstream returned ${statusCode}: ${detail}`;
-  } catch { /* not JSON */ }
-  return `model-gateway: upstream returned ${statusCode} with no readable error body`;
-}
-
-function noteCompactEvent(attempt, event) {
-  if (!event || typeof event !== 'object') return;
-  if (event.type === 'message_stop') attempt.terminal = true;
-  if (event.type !== 'error') return;
-  attempt.sawError = true;
-  if (COMPACT_FATAL_ERROR_TYPES.has(event.error?.type)) attempt.fatal = true;
 }
 
 const ROUTE_MARKER_RE = /\[(sidequest-route) model=([a-z0-9][a-z0-9.-]{0,63})(?: effort=(low|medium|high|xhigh|max))?\]/g;
@@ -1100,15 +715,6 @@ function createRequestRouteLogWriter({
 function runWorker() {
   process.once('disconnect', () => process.exit(0));
   const writeRequestRouteEntry = createRequestRouteLogWriter();
-  // US-9: which Codex backend this worker serves, fixed for its lifetime (a
-  // switch takes a restart). Direct mode never starts, probes or requires
-  // claude-code-proxy.
-  const codexBackendModeValue = codexBackendMode();
-  const directCodex = codexBackendModeValue === 'direct';
-  // Prime the proxy auth answer so the first /healthz does not wait on the
-  // Keychain. Direct mode never asks the proxy binary anything.
-  if (!directCodex) void authStatusCache.refresh();
-  const proxyIdentity = createProxyIdentityCache();
   let modelCache = {
     at: 0,
     // gatewayModel takes (id, backend); a bare .map(gatewayModel) would pass
@@ -1120,11 +726,11 @@ function runWorker() {
     // Antigravity stays out — its roster is live-only (see refreshModels).
     // The Grok rows are gated on grokIsAdvertisable() here and in
     // refreshModels() alike, so this window and the steady state agree.
-    // In direct mode the Codex rows are the pinned account's own roster from
-    // the start (codexCatalogRoster reads local files only), never the proxy
-    // defaults: an unpinned tree advertises no Codex rows even for a moment.
+    // The Codex rows are the pinned account's own roster from the start
+    // (codexCatalogRoster reads local files only): an unpinned tree advertises
+    // no Codex rows even for a moment.
     data: [
-      ...[...(directCodex ? codexCatalogRoster({ mode: 'direct' }).ids : DEFAULT_MODELS), ...(LIST_DISPATCH_MODEL ? ['auto'] : [])].map((id) => gatewayModel(id)),
+      ...[...codexCatalogRoster().ids, ...(LIST_DISPATCH_MODEL ? ['auto'] : [])].map((id) => gatewayModel(id)),
       ...(grokIsAdvertisable() ? DEFAULT_GROK_MODELS.map((model) => gatewayModel(model.id, 'grok')) : []),
     ].filter(Boolean),
   };
@@ -1287,19 +893,6 @@ function runWorker() {
     return usage;
   }
 
-  function normalizeGenuineContextOverflow(body, sessionId, model) {
-    const text = body.toString();
-    let parsed;
-    try { parsed = JSON.parse(text); } catch { return body; }
-    if (parsed?.error?.type !== 'request_too_large' || typeof parsed.error.message !== 'string') return body;
-    const usage = noteGenuineOverflow(sessionId, model);
-    if (/\d+\s+tokens\s*>\s*\d+\s+tokens/i.test(text)) return body;
-    const maxTokens = codexContextWindow(model);
-    const actualTokens = usage || maxTokens + 1;
-    parsed.error.message += ` (${actualTokens} tokens > ${maxTokens} tokens)`;
-    return Buffer.from(JSON.stringify(parsed));
-  }
-
   function logAdvertisedSentryPolicies() {
     for (const policy of Object.values(MODEL_WINDOW_POLICY)) {
       const sentryPolicy = effectiveCodexSentryPolicy(policy);
@@ -1311,31 +904,11 @@ function runWorker() {
     }
   }
 
-  // Proxy mode: the proxy's /v1/models, else models.json, else DEFAULT_MODELS.
-  async function proxyCodexIds() {
-    let ids = null;
-    try {
-      const r = await fetchUrl(`http://127.0.0.1:${PROXY_PORT}/v1/models`, { timeout: 2500 });
-      if (r.status === 200) {
-        ids = (JSON.parse(r.body.toString()).data || []).map((m) => m.id).filter((id) => /^gpt-/.test(id));
-        if (!ids.length) ids = null;
-      }
-    } catch { /* proxy down or no such route */ }
-    if (!ids) {
-      try { ids = JSON.parse(fs.readFileSync(path.join(STATE, 'models.json'), 'utf8')); } catch { /* absent */ }
-    }
-    // Advertising an id the router can't claim back would hand it to
-    // api.anthropic.com, so a local models.json is held to the same family rule.
-    if (Array.isArray(ids)) ids = ids.filter((id) => typeof id === 'string' && (id === 'auto' || CODEX_FAMILY_RE.test(id)));
-    if (!Array.isArray(ids) || !ids.length) ids = DEFAULT_MODELS;
-    return ids;
-  }
-
   async function refreshModels({ logSentryPolicies = false } = {}) {
-    // Direct mode (US-9): the pinned account's models_cache.json and nothing
-    // else. An unpinned or mismatched tree lists no Codex rows; there is no
-    // fallback to the proxy roster, models.json or DEFAULT_MODELS.
-    const ids = directCodex ? codexCatalogRoster({ mode: 'direct' }).ids : await proxyCodexIds();
+    // US-9: the pinned account's models_cache.json and nothing else. An
+    // unpinned or mismatched tree lists no Codex rows, and there is no
+    // fallback list.
+    const ids = codexCatalogRoster().ids;
     // No Grok CLI auth means every claude-grok-* request would fail at
     // readGrokAuth, so the whole roster is withheld — the live cache included,
     // since a stale models_cache.json outlives the login that filled it.
@@ -1381,12 +954,10 @@ function runWorker() {
   const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64 });
   const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 });
   // SQ-239: see createWakeDetector. Idle upstream sockets pooled before a sleep are
-  // dropped on wake, and the cached auth answer is re-read in the background.
+  // dropped on wake.
   createWakeDetector({
     onWake: ({ gapMs }) => {
       const dropped = dropPooledSockets([httpAgent, httpsAgent, http.globalAgent, https.globalAgent, ...codexBackend.upstreamAgents()]);
-      authStatusCache.invalidate();
-      proxyIdentity.invalidate();
       console.error(`${new Date().toISOString()} model-gateway: worker resumed after a ${Math.round(gapMs / 1000)}s gap (sleep or suspend); dropped ${dropped} pooled idle socket${dropped === 1 ? '' : 's'}`);
     },
   });
@@ -1454,24 +1025,6 @@ function runWorker() {
       }
     }
     return Buffer.from(JSON.stringify(parsed));
-  }
-
-  function isWebSocketUpgradeRejection(statusCode, body) {
-    if (statusCode !== 403) return false;
-    try {
-      const error = JSON.parse(body.toString()).error;
-      return error?.type === 'permission_error' && error.message === 'WebSocket upgrade was rejected';
-    } catch { return false; }
-  }
-
-  function transientWebSocketUpgradeError(attempts) {
-    return Buffer.from(JSON.stringify({
-      type: 'error',
-      error: {
-        type: 'api_error',
-        message: `model-gateway: Codex WebSocket upgrade was temporarily rejected after ${attempts} attempts; retry the request.`,
-      },
-    }));
   }
 
   function createCodexSseTransformer(write, observe, advertisedModel, filterPlanTools) {
@@ -1628,7 +1181,7 @@ function runWorker() {
     arm();
   }
 
-  function forward(clientReq, clientRes, target, body, extraHeaderDrop = [], normalizeContextErrors = false, filterPlanTools = false, sessionId = null, advertisedModel = null, contextModel = null, routeTelemetry = null, usageCapture = null, webSocketUpgradeRetries = 0, compactGuard = null) {
+  function forward(clientReq, clientRes, target, body, extraHeaderDrop = [], filterPlanTools = false, advertisedModel = null, routeTelemetry = null, usageCapture = null) {
     const url = new URL(clientReq.url, target);
     let finishUsage = () => usageCapture?.finish();
     if (usageCapture) clientRes.once('finish', () => finishUsage());
@@ -1642,7 +1195,7 @@ function runWorker() {
       agent: isHttps ? httpsAgent : httpAgent,
     };
     // Only the real-Anthropic passthrough target can recurse into this shim
-    // (the proxy target is always a bare 127.0.0.1 address, never affected).
+    // (the antigravity target is always a bare 127.0.0.1 address, never affected).
     if (compatState.hostsDetected && url.hostname.toLowerCase() === COMPAT_HOST) {
       reqOptions.lookup = anthropicBypass.lookup;
     }
@@ -1651,169 +1204,10 @@ function runWorker() {
       upRes = response;
       const resHeaders = { ...upRes.headers };
       for (const h of ['transfer-encoding', 'connection', 'keep-alive']) delete resHeaders[h];
-      // A compaction retry already committed the SSE status line on an earlier
-      // attempt, so no later attempt may write one. Report the real upstream
-      // status and message in-band instead of crashing on ERR_HTTP_HEADERS_SENT.
-      const successful2xx = upRes.statusCode >= 200 && upRes.statusCode < 300;
-      if (normalizeContextErrors && successful2xx) noteCodexRequestSuccess();
-      const streamedContentType = String(upRes.headers['content-type'] || '').toLowerCase().includes('text/event-stream');
-      if (compactGuard?.headWritten && !(successful2xx && streamedContentType)) {
-        usageCapture?.setResponse(upRes.statusCode, upRes.headers);
-        const chunks = [];
-        let reported = false;
-        const report = () => {
-          if (reported) return;
-          reported = true;
-          routeTelemetry?.finish(upRes.statusCode);
-          // The status line is gone but the sentry's learned ceiling is not.
-          if (normalizeContextErrors && CODEX_SENTRY_ENABLED && upRes.statusCode === 413) noteGenuineOverflow(sessionId, contextModel);
-          if (normalizeContextErrors) noteCodexUpstreamRejection(upRes.statusCode, upRes.headers, Buffer.concat(chunks));
-          clientRes.write(sseErrorFrame('api_error', upstreamErrorMessage(Buffer.concat(chunks), upRes.statusCode, upRes.headers)));
-          clientRes.end();
-        };
-        upRes.on('data', (chunk) => {
-          usageCapture?.noteResponseBytes(chunk.length);
-          chunks.push(chunk);
-        });
-        upRes.on('end', report);
-        upRes.on('error', report);
-        upRes.on('aborted', report);
-        return;
-      }
-      if (normalizeContextErrors && upRes.statusCode === 403) {
-        const chunks = [];
-        upRes.on('data', (chunk) => {
-          usageCapture?.noteResponseBytes(chunk.length);
-          chunks.push(chunk);
-        });
-        upRes.on('error', () => clientRes.destroy());
-        upRes.on('aborted', () => clientRes.destroy());
-        upRes.on('end', () => {
-          const upstreamBody = Buffer.concat(chunks);
-          if (!isWebSocketUpgradeRejection(upRes.statusCode, upstreamBody)) {
-            noteCodexUpstreamRejection(upRes.statusCode, upRes.headers, upstreamBody);
-            usageCapture?.setResponse(upRes.statusCode, upRes.headers);
-            routeTelemetry?.finish(upRes.statusCode);
-            const rewritten = rewriteCodexJson(upstreamBody, advertisedModel, false);
-            resHeaders['content-length'] = rewritten.length;
-            clientRes.writeHead(upRes.statusCode, resHeaders);
-            return clientRes.end(rewritten);
-          }
-          if (webSocketUpgradeRetries < WEBSOCKET_UPGRADE_RETRIES) {
-            return setTimeout(() => forward(clientReq, clientRes, target, body, extraHeaderDrop,
-              normalizeContextErrors, filterPlanTools, sessionId, advertisedModel, contextModel, routeTelemetry,
-              usageCapture, webSocketUpgradeRetries + 1, compactGuard), WEBSOCKET_UPGRADE_RETRY_DELAY_MS);
-          }
-          const transientError = transientWebSocketUpgradeError(webSocketUpgradeRetries + 1);
-          usageCapture?.setResponse(503, resHeaders);
-          routeTelemetry?.finish(503, 'upstream_error');
-          resHeaders['content-length'] = transientError.length;
-          clientRes.writeHead(503, resHeaders);
-          clientRes.end(transientError);
-        });
-        return;
-      }
       usageCapture?.setResponse(upRes.statusCode, upRes.headers);
       upRes.once('end', () => routeTelemetry?.finish(upRes.statusCode));
       upRes.once('aborted', () => routeTelemetry?.finish(upRes.statusCode, 'upstream_aborted'));
       upRes.once('error', () => routeTelemetry?.finish(upRes.statusCode, 'upstream_error'));
-      if (normalizeContextErrors && CODEX_SENTRY_ENABLED && upRes.statusCode === 413) {
-        const chunks = [];
-        let settled = false;
-        const failBufferedResponse = () => {
-          if (settled) return;
-          settled = true;
-          if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'application/json' });
-          clientRes.end(JSON.stringify({
-            type: 'error',
-            error: { type: 'api_error', message: 'model-gateway shim: upstream response ended early' },
-          }));
-        };
-        upRes.on('data', (chunk) => {
-          usageCapture?.noteResponseBytes(chunk.length);
-          chunks.push(chunk);
-        });
-        upRes.on('error', failBufferedResponse);
-        upRes.on('aborted', failBufferedResponse);
-        upRes.on('end', () => {
-          if (settled) return;
-          settled = true;
-          const normalized = rewriteCodexJson(normalizeGenuineContextOverflow(Buffer.concat(chunks), sessionId, contextModel), advertisedModel, false);
-          resHeaders['content-length'] = normalized.length;
-          clientRes.writeHead(413, resHeaders);
-          clientRes.end(normalized);
-        });
-        return;
-      }
-      // SQ-22: a codex 429 must never fall through to the generic buffer
-      // branch below, which would pass the opaque upstream body straight to
-      // the client. Rewrite it here, before that branch's `>= 400` catch-all
-      // can see it.
-      if (normalizeContextErrors && upRes.statusCode === 429) {
-        const chunks = [];
-        upRes.on('data', (chunk) => {
-          usageCapture?.noteResponseBytes(chunk.length);
-          chunks.push(chunk);
-        });
-        upRes.on('error', () => clientRes.destroy());
-        upRes.on('aborted', () => clientRes.destroy());
-        upRes.on('end', () => {
-          const upstreamBody = Buffer.concat(chunks);
-          noteCodexUpstreamRejection(upRes.statusCode, upRes.headers, upstreamBody);
-          const rewritten = codexRateLimitBody(upstreamBody, upRes.headers);
-          resHeaders['content-length'] = rewritten.length;
-          clientRes.writeHead(429, resHeaders);
-          clientRes.end(rewritten);
-        });
-        return;
-      }
-      // Older proxies may signal overflow with a differently-shaped 4xx/5xx.
-      // Buffer only those failures and normalize them to request_too_large.
-      if (normalizeContextErrors && upRes.statusCode >= 400 && upRes.statusCode !== 413) {
-        const chunks = [];
-        let settled = false;
-        const failBufferedResponse = () => {
-          if (settled) return;
-          settled = true;
-          if (!clientRes.headersSent) clientRes.writeHead(502, { 'content-type': 'application/json' });
-          clientRes.end(JSON.stringify({
-            type: 'error',
-            error: { type: 'api_error', message: 'model-gateway shim: upstream response ended early' },
-          }));
-        };
-        upRes.on('data', (chunk) => {
-          usageCapture?.noteResponseBytes(chunk.length);
-          chunks.push(chunk);
-        });
-        upRes.on('error', failBufferedResponse);
-        upRes.on('aborted', failBufferedResponse);
-        upRes.on('end', () => {
-          if (settled) return;
-          settled = true;
-          const upstreamBody = rewriteCodexJson(Buffer.concat(chunks), advertisedModel, false);
-          noteCodexUpstreamRejection(upRes.statusCode, upRes.headers, upstreamBody);
-          const text = upstreamBody.toString();
-          if (/context window|context length|input exceeds|prompt token count|too many tokens/i.test(text)) {
-            const normalized = CODEX_SENTRY_ENABLED
-              ? contextOverflowBody(noteGenuineOverflow(sessionId, contextModel) || codexContextWindow(contextModel) + 1,
-                codexContextWindow(contextModel), 'Input exceeds the model context window; compact and retry.')
-              : JSON.stringify({
-                type: 'error',
-                error: { type: 'request_too_large', message: 'Input exceeds the model context window; compact and retry.' },
-              });
-            clientRes.writeHead(413, {
-              'content-type': 'application/json',
-              'content-length': Buffer.byteLength(normalized),
-              'x-model-gateway-upstream-status': String(upRes.statusCode),
-            });
-            return clientRes.end(normalized);
-          }
-          resHeaders['content-length'] = upstreamBody.length;
-          clientRes.writeHead(upRes.statusCode, resHeaders);
-          clientRes.end(upstreamBody);
-        });
-        return;
-      }
       if (advertisedModel && upRes.statusCode >= 400) {
         const chunks = [];
         upRes.on('data', (chunk) => {
@@ -1834,69 +1228,17 @@ function runWorker() {
         const contentType = String(upRes.headers['content-type'] || '').toLowerCase();
         delete resHeaders['content-length'];
         if (contentType.includes('text/event-stream')) {
-          if (!compactGuard?.headWritten) clientRes.writeHead(upRes.statusCode, resHeaders);
-          if (compactGuard) compactGuard.headWritten = true;
+          clientRes.writeHead(upRes.statusCode, resHeaders);
           keepSseAlive(upRes, clientRes);
-          const attempt = compactGuard
-            ? { chunks: [], bytes: 0, terminal: false, fatal: false, sawError: false, degraded: false }
-            : null;
-          const observeEvent = (attempt || filterPlanTools || (CODEX_SENTRY_ENABLED && sessionId) || usageCapture)
-            ? (event) => {
-              if (attempt) noteCompactEvent(attempt, event);
-              if (filterPlanTools || (CODEX_SENTRY_ENABLED && sessionId)) recordSentryUsage(sessionId, event, contextModel);
-              usageCapture?.observeEvent(event);
-            }
-            : null;
-          const emit = attempt
-            ? (chunk) => {
-              if (attempt.degraded) return clientRes.write(chunk);
-              attempt.chunks.push(chunk);
-              attempt.bytes += Buffer.byteLength(chunk);
-              if (attempt.bytes <= COMPACT_STREAM_MAX_BYTES) return;
-              // Far past any real summary; keep the turn alive rather than
-              // hoard it, and say plainly that retry cover is gone.
-              console.error(`model-gateway: compaction response passed ${COMPACT_STREAM_MAX_BYTES} buffered bytes; streaming the remainder live without retry cover`);
-              attempt.degraded = true;
-              for (const buffered of attempt.chunks) clientRes.write(buffered);
-              attempt.chunks.length = 0;
-            }
-            : (chunk) => clientRes.write(chunk);
-          const filter = createCodexSseTransformer(emit, observeEvent, advertisedModel, filterPlanTools);
+          const observeEvent = usageCapture ? (event) => usageCapture.observeEvent(event) : null;
+          const filter = createCodexSseTransformer((chunk) => clientRes.write(chunk), observeEvent, advertisedModel, filterPlanTools);
           upRes.on('data', (chunk) => {
             usageCapture?.noteResponseBytes(chunk.length);
             filter.write(chunk);
           });
-          if (!attempt) {
-            upRes.on('end', () => { filter.end(); clientRes.end(); });
-            upRes.on('error', () => clientRes.destroy());
-            upRes.on('aborted', () => clientRes.destroy());
-            return;
-          }
-          let settled = false;
-          const settle = () => {
-            if (settled) return;
-            settled = true;
-            filter.end();
-            if (clientRes.destroyed || !clientRes.writable) return;
-            const recoverable = !attempt.terminal && !attempt.fatal && !attempt.degraded;
-            if (recoverable && compactGuard.attempts < COMPACT_STREAM_RETRIES) {
-              compactGuard.attempts++;
-              upRes.destroy();
-              return setTimeout(() => forward(clientReq, clientRes, target, body, extraHeaderDrop,
-                normalizeContextErrors, filterPlanTools, sessionId, advertisedModel, contextModel, routeTelemetry,
-                usageCapture, webSocketUpgradeRetries, compactGuard), COMPACT_STREAM_RETRY_DELAY_MS);
-            }
-            for (const buffered of attempt.chunks) clientRes.write(buffered);
-            if (!attempt.terminal && !attempt.sawError) {
-              const attempts = compactGuard.attempts + 1;
-              clientRes.write(sseErrorFrame('api_error',
-                `model-gateway: the Codex compaction stream ended without a terminal message_stop event after ${attempts} attempt(s); the summary above is incomplete`));
-            }
-            clientRes.end();
-          };
-          upRes.on('end', settle);
-          upRes.on('error', settle);
-          upRes.on('aborted', settle);
+          upRes.on('end', () => { filter.end(); clientRes.end(); });
+          upRes.on('error', () => clientRes.destroy());
+          upRes.on('aborted', () => clientRes.destroy());
           return;
         }
         const chunks = [];
@@ -1917,14 +1259,9 @@ function runWorker() {
       const successful = upRes.statusCode >= 200 && upRes.statusCode < 300;
       clientRes.writeHead(upRes.statusCode, resHeaders);
       if (successful && contentType.includes('text/event-stream')) {
-        if (normalizeContextErrors) keepSseAlive(upRes, clientRes);
-        const observeSentry = normalizeContextErrors && CODEX_SENTRY_ENABLED && sessionId;
-        if (observeSentry || usageCapture) {
+        if (usageCapture) {
           const observer = createSseEventObserver(
-            (event) => {
-              if (observeSentry) recordSentryUsage(sessionId, event, contextModel);
-              usageCapture?.observeEvent(event);
-            },
+            (event) => usageCapture.observeEvent(event),
             usageEmitter.maxResponseBytes,
             () => usageCapture?.markOverflow(),
           );
@@ -2116,12 +1453,11 @@ function runWorker() {
           },
         })
         : null;
-      return forward(req, res, ANTHROPIC_UPSTREAM, raw, [], false, false, null, null, null, routeTelemetry, usageCapture);
+      return forward(req, res, ANTHROPIC_UPSTREAM, raw, [], false, null, routeTelemetry, usageCapture);
   }
 
   // US-9 direct backend: a Codex request goes to the ChatGPT Codex backend with
-  // this tree's pinned login (lib/codex-backend.js), never to claude-code-proxy
-  // and never to Anthropic. The caller has already applied the Codex request
+  // this tree's pinned login (lib/codex-backend.js), never to Anthropic. The caller has already applied the Codex request
   // preprocessing (deferred tools, plan-tool filtering, schema sanitising) and
   // the context sentry. Only two paths exist for a Codex model here:
   // /v1/messages, and /v1/messages/count_tokens, which Codex has no endpoint for
@@ -2149,7 +1485,7 @@ function runWorker() {
       account = readCodexAccount();
     } catch (error) {
       // Unpinned or unreadable pin: refuse before any token read or upstream
-      // call. There is deliberately no fallback to the proxy or to Anthropic.
+      // call. There is deliberately no fallback to Anthropic.
       const refusal = codexAccountRefusal({
         state: error instanceof CodexAccountError ? error.code : 'account-unavailable',
         message: error?.message,
@@ -2182,12 +1518,10 @@ function runWorker() {
       routeTelemetry,
       usageCapture: observer,
       overflowBody,
-    }).then(() => {
-      if (res.statusCode >= 200 && res.statusCode < 300) noteCodexRequestSuccess();
-    }, (error) => {
+    }).catch((error) => {
       console.error(`model-gateway: direct Codex request failed inside the gateway: ${error?.message || error}`);
       if (res.headersSent) return res.destroy();
-      return writeJson(502, { type: 'error', error: { type: 'api_error', message: 'model-gateway: the direct Codex request failed inside the gateway; no claude-code-proxy or Anthropic fallback was used.' } }, 'api_error');
+      return writeJson(502, { type: 'error', error: { type: 'api_error', message: 'model-gateway: the direct Codex request failed inside the gateway; no Anthropic fallback was used.' } }, 'api_error');
     });
   }
 
@@ -2320,27 +1654,7 @@ function runWorker() {
                 },
               })
               : null;
-            if (directCodex) {
-              return forwardCodexDirect({ req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry, usageCapture });
-            }
-            const compactGuard = COMPACT_STREAM_GUARD && pathOnly === '/v1/messages' && isCompactionRequest(parsed)
-              ? { attempts: 0, headWritten: false }
-              : null;
-            // SQ-501: the proxy serves with its own login, so it is used only
-            // when this tree is pinned and that login is the pinned account.
-            return proxyCodexRefusal({ proxyAccountId: () => proxyIdentity.accountId() }).then((refusal) => {
-              if (refusal) {
-                if (usageCapture) res.once('finish', () => usageCapture.finish());
-                const body = JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: `model-gateway: ${refusal}` } });
-                routeTelemetry.finish(401, 'authentication_error');
-                res.writeHead(401, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
-                return res.end(body);
-              }
-              // claude.ai credentials never leave this machine toward the proxy
-              return forward(req, res, `http://127.0.0.1:${PROXY_PORT}`,
-                forwardedBody, AUTH_HEADERS, true, !keepPlanTools, sessionId, advertisedModel, parsed.model, routeTelemetry,
-                usageCapture, 0, compactGuard);
-            });
+            return forwardCodexDirect({ req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry, usageCapture });
         },
       },
       grok: {
@@ -2408,8 +1722,7 @@ function runWorker() {
               : null;
             // claude.ai credentials never leave this machine toward the proxy
             return forward(req, res, ANTIGRAVITY_ENDPOINT,
-              forwardedBody, AUTH_HEADERS, false, !keepPlanTools, null, advertisedModel, parsed.model, routeTelemetry,
-              usageCapture, 0, null);
+              forwardedBody, AUTH_HEADERS, !keepPlanTools, advertisedModel, routeTelemetry, usageCapture);
         },
       },
     };
@@ -2480,17 +1793,11 @@ function runWorker() {
         // caller probing its own port can tell its gateway from another account's.
         stateDir: STATE,
         installRoot: gatewayInstallRoot(),
-        codexBackend: codexBackendModeValue,
         models: modelCache.data.length,
         served: counters,
         draining,
         activeRequests,
         compat: { ...compatState },
-        compaction: {
-          streamGuard: COMPACT_STREAM_GUARD,
-          retries: COMPACT_STREAM_RETRIES,
-          maxBufferedBytes: COMPACT_STREAM_MAX_BYTES,
-        },
         usage: {
           enabled: usageEmitter.enabled,
           endpoint: usageEmitter.endpoint,
@@ -2555,7 +1862,7 @@ function runWorker() {
   mainServer.listen(SHIM_PORT, '127.0.0.1', () => {
     const shimPort = mainServer.address().port;
     process.send?.({ type: 'listening', port: shimPort });
-    console.log(`model-gateway shim listening on 127.0.0.1:${shimPort} (default transport; proxy :${PROXY_PORT}, anthropic ${ANTHROPIC_UPSTREAM})`);
+    console.log(`model-gateway shim listening on 127.0.0.1:${shimPort} (default transport; anthropic ${ANTHROPIC_UPSTREAM})`);
   });
 
   // Secondary transport: TCP above is what default wiring actually points
@@ -2603,12 +1910,11 @@ function runWorker() {
 }
 
 module.exports = {
-  createAuthStatusCache, createHostsBypassResolver, createProxyIdentityCache, proxyCodexRefusal, readProxyAccountId, createRequestRouteLogWriter, effectiveCodexSentryPolicy, gatewayModel, getCodexReadiness, isAuthedAsync, runWorker,
+  createHostsBypassResolver, createRequestRouteLogWriter, effectiveCodexSentryPolicy, gatewayModel, getCodexReadiness, runWorker,
   probeUnixSocketLive, reclaimStaleUnixSocket,
-  codexRateLimitBody, codexRateLimitMessage, upstreamConnectErrorMessage,
+  upstreamConnectErrorMessage,
   // Shared with lib/commands.js, which imports these instead of keeping copies (SQ-35).
   DispatchSessionRouteCache, dispatchModelFromRawBody, dispatchRouteFromMessages, fetchShimHealth,
-  servingShimVersion, readUpstreamBlocked, setUpstreamBlocked, clearUpstreamBlocked, noteCodexRequestSuccess,
-  readinessState, hasOpenAiRejectionEvidence, noteCodexUpstreamRejection,
-  codexAccountCheck, codexAccountRefusal, codexReadinessMessage, directCodexReadiness,
+  servingShimVersion, readinessState,
+  codexAccountCheck, codexAccountRefusal, codexReadinessMessage,
 };
