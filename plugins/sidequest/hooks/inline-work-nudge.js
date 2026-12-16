@@ -30,6 +30,9 @@ var HOOK_SQLITE_BUSY_TIMEOUT_MS = 1500;
 function hookName() {
   return import_node_path.default.basename(process.argv[1] || "hook", ".js");
 }
+var TICKET_LOCK_WAIT_POLICY_KEY = /* @__PURE__ */ Symbol.for("sidequest.ticket-lock-wait-policy");
+var HOOK_TICKET_LOCK_WAIT_MS = 4e3;
+Reflect.set(globalThis, TICKET_LOCK_WAIT_POLICY_KEY, Object.freeze({ label: "hook", waitMs: HOOK_TICKET_LOCK_WAIT_MS }));
 function installBudget(onExhausted) {
   Reflect.set(globalThis, SQLITE_BUSY_POLICY_KEY, Object.freeze({
     label: "hook",

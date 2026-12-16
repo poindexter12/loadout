@@ -25,6 +25,16 @@ function hookName(): string {
   return path.basename(process.argv[1] || 'hook', '.js');
 }
 
+// The per-ticket FILE lock is a second wait, outside SQLite's busy handling: the store's acquisition waits up to
+// 30s for a live owner. Inside a 10s hook that wait ends in Claude Code killing the hook, and a killed PreToolUse
+// hook allows the call having checked and recorded nothing (SQ-498: the Agent launch went unrecorded, so
+// WorktreeCreate refused `dispatch_binding_unavailable`). Bounded here, the store answers `busy` while the hook
+// can still refuse or explain. lib/store/locks reads it at every acquisition.
+const TICKET_LOCK_WAIT_POLICY_KEY = Symbol.for('sidequest.ticket-lock-wait-policy');
+export const HOOK_TICKET_LOCK_WAIT_MS = 4_000;
+
+Reflect.set(globalThis, TICKET_LOCK_WAIT_POLICY_KEY, Object.freeze({ label: 'hook', waitMs: HOOK_TICKET_LOCK_WAIT_MS }));
+
 function installBudget(onExhausted: (error: Error) => never): void {
   Reflect.set(globalThis, SQLITE_BUSY_POLICY_KEY, Object.freeze({
     label: 'hook',

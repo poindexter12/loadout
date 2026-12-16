@@ -112,6 +112,10 @@ function worktreeSetupDeadlineMs(environment = process.env) {
 }
 
 // src/hooks/worktree-create.ts
+Reflect.set(globalThis, /* @__PURE__ */ Symbol.for("sidequest.ticket-lock-wait-policy"), Object.freeze({
+  label: "worktree-create",
+  waitMs: Math.max(1e3, Math.floor(worktreeCreateHookTimeoutMs() / 4))
+}));
 var leaseKernel = require(runtimeModule("kernel/worktree"));
 function git(repository, args) {
   return (0, import_node_child_process.execFileSync)("git", args, {
@@ -286,7 +290,9 @@ async function createWorktreeMain() {
   const worktrees = require(runtimeModule("worktrees"));
   const binding = bindCreation(cwdRepositoryFor(cwd), sessionId, name, worktrees.namedWorktreePath);
   if (!binding.ok || !binding.ref || !binding.baseline || !binding.repository || !binding.worktree) {
-    throw refuseCreation(binding.reason || "dispatch binding is incomplete", sessionId, null);
+    const reason = `${binding.reason || "dispatch binding is incomplete"}${binding.detail ? ` (${binding.detail})` : ""}`;
+    if (binding.reason === "dispatch_binding_busy") throw new Error(`worktree lease refused creation: ${reason}`);
+    throw refuseCreation(reason, sessionId, null);
   }
   const boundCreation = {
     ...binding,

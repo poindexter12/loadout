@@ -1,4 +1,5 @@
 "use strict";
+const DEFAULT_TICKET_LOCK_WAIT_MS = 3e4;
 function createLocks(dependencies) {
   const { fs, path, ticketsDir, transaction, inTransaction } = dependencies;
   function ticketLockPath(slug, id) {
@@ -7,6 +8,11 @@ function createLocks(dependencies) {
   const lockSleep = new Int32Array(new SharedArrayBuffer(4));
   function busyWait(ms) {
     Atomics.wait(lockSleep, 0, 0, ms);
+  }
+  function ticketLockWaitMs() {
+    const policy = Reflect.get(globalThis, /* @__PURE__ */ Symbol.for("sidequest.ticket-lock-wait-policy"));
+    const waitMs = Number(policy?.waitMs);
+    return Number.isFinite(waitMs) && waitMs > 0 ? Math.min(waitMs, DEFAULT_TICKET_LOCK_WAIT_MS) : DEFAULT_TICKET_LOCK_WAIT_MS;
   }
   function testClaimLockDelayMs() {
     const delay = Number(process.env.SIDEQUEST_TEST_CLAIM_LOCK_DELAY_MS);
@@ -54,11 +60,11 @@ function createLocks(dependencies) {
     return ownerTokenValue(ownerToken) != null && owner?.token === ownerTokenValue(ownerToken);
   }
   function acquireLock(lockPath, options = {}) {
-    const STALE_LOCK_MS = 3e4;
     const RETRY_MS = 10;
-    const MAX_ATTEMPTS = options.wait === false ? 2 : STALE_LOCK_MS / RETRY_MS;
+    const MAX_ATTEMPTS = options.wait === false ? 2 : Number.POSITIVE_INFINITY;
+    const deadline = Date.now() + ticketLockWaitMs();
     const ownerToken = newLockOwnerToken();
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS && (attempt < 2 || Date.now() < deadline); attempt++) {
       try {
         const fd = fs.openSync(lockPath, "wx");
         try {

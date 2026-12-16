@@ -1,5 +1,7 @@
 'use strict';
 
+const DEFAULT_TICKET_LOCK_WAIT_MS = 30000;
+
 function createLocks(dependencies: any) {
   const { fs, path, ticketsDir, transaction, inTransaction } = dependencies;
 
@@ -11,6 +13,18 @@ function createLocks(dependencies: any) {
 
   function busyWait(ms?: any) {
     Atomics.wait(lockSleep, 0, 0, ms);
+  }
+
+  // How long a ticket file lock acquisition waits for a live owner before reporting busy. 30s is the server's
+  // wait, and also the age past which an ownerless lock counts as stale. A hook cannot afford it: Claude Code
+  // kills a 10s hook mid-wait, and a killed PreToolUse hook on Agent ALLOWS the spawn having recorded nothing,
+  // so WorktreeCreate later found no launched dispatch and refused `dispatch_binding_unavailable` (SQ-498).
+  // A hook installs a shorter wait under this global key (hooks/shared/sqlite-budget, worktree-create) and
+  // then gets `busy` back while it still has time to say so.
+  function ticketLockWaitMs() {
+    const policy = Reflect.get(globalThis, Symbol.for('sidequest.ticket-lock-wait-policy'));
+    const waitMs = Number(policy?.waitMs);
+    return Number.isFinite(waitMs) && waitMs > 0 ? Math.min(waitMs, DEFAULT_TICKET_LOCK_WAIT_MS) : DEFAULT_TICKET_LOCK_WAIT_MS;
   }
 
   function testClaimLockDelayMs() {
@@ -66,11 +80,11 @@ function createLocks(dependencies: any) {
   }
 
   function acquireLock(lockPath?: any, options: any = {}) {
-    const STALE_LOCK_MS = 30000;
     const RETRY_MS = 10;
-    const MAX_ATTEMPTS = options.wait === false ? 2 : STALE_LOCK_MS / RETRY_MS;
+    const MAX_ATTEMPTS = options.wait === false ? 2 : Number.POSITIVE_INFINITY;
+    const deadline = Date.now() + ticketLockWaitMs();
     const ownerToken = newLockOwnerToken();
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    for (let attempt = 0; attempt < MAX_ATTEMPTS && (attempt < 2 || Date.now() < deadline); attempt++) {
       try {
         const fd = fs.openSync(lockPath, 'wx');
         try {
