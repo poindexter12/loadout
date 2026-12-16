@@ -338,3 +338,86 @@ test('the suggested Codex home follows the tree\'s physical config dir', (t) => 
   assert.equal(suggestedCodexHome({ configDir: path.join(home, '.poindexter', 'claude'), homedir: home }), path.join(home, '.poindexter', 'codex'), 'the poindexter tree, real at ~/.claude-poindexter');
   assert.equal(suggestedCodexHome({ configDir: path.join(home, 'plain'), homedir: home }), null, 'no account in the path, no suggestion');
 });
+
+// ------------------------------------------------ US-11 copilot line (SQ-508)
+//
+// doctor prints one Copilot line: `copilot: <login> (<seat>), N models`,
+// `copilot: not logged in`, or `copilot: pin mismatch (...)`. It reads the pin,
+// the token file and the model cache, and only for a pinned tree with a saved
+// token exchanges that token for the seat. It never starts a device flow, and
+// it never prints the token. The fake GitHub below is injected as
+// copilotFetch; nothing reaches github.com.
+
+const COPILOT_TOKEN = 'gho_SENTINELdoctorGithubToken01';
+const COPILOT_BEARER = 'tid=SENTINEL-doctor-bearer;exp=1';
+const COPILOT_ALICE = { login: 'alice-work', id: 1001 };
+
+function copilotTree(t, { pin = true, token = true, cacheLogin = COPILOT_ALICE.login } = {}) {
+  const tree = accountTree(t);
+  if (pin) {
+    writeJson(path.join(tree.state, 'copilot-account.json'), {
+      provider: 'copilot', host: 'github.com', githubLogin: COPILOT_ALICE.login, githubUserId: COPILOT_ALICE.id, pinnedAt: '2026-12-16T00:00:00.000Z',
+    });
+  }
+  if (token) {
+    writeJson(path.join(tree.state, 'copilot', 'github-token.json'), {
+      host: 'github.com', githubLogin: COPILOT_ALICE.login, githubUserId: COPILOT_ALICE.id, token: COPILOT_TOKEN, savedAt: '2026-12-16T00:00:00.000Z',
+    });
+  }
+  if (cacheLogin) {
+    const row = (id) => ({ id, name: id, vendor: null, endpoints: [], contextWindow: 200000, maxOutput: 32000, tools: true, vision: false, policyState: null });
+    writeJson(path.join(tree.state, 'copilot-models.json'), {
+      fetchedAt: Date.now(), githubLogin: cacheLogin, models: [row('claude-sonnet-4.5'), row('gpt-5'), { ...row('gemini-3-pro'), policyState: 'disabled' }],
+    });
+  }
+  return { ...tree, callsFile: path.join(tree.root, 'copilot-calls.json') };
+}
+
+// doctor() with a scripted GitHub as copilotFetch, recording every path it hits.
+function copilotDoctor(tree) {
+  const exchange = { token: COPILOT_BEARER, expires_at: Math.floor(Date.now() / 1000) + 3600, refresh_in: 1500, endpoints: { api: 'https://api.individual.githubcopilot.com' }, sku: 'monthly_subscriber' };
+  const script = [
+    'const fs = require("node:fs");',
+    'const calls = [];',
+    'const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });',
+    'const copilotFetch = async (url, init = {}) => {',
+    '  const target = new URL(url);',
+    `  calls.push(target.pathname); fs.writeFileSync(${JSON.stringify(tree.callsFile)}, JSON.stringify(calls));`,
+    '  const credential = String((init.headers || {}).authorization || "").replace(/^token /, "");',
+    `  if (target.pathname === "/user") return credential === ${JSON.stringify(COPILOT_TOKEN)} ? json(200, ${JSON.stringify(COPILOT_ALICE)}) : json(401, { message: "Bad credentials" });`,
+    `  if (target.pathname === "/copilot_internal/v2/token") return json(200, ${JSON.stringify(exchange)});`,
+    '  return json(404, { message: "unexpected" });',
+    '};',
+    `require(${JSON.stringify(COMMANDS)}).commands.doctor({ copilotFetch });`,
+  ].join('\n');
+  const result = spawnDirect(tree, ['-e', script]);
+  const calls = fs.existsSync(tree.callsFile) ? JSON.parse(fs.readFileSync(tree.callsFile, 'utf8')) : [];
+  return { ...result, calls };
+}
+
+test('doctor prints `copilot: <login> (<seat>), N models` for a pinned, logged-in tree and never prints the token', (t) => {
+  const tree = copilotTree(t);
+  const { output, calls } = copilotDoctor(tree);
+  assert.match(output, /^copilot: alice-work \(individual\), 2 models$/m, output);
+  assert.deepEqual(calls, ['/user', '/copilot_internal/v2/token'], 'doctor exchanges the saved token for the seat and nothing else');
+  assert.equal(output.includes('SENTINEL'), false, 'no GitHub token or Copilot bearer in doctor output');
+});
+
+test('doctor says `copilot: not logged in` or `copilot: pin mismatch` without starting a device flow', (t) => {
+  const unpinned = copilotDoctor(copilotTree(t, { pin: false, token: false, cacheLogin: null }));
+  assert.match(unpinned.output, /^copilot: not logged in$/m, unpinned.output);
+  assert.deepEqual(unpinned.calls, [], 'an unpinned tree makes no network call at all');
+
+  const noToken = copilotDoctor(copilotTree(t, { token: false }));
+  assert.match(noToken.output, /^copilot: not logged in \(pinned to alice-work, but no usable GitHub token is saved; run `model-gateway copilot-account login`\)$/m, noToken.output);
+  assert.deepEqual(noToken.calls, []);
+
+  const mismatch = copilotDoctor(copilotTree(t, { cacheLogin: 'bob-personal' }));
+  assert.match(mismatch.output, /^copilot: pin mismatch \(cache for bob-personal, pinned alice-work\); run `model-gateway copilot-models refresh`$/m, mismatch.output);
+  assert.deepEqual(mismatch.calls, []);
+
+  for (const { output, calls } of [unpinned, noToken, mismatch]) {
+    assert.equal(calls.includes('/login/device/code'), false, 'doctor never starts a device flow');
+    assert.equal(output.includes('SENTINEL'), false);
+  }
+});
