@@ -8,24 +8,41 @@ const { cachedProbe, digest } = require('./probe-cache.js');
 
 const DOCTOR_TIMEOUT_MS = 3000;
 const MAX_DIAGNOSTIC_LENGTH = 240;
-// Doctor reports live runtime state (proxy answering, codex auth), so its answer is trusted for ten minutes: long
-// enough that back-to-back starts and resumes spawn nothing, short enough that one stale start is the most a
-// changed state can hide. That holds for a doctor that ran and said something is wrong (doctor-exit) as much as for
-// a healthy one: a broken install stays broken until someone fixes it, and re-running doctor on every start would
-// keep the exec fan-out this cache exists to remove. A check that got no answer at all (timeout, spawn error, empty
-// output) is never fresh: it is served once and refreshed in the background, because it says nothing about the
-// gateway and the next start should not repeat it.
+// Doctor reports live runtime state (shim running, the pinned Codex login), so its answer is trusted for ten
+// minutes: long enough that back-to-back starts and resumes spawn nothing, short enough that one stale start is the
+// most a changed state can hide. That holds for a doctor that ran and said something is wrong (doctor-exit) as much
+// as for a healthy one: a broken install stays broken until someone fixes it, and re-running doctor on every start
+// would keep the exec fan-out this cache exists to remove. A check that got no answer at all (timeout, spawn error,
+// empty output) is never fresh: it is served once and refreshed in the background, because it says nothing about
+// the gateway and the next start should not repeat it.
 const GATEWAY_CHECK_TTL_MS = 10 * 60 * 1000;
 
+// The doctor lines this check reads. model-gateway 0.57.0 (SQ-493) removed claude-code-proxy, so a healthy doctor
+// has no proxy, `version:` or `codex auth:` line any more: the Codex login is reported by the `codex account:` and
+// `codex login:` lines. Proxy-era lines an older model-gateway still prints are ignored, never required or judged,
+// so neither generation produces a finding about a proxy. The `copilot:` line is opt-in state and decides nothing
+// here. test/session-start-freshness.test.js pins each phrasing against model-gateway's lib/commands.js, so a
+// rewording there fails loudly instead of going quiet.
+const SHIM_RUNNING = /^shim \(model router\).*running/im;
+const CODEX_LOGIN_OK = /^codex login: .+ is the pinned identity\b/m;
+const CODEX_LOGIN_REFUSED = /^codex (?:account: NOT PINNED|login: REFUSED)\b/m;
+// Proxy-era model-gateway (before 0.57.0) printed its login as `codex auth: authenticated` or `codex auth: MISSING`.
+const LEGACY_CODEX_AUTH = /^codex auth:\s*(.+)$/m;
+
+function codexAuthState(output) {
+  const legacy = output.match(LEGACY_CODEX_AUTH)?.[1];
+  const legacyOk = legacy !== undefined && /authenticated/i.test(legacy) && !/not authenticated/i.test(legacy);
+  if (CODEX_LOGIN_REFUSED.test(output) || (legacy !== undefined && !legacyOk)) return false;
+  if (CODEX_LOGIN_OK.test(output) || legacyOk) return true;
+  // No Codex login line at all says nothing either way, so it is not reported as unauthenticated.
+  return undefined;
+}
+
 function parseGatewayDoctorOutput(output) {
-  const auth = output.match(/^codex auth:\s*(.+)$/m)?.[1];
-  return {
-    available: true,
-    proxyVersion: output.match(/^version:.*?(\d+\.\d+\.\d+\S*)\s*$/m)?.[1],
-    auth: /authenticated/i.test(auth || '') && !/not authenticated/i.test(auth || ''),
-    proxy: /^proxy \(claude-code-proxy\).*(answering \/v1\/models|running)/im.test(output),
-    shim: /^shim \(model router\).*running/im.test(output),
-  };
+  const parsed = { available: true, shim: SHIM_RUNNING.test(output) };
+  const auth = codexAuthState(output);
+  if (auth !== undefined) parsed.auth = auth;
+  return parsed;
 }
 
 function doctorOutput(result) {
@@ -37,7 +54,7 @@ function compactDiagnostic(output) {
     .split(/\r?\n/)
     .map((line) => line.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim())
     .filter((line) => line && !/(?:token|secret|password|authorization|bearer)/i.test(line));
-  const diagnostic = candidates.find((line) => /(?:error|down|missing|unavailable|failed|not authenticated|not wired)/i.test(line)) || candidates[0] || '';
+  const diagnostic = candidates.find((line) => /(?:error|down|missing|unavailable|failed|not authenticated|not wired|not pinned|refused)/i.test(line)) || candidates[0] || '';
   return diagnostic.slice(0, MAX_DIAGNOSTIC_LENGTH);
 }
 
@@ -88,10 +105,16 @@ function gatewayCheckTtl(check) {
   return ANSWERED_STATES.has(check?.state) ? GATEWAY_CHECK_TTL_MS : 0;
 }
 
+// Bumped whenever parseGatewayDoctorOutput changes what it returns, so an entry an older parser wrote is a miss.
+// Version 2 is SQ-518: the proxy-era parser read model-gateway 0.57.0's output as `auth: false` (no `codex auth:`
+// line), and without the bump that entry would be served as healthy-but-unauthenticated for up to ten minutes.
+const GATEWAY_PARSE_VERSION = 2;
+
 // The install path and version name the doctor binary itself: an update installs a new path, and an old install's
-// answer about its proxy floor is wrong for the new one, so a changed install is a miss and runs live.
+// answer is wrong for the new one, so a changed install is a miss and runs live. The parse version does the same
+// for a quartermaster update that changes how doctor's answer is read.
 function gatewayCacheKey(gateway) {
-  return JSON.stringify([path.resolve(gateway.installPath), gateway.version || null]);
+  return JSON.stringify([path.resolve(gateway.installPath), gateway.version || null, GATEWAY_PARSE_VERSION]);
 }
 
 function gatewayCacheName(gateway) {
@@ -135,6 +158,7 @@ function cachedGatewayCheck(gateway, {
 module.exports = {
   DOCTOR_TIMEOUT_MS,
   GATEWAY_CHECK_TTL_MS,
+  GATEWAY_PARSE_VERSION,
   cachedGatewayCheck,
   gatewayCacheKey,
   gatewayCacheName,
