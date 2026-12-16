@@ -305,7 +305,10 @@ test('an assembled wave preserves candidates, refuses unrelated grooming deliver
 });
 
 test('reviewed assembled-wave delivery records a landed source with its verified interaction and refuses unsafe substitutes', () => {
-  const verify = nodeVerify("const fs=require('node:fs'); const {execFileSync}=require('node:child_process'); const branch=execFileSync('git',['branch','--show-current'],{encoding:'utf8'}).trim(); const expected=branch==='main'?'46.41\\n':'executor work\\n'; process.exit(fs.readFileSync('feature.txt','utf8')===expected?0:7)");
+  // SQ-495: the wave gate now runs on the assembled tree, which is the target carrying the landed source
+  // and its interaction (46.41), while the recorded delivery verifies the source commit (executor work).
+  // Either reviewed content passes; anything else fails.
+  const verify = nodeVerify("const fs=require('node:fs'); process.exit(['46.41\\n','executor work\\n'].includes(fs.readFileSync('feature.txt','utf8'))?0:7)");
   const fixture = makeRepo('reviewed-wave-interaction');
   const { slug } = store.ensureProject(fixture.repo);
   const ticket = store.createTicket(slug, {
@@ -322,6 +325,8 @@ test('reviewed assembled-wave delivery records a landed source with its verified
   const wave = store.assembleSubmissionWave(slug, [ticket.ref]);
   assert.equal(wave.ok, true, JSON.stringify(wave));
   assert.equal(wave.gate.state, 'gate_passed');
+  // Its patch is already on the target, so the gate tree records it as landed instead of re-merging it.
+  assert.deepEqual(wave.gate.verification.assembledTree.participants, [{ ref: ticket.ref, commit: fixture.submitted, landed: true }]);
 
   const missingLineage = store.recordDeliveredSubmission(slug, ticket.ref, {
     target: store.integrationTarget(slug),
