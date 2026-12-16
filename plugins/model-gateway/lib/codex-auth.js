@@ -16,12 +16,29 @@
 // under this tree without anyone choosing to (the 2026-09-14 iarx.conf
 // rationale). A home that is a symlink to ~/.codex, or that ~/.codex links to,
 // is the same directory and is refused the same way.
+//
+// The generic pin mechanics (pin read and validation, the atomic 0600 write,
+// the identity assertion, the physical-path refusal) live in account-pin.js.
+// This module supplies the Codex-specific parts: the pin shape, the identity
+// fields (account id plus the id_token email) and its own error codes and
+// messages, which are unchanged by that split.
 
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { writeFileAtomically } = require('./atomic-file.js');
+const {
+  AccountPinError,
+  accountPinPath,
+  assertPinnedIdentity,
+  physicalPath,
+  readAccountPin,
+  refusePhysicalPath,
+  samePhysicalPath,
+  writeAccountPin,
+} = require('./account-pin.js');
 
+const CODEX_PROVIDER = 'codex';
 const CODEX_ACCOUNT_FILE = 'codex-account.json';
 const CODEX_TOKEN_ENDPOINT = 'https://auth.openai.com/oauth/token';
 const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
@@ -52,8 +69,9 @@ function defaultStatePath() {
   return require('./runtime.js').STATE;
 }
 
+// <state>/codex-account.json: the generic <provider>-account.json pin path.
 function codexAccountPath(statePath = defaultStatePath()) {
-  return path.join(statePath, CODEX_ACCOUNT_FILE);
+  return accountPinPath(statePath, CODEX_PROVIDER);
 }
 
 function codexAuthPath(codexHome) {
@@ -64,27 +82,19 @@ function codexModelsCachePath(codexHome) {
   return path.join(codexHome, 'models_cache.json');
 }
 
-function physicalPath(target) {
-  const resolved = path.resolve(target);
-  try { return fs.realpathSync.native(resolved); } catch {}
-  // A path that does not exist yet still resolves through any existing parent
-  // symlink, so `<link-to-home>/.codex` compares equal to `<home>/.codex`.
-  try { return path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved)); } catch {}
-  return resolved;
-}
-
 function defaultCodexHome(homedir = os.homedir()) {
   return path.join(homedir, '.codex');
 }
 
 function isDefaultCodexHome(codexHome, { homedir = os.homedir() } = {}) {
-  const bare = defaultCodexHome(homedir);
-  if (path.resolve(codexHome) === path.resolve(bare)) return true;
-  return physicalPath(codexHome) === physicalPath(bare);
+  return samePhysicalPath(codexHome, defaultCodexHome(homedir));
 }
 
-function assertNotDefaultHome(codexHome, options = {}) {
-  if (isDefaultCodexHome(codexHome, options)) {
+function assertNotDefaultHome(codexHome, { homedir = os.homedir() } = {}) {
+  try {
+    refusePhysicalPath({ provider: CODEX_PROVIDER, candidate: codexHome, forbidden: [defaultCodexHome(homedir)] });
+  } catch (error) {
+    if (!(error instanceof AccountPinError) || error.code !== 'path_refused') throw error;
     throw new CodexAccountError(
       'default-home-refused',
       `Codex home ${codexHome} is the default ~/.codex (physically), which any unconfigured Codex CLI writes to, so it cannot identify one account. Log in to a dedicated home with \`CODEX_HOME=<dir> codex login\` and pin that with \`${SETUP_COMMAND}\`.`,
@@ -154,16 +164,35 @@ function observedIdentity(tokens) {
   };
 }
 
-// A missing, malformed or email-less id_token is a mismatch on every load, the
-// same as at pin time (SQ-501): the email is part of the pinned identity, so a
-// login whose email cannot be read is not proven to be the pinned one.
+// The Codex identity fields, compared against the pin by assertPinnedIdentity:
+// - accountId: the account_id field Codex writes must equal the pinned id.
+// - accessAccountId: the access token's account claim, when it has one, must
+//   equal the pinned id too (compared against the pinned accountId).
+// - email: the id_token email, case-insensitively. A missing, malformed or
+//   email-less id_token is a mismatch on every load, the same as at pin time
+//   (SQ-501): the email is part of the pinned identity, so a login whose email
+//   cannot be read is not proven to be the pinned one.
+// Only the email is shown; account ids never appear in a message (SQ-501).
+const CODEX_IDENTITY_FIELDS = Object.freeze([
+  { name: 'accountId', show: false },
+  { name: 'accessAccountId', show: false, equals: (pinned, seen) => seen === null || seen === pinned },
+  { name: 'email', equals: (pinned, seen) => seen !== null && sameEmail(seen, pinned) },
+]);
+
 function assertIdentity(account, tokens) {
   const seen = observedIdentity(tokens);
-  const accountMismatch = seen.accountId !== account.accountId
-    || (seen.accessAccountId !== null && seen.accessAccountId !== account.accountId);
-  const emailMismatch = seen.email === null || !sameEmail(seen.email, account.email);
-  if (accountMismatch || emailMismatch) {
-    const sameEmailOtherAccount = !emailMismatch && accountMismatch ? ' (the same email, but a different ChatGPT account)' : '';
+  try {
+    assertPinnedIdentity({
+      provider: CODEX_PROVIDER,
+      pin: { accountId: account.accountId, accessAccountId: account.accountId, email: account.email },
+      observed: seen,
+      fields: CODEX_IDENTITY_FIELDS,
+    });
+  } catch (error) {
+    if (!(error instanceof AccountPinError) || error.code !== 'identity_mismatch') throw error;
+    // At least one field differs; when the email is not among them, the
+    // account is, and that is said in words rather than by printing ids.
+    const sameEmailOtherAccount = error.mismatched.includes('email') ? '' : ' (the same email, but a different ChatGPT account)';
     throw new CodexAccountError(
       'identity-mismatch',
       `Codex login at ${account.codexHome} is ${describeIdentity(seen.email)}${sameEmailOtherAccount}, but this tree is pinned to ${describeIdentity(account.email)}. Refusing to use another account's login. ${loginGuidance(account.codexHome)}`,
@@ -197,27 +226,35 @@ function loadPinnedAuth(account) {
   return current;
 }
 
-function readCodexAccount(statePath = defaultStatePath(), { homedir = os.homedir() } = {}) {
-  const file = codexAccountPath(statePath);
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch {
-    throw new CodexAccountError(
-      'unpinned',
-      `No Codex account is pinned for this tree (${file} is missing), so Codex models are unavailable. Run \`${SETUP_COMMAND}\` to pin one.`,
-    );
-  }
-  let parsed;
-  try { parsed = JSON.parse(text); } catch { parsed = null; }
-  const valid = parsed && typeof parsed === 'object'
-    && typeof parsed.codexHome === 'string' && path.isAbsolute(parsed.codexHome)
+// The Codex pin shape: { codexHome (absolute), accountId, email }, all
+// non-empty. Anything else is not a usable pin.
+function codexPinRecord(parsed) {
+  const valid = typeof parsed.codexHome === 'string' && path.isAbsolute(parsed.codexHome)
     && typeof parsed.accountId === 'string' && parsed.accountId
     && typeof parsed.email === 'string' && parsed.email;
-  if (!valid) {
+  return valid ? { codexHome: parsed.codexHome, accountId: parsed.accountId, email: parsed.email } : null;
+}
+
+function unpinnedError(file) {
+  return new CodexAccountError(
+    'unpinned',
+    `No Codex account is pinned for this tree (${file} is missing), so Codex models are unavailable. Run \`${SETUP_COMMAND}\` to pin one.`,
+  );
+}
+
+function readCodexAccount(statePath = defaultStatePath(), { homedir = os.homedir() } = {}) {
+  const file = codexAccountPath(statePath);
+  let account;
+  try {
+    account = readAccountPin({ stateDir: statePath, provider: CODEX_PROVIDER, validate: codexPinRecord });
+  } catch (error) {
+    if (!(error instanceof AccountPinError) || error.code !== 'pin_invalid') throw error;
+    // Codex has always reported a pin file it cannot read at all as unpinned;
+    // that stays. Malformed or incomplete pins are invalid-pin.
+    if (error.reason === 'unreadable') throw unpinnedError(file);
     throw new CodexAccountError('invalid-pin', `The Codex account pin at ${file} is unreadable or incomplete. Re-pin with \`${SETUP_COMMAND}\`.`);
   }
-  const account = { codexHome: parsed.codexHome, accountId: parsed.accountId, email: parsed.email };
+  if (!account) throw unpinnedError(file);
   assertNotDefaultHome(account.codexHome, { homedir });
   return account;
 }
@@ -248,8 +285,7 @@ function pinCodexAccount({ statePath = defaultStatePath(), codexHome, homedir = 
   const account = { codexHome: home, accountId, email };
   // Internal consistency: the access token must belong to the same account.
   assertIdentity(account, tokens);
-  fs.mkdirSync(statePath, { recursive: true });
-  writeFileAtomically(codexAccountPath(statePath), JSON.stringify(account, null, 2) + '\n', { mode: 0o600 });
+  writeAccountPin({ stateDir: statePath, provider: CODEX_PROVIDER, record: account });
   return { accountId, email };
 }
 
