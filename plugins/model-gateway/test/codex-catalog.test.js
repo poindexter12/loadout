@@ -1,6 +1,6 @@
 'use strict';
 
-// US-9 / SQ-488: in direct mode the Codex rows on the shim's /v1/models and in
+// US-9 / SQ-488: the Codex rows on the shim's /v1/models and in
 // catalog.json come from the PINNED account's models_cache.json, never from the
 // proxy roster, models.json or DEFAULT_MODELS. Everything here runs in-process
 // against a temp state dir and temp Codex homes: no network, no gateway ports.
@@ -12,11 +12,10 @@ const path = require('node:path');
 const test = require('node:test');
 
 delete process.env.CODEX_GATEWAY_CONTEXT_WINDOW;
-delete process.env.CODEX_GATEWAY_CODEX_BACKEND;
 
 const { CATALOG_SCHEMA_VERSION, buildCatalog, codexCatalogRoster, gatewayModel } = require('../lib/catalog.js');
 const {
-  CODEX_ULTRAFAST_MODELS, MODEL_WINDOW_POLICY, codexBackendMode, codexContextWindowModelId,
+  CODEX_ULTRAFAST_MODELS, MODEL_WINDOW_POLICY, codexContextWindowModelId,
   registerCodexCacheWindows, resolveGatewayModelPolicy,
 } = require('../lib/runtime.js');
 
@@ -84,18 +83,15 @@ const EXPECTED_IDS = [
   'gpt-7-nova', 'gpt-7-nova-fast',
 ];
 
-test('the switch defaults to direct and only an explicit proxy selects the proxy roster', () => {
-  assert.equal(codexBackendMode({}), 'direct');
-  assert.equal(codexBackendMode({ CODEX_GATEWAY_CODEX_BACKEND: 'direct' }), 'direct');
-  assert.equal(codexBackendMode({ CODEX_GATEWAY_CODEX_BACKEND: ' Proxy ' }), 'proxy');
-  assert.equal(codexBackendMode({ CODEX_GATEWAY_CODEX_BACKEND: 'bogus' }), 'direct');
+// SQ-493: the CODEX_GATEWAY_CODEX_BACKEND switch went with the proxy.
+test('there is no backend switch: the pinned cache is the only Codex roster', () => {
+  assert.equal(require('../lib/runtime.js').codexBackendMode, undefined);
   assert.deepEqual([...CODEX_ULTRAFAST_MODELS], ['gpt-6-astra', 'gpt-6.1-sol']);
 });
 
 test('direct roster lists the pinned cache in priority order with -fast and allowlisted -ultrafast rows', (t) => {
   const { homedir, statePath } = tree(t);
-  const roster = codexCatalogRoster({ mode: 'direct', statePath, homedir });
-  assert.equal(roster.mode, 'direct');
+  const roster = codexCatalogRoster({ statePath, homedir });
   // gpt-6.3-astra is in no static table: it is listed because the cache has it.
   // Hidden models (gpt-5.6-sol, gpt-reserve) are listed in priority order like
   // any other: "hide" is the Codex CLI picker's concern, not the gateway's. The
@@ -109,7 +105,7 @@ test('direct roster lists the pinned cache in priority order with -fast and allo
 
 test('direct catalog rows keep the frozen shape and existing ids keep their slugs byte for byte', (t) => {
   const { homedir, statePath } = tree(t);
-  const { shimRows, catalog } = catalogFor(codexCatalogRoster({ mode: 'direct', statePath, homedir }));
+  const { shimRows, catalog } = catalogFor(codexCatalogRoster({ statePath, homedir }));
   assert.equal(catalog.schemaVersion, CATALOG_SCHEMA_VERSION);
   assert.equal(CATALOG_SCHEMA_VERSION, 4);
   for (const row of catalog.models) assert.deepEqual(Object.keys(row), ['slug', 'id', 'label', 'provider']);
@@ -140,7 +136,7 @@ test('a cache-hidden gpt model keeps its routed slug and id', (t) => {
   const cache = JSON.parse(fs.readFileSync(path.join(codexHome, 'models_cache.json'), 'utf8'));
   // Precondition: the fixture really marks it hidden, so this test cannot pass vacuously.
   assert.equal(cache.models.find((model) => model.slug === 'gpt-5.6-sol').visibility, 'hide');
-  const roster = codexCatalogRoster({ mode: 'direct', statePath, homedir });
+  const roster = codexCatalogRoster({ statePath, homedir });
   assert.ok(roster.ids.includes('gpt-5.6-sol'));
   assert.ok(roster.ids.includes('gpt-5.6-sol-fast'));
   // Not allowlisted for -ultrafast, hidden or not.
@@ -158,7 +154,7 @@ test('a cache-hidden gpt model keeps its routed slug and id', (t) => {
 test('a cached context window beats the unmeasured default but never a measured row', (t) => {
   const { homedir, statePath } = tree(t);
   assert.equal(gatewayModel('gpt-6.3-astra').max_input_tokens, MODEL_WINDOW_POLICY.default.advertisedWindow);
-  codexCatalogRoster({ mode: 'direct', statePath, homedir });
+  codexCatalogRoster({ statePath, homedir });
   // max_context_window when the cache has it, else context_window.
   assert.equal(gatewayModel('gpt-6.3-astra').max_input_tokens, 872000);
   assert.equal(gatewayModel('gpt-6.3-astra-fast').max_input_tokens, 872000);
@@ -181,7 +177,7 @@ test('an unpinned tree advertises no Codex rows and its readiness says why', (t)
   const { homedir, statePath } = tree(t, { pin: false });
   // Windows registered by an earlier good roster must not survive the failure.
   registerCodexCacheWindows([{ id: 'gpt-6.3-astra', maxContextWindow: 500000 }]);
-  const roster = codexCatalogRoster({ mode: 'direct', statePath, homedir });
+  const roster = codexCatalogRoster({ statePath, homedir });
   assert.deepEqual(roster.ids, []);
   assert.equal(roster.readiness.ready, false);
   assert.equal(roster.readiness.state, 'unpinned');
@@ -197,7 +193,7 @@ test('an unpinned tree advertises no Codex rows and its readiness says why', (t)
 
 test('a login that is not the pinned account advertises nothing from its cache', (t) => {
   const { homedir, statePath } = tree(t, { login: OTHER });
-  const roster = codexCatalogRoster({ mode: 'direct', statePath, homedir });
+  const roster = codexCatalogRoster({ statePath, homedir });
   assert.deepEqual(roster.ids, []);
   assert.equal(roster.readiness.state, 'identity-mismatch');
   assert.match(roster.readiness.message, /personal@example\.test/);
@@ -223,26 +219,23 @@ test('a pin on the default ~/.codex and a missing login both refuse with their c
 
 test('a pinned account with no cached models lists nothing rather than falling back', (t) => {
   const { homedir, statePath, codexHome } = tree(t, { cache: false });
-  const roster = codexCatalogRoster({ mode: 'direct', statePath, homedir });
+  const roster = codexCatalogRoster({ statePath, homedir });
   assert.deepEqual(roster.ids, []);
   assert.equal(roster.readiness.ready, false);
   assert.equal(roster.readiness.state, 'models-cache-empty');
   assert.ok(roster.readiness.message.includes(path.join(codexHome, 'models_cache.json')));
 });
 
-test('proxy mode keeps the proxy roster: no account read, no cache windows', (t) => {
+test('CODEX_GATEWAY_CODEX_BACKEND=proxy no longer selects a proxy roster (SQ-493)', (t) => {
   const { homedir, statePath } = tree(t);
-  let reads = 0;
-  const roster = codexCatalogRoster({
-    mode: 'proxy',
-    statePath,
-    homedir,
-    verifyAccount: () => { reads += 1; throw new Error('must not be read'); },
-    readModels: () => { reads += 1; return []; },
-  });
-  assert.equal(roster, null);
-  assert.equal(reads, 0);
-  assert.equal(gatewayModel('gpt-6.3-astra').max_input_tokens, MODEL_WINDOW_POLICY.default.advertisedWindow);
+  const saved = process.env.CODEX_GATEWAY_CODEX_BACKEND;
+  process.env.CODEX_GATEWAY_CODEX_BACKEND = 'proxy';
+  t.after(() => { if (saved === undefined) delete process.env.CODEX_GATEWAY_CODEX_BACKEND; else process.env.CODEX_GATEWAY_CODEX_BACKEND = saved; });
+  // A stale mode argument is ignored too: the pinned account is always read.
+  const roster = codexCatalogRoster({ mode: 'proxy', statePath, homedir });
+  assert.ok(roster, 'the roster is never null');
+  assert.deepEqual(roster.ids, EXPECTED_IDS);
+  assert.equal(roster.readiness.state, 'ready');
   // Without reportProviders the catalog is exactly today's: no rows, no provider.
   const catalog = buildCatalog([]);
   assert.deepEqual(catalog.providers, {});

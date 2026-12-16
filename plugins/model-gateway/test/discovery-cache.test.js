@@ -6,7 +6,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, spawnGatewayProcess, spawnGatewayProcessSync, startGateway } = require('./support.js');
+const { gatewayTestEnvironment, seedCodexAccount, spawnGatewayProcess, spawnGatewayProcessSync, startGateway } = require('./support.js');
 
 const RUNTIME = path.join(__dirname, '..', 'lib', 'runtime.js');
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
@@ -54,15 +54,21 @@ function runGatewayCommand(testContext, command, environment, isolatedOverrides)
   });
 }
 
-function installProxyStub(home) {
-  const proxyBinary = path.join(home, '.claude', 'model-gateway', 'bin', 'claude-code-proxy');
-  fs.mkdirSync(path.dirname(proxyBinary), { recursive: true });
-  try {
-    fs.linkSync(process.execPath, proxyBinary);
-  } catch {
-    fs.copyFileSync(process.execPath, proxyBinary);
-  }
-  return proxyBinary;
+// Pins the fixture Codex account with a models_cache.json listing only
+// gpt-6-astra, so the shim's Codex rows are exactly that model's tiers.
+function pinAstraOnly(environment) {
+  const codexHome = seedCodexAccount(environment);
+  const cacheFile = path.join(codexHome, 'models_cache.json');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  cache.models = cache.models.filter((model) => model.slug === 'gpt-6-astra');
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+}
+
+function seedGrokAuth(environment) {
+  fs.mkdirSync(environment.CODEX_GATEWAY_GROK_HOME, { recursive: true });
+  fs.writeFileSync(path.join(environment.CODEX_GATEWAY_GROK_HOME, 'auth.json'), JSON.stringify({
+    'https://auth.x.ai::openid': { key: 'test-grok-key', expires_at: Date.now() + 3600000 },
+  }));
 }
 
 // SQ-37: CODEX_GATEWAY_PORT is left at the environment default ('0') here so
@@ -75,12 +81,10 @@ function installProxyStub(home) {
 // the write as "gateway-not-wired". Both sides being the same fixed string is
 // what keeps this self-consistent without needing to know the real port in
 // advance.
-function discoveryEnvironment(testContext, baseUrl, proxyPort) {
+function discoveryEnvironment(testContext, baseUrl) {
   return gatewayTestEnvironment(testContext, {
     ANTHROPIC_BASE_URL: baseUrl,
     CODEX_GATEWAY_REQUEST_LOG: '0',
-  }, {
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
   });
 }
 
@@ -220,25 +224,16 @@ test('uses CLAUDE_CONFIG_DIR for the discovery cache', (testContext) => {
 });
 
 test('refreshModels writes the configured gateway discovery cache', async (testContext) => {
-  const proxy = http.createServer((request, response) => {
-    if (request.url !== '/v1/models') return response.end();
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ data: [{ id: 'gpt-6-astra' }] }));
-  });
-  const proxyPort = await listen(proxy);
-  testContext.after(() => new Promise((resolve) => proxy.close(resolve)));
   const baseUrl = 'http://127.0.0.1:0';
-  const environment = discoveryEnvironment(testContext, baseUrl, proxyPort);
+  const environment = discoveryEnvironment(testContext, baseUrl);
+  pinAstraOnly(environment);
   const cache = path.join(environment.CLAUDE_CONFIG_DIR, 'cache', 'gateway-models.json');
   // SQ-19 withholds the Grok rows unless Grok CLI auth is present, and the
   // fixture home has none. Seeding it keeps this test's subject (what
   // refreshModels writes into the cache) covering every backend instead of
   // silently narrowing to Codex. readGrokAuth wants a `https://auth.x.ai::`
   // entry with a non-empty `key`; less than that reads as auth-invalid.
-  fs.mkdirSync(environment.CODEX_GATEWAY_GROK_HOME, { recursive: true });
-  fs.writeFileSync(path.join(environment.CODEX_GATEWAY_GROK_HOME, 'auth.json'), JSON.stringify({
-    'https://auth.x.ai::openid': { key: 'test-grok-key', expires_at: Date.now() + 3600000 },
-  }));
+  seedGrokAuth(environment);
 
   await startGateway(testContext, 'serve-shim', environment);
   testContext.after(() => assert.equal(
@@ -251,25 +246,23 @@ test('refreshModels writes the configured gateway discovery cache', async (testC
 
   const discoveryCache = JSON.parse(fs.readFileSync(cache, 'utf8'));
   assert.equal(discoveryCache.baseUrl, baseUrl);
-  assert.deepEqual(discoveryCache.models, [
-    { id: 'claude-gpt-6-astra[1m]', display_name: 'GPT-6-astra (Codex)' },
-    { id: 'claude-grok-4.5[1m]', display_name: 'Grok 4.5' },
+  assert.deepEqual(discoveryCache.models.map((model) => model.id), [
+    'claude-gpt-6-astra[1m]',
+    'claude-gpt-6-astra-fast[1m]',
+    'claude-gpt-6-astra-ultrafast[1m]',
+    'claude-grok-4.5[1m]',
   ]);
+  assert.deepEqual(discoveryCache.models[0], { id: 'claude-gpt-6-astra[1m]', display_name: 'GPT-6-astra (Codex)' });
 });
 
-test('ensure writes the discovery cache before reporting missing ChatGPT auth', async (testContext) => {
-  const proxy = http.createServer((request, response) => {
-    if (request.url !== '/v1/models') return response.end();
-    response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ data: [{ id: 'gpt-6-astra' }] }));
-  });
-  const proxyPort = await listen(proxy);
-  testContext.after(() => new Promise((resolve) => proxy.close(resolve)));
+// SQ-493: the precondition ensure reports is the unpinned Codex account (it
+// was claude-code-proxy's ChatGPT sign-in).
+test('ensure writes the discovery cache before reporting an unpinned Codex account', async (testContext) => {
   const baseUrl = 'http://127.0.0.1:0';
-  const environment = discoveryEnvironment(testContext, baseUrl, proxyPort);
+  const environment = discoveryEnvironment(testContext, baseUrl);
   const cache = path.join(environment.CLAUDE_CONFIG_DIR, 'cache', 'gateway-models.json');
-  installProxyStub(environment.HOME);
-  const shim = await startGateway(testContext, 'serve-shim', environment);
+  seedGrokAuth(environment);
+  const shim = await startGateway(testContext, 'serve-shim', environment, { codexAccount: false });
 
   await waitUntil(() => fs.existsSync(cache), 'initial refresh did not write the discovery cache');
   fs.rmSync(cache);
@@ -279,7 +272,7 @@ test('ensure writes the discovery cache before reporting missing ChatGPT auth', 
   const result = await runGatewayCommand(testContext, 'ensure', environment);
 
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /ChatGPT sign-in is required/);
+  assert.match(result.stderr, /No Codex account is pinned for this tree/);
   // SQ-23's regression guard, kept from the simulated-Windows test SQ-36
   // retired: the missing-auth precondition must be what surfaces, never the
   // ownership gate's "could not confirm the owner" refusal firing ahead of it.
@@ -297,7 +290,7 @@ test('ensure writes the discovery cache before reporting missing ChatGPT auth', 
 // confirmation can itself come back unconfirmable (process inspection times
 // out or fails), and unpatched `ensure` called startAll() unconditionally, so
 // the ownership refusal ("could not confirm the owner...") fired *before*
-// ensure ever reached the missing-ChatGPT-auth precondition, masking the real,
+// ensure ever reached the missing-auth precondition (now the unpinned Codex account), masking the real,
 // unrelated failure. The fix (lib/commands.js `ensure`) skips startAll()
 // entirely when a direct, cheap health probe already shows the shim running on
 // the current version -- nothing to start or restart, so there is nothing for

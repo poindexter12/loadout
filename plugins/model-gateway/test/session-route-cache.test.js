@@ -7,13 +7,32 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { spawnGatewayProcess } = require('./support.js');
+const { codexSse, spawnGatewayProcess } = require('./support.js');
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 const { DispatchSessionRouteCache } = require(CLI);
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
+}
+
+// A stand-in Codex backend for serve-shim (support.js pins the fixture login).
+// `forwarded` records each request's routed model and effort in the shape
+// these tests compare, read from the Responses body the direct backend sent.
+async function startRecordingCodex(t, forwarded) {
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString());
+      forwarded.push({ model: payload.model, output_config: { effort: payload.reasoning?.effort } });
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(codexSse({ model: payload.model }));
+    });
+  });
+  const port = await listen(server);
+  t.after(() => server.close());
+  return `http://127.0.0.1:${port}/backend-api/codex/responses`;
 }
 
 function waitForListeningPort(child) {
@@ -124,28 +143,13 @@ test('dispatch model reuses a session route after compaction and logs cache hits
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-session-route-'));
   const routeLog = path.join(logDir, 'routes.jsonl');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-        return;
-      }
-      const payload = JSON.parse(Buffer.concat(chunks).toString());
-      forwarded.push(payload);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: payload.model, content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexEndpoint = await startRecordingCodex(t, forwarded);
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -216,27 +220,12 @@ test('dispatch route survives a shim restart before a compacted continuation', a
   const routeLog = path.join(logDir, 'routes.jsonl');
   const routeCache = path.join(logDir, 'dispatch-routes.json');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      const payload = JSON.parse(Buffer.concat(chunks).toString());
-      forwarded.push(payload);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: payload.model, content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexEndpoint = await startRecordingCodex(t, forwarded);
 
   const env = {
     ...process.env,
     CODEX_GATEWAY_PORT: '0',
-    CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+    CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint,
     CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
     CODEX_GATEWAY_DISPATCH_CACHE_PATH: routeCache,
     CODEX_GATEWAY_SENTRY: '0',
@@ -289,28 +278,13 @@ test('native Agent route survives repeated tools and the compaction identity tra
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-agent-route-'));
   const routeLog = path.join(logDir, 'routes.jsonl');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-        return;
-      }
-      const payload = JSON.parse(Buffer.concat(chunks).toString());
-      forwarded.push(payload);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: payload.model, content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexEndpoint = await startRecordingCodex(t, forwarded);
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -414,28 +388,13 @@ test('route log identifies parent-only Agent dispatch cache misses', async (t) =
   const logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-parent-agent-'));
   const routeLog = path.join(logDir, 'routes.jsonl');
   const forwarded = [];
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }] }));
-        return;
-      }
-      const payload = JSON.parse(Buffer.concat(chunks).toString());
-      forwarded.push(payload);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: payload.model, content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexEndpoint = await startRecordingCodex(t, forwarded);
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_SENTRY: '0',
     },
@@ -495,28 +454,13 @@ test('markerless child agents inherit only their trusted parent route', async (t
   });
   const anthropicPort = await new Promise((resolve) => anthropic.listen(0, '127.0.0.1', () => resolve(anthropic.address().port)));
   t.after(() => anthropic.close());
-  const proxy = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      if (req.url === '/v1/models') {
-        res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-sol' }, { id: 'gpt-5.6-terra' }] }));
-        return;
-      }
-      const payload = JSON.parse(Buffer.concat(chunks).toString());
-      forwarded.push(payload);
-      res.setHeader('content-type', 'application/json');
-      res.end(JSON.stringify({ type: 'message', model: payload.model, content: [] }));
-    });
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexEndpoint = await startRecordingCodex(t, forwarded);
 
   const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-shim'], {
     env: {
       ...process.env,
       CODEX_GATEWAY_PORT: '0',
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint,
       CODEX_GATEWAY_ANTHROPIC_UPSTREAM: `http://127.0.0.1:${anthropicPort}`,
       CODEX_GATEWAY_REQUEST_LOG_PATH: routeLog,
       CODEX_GATEWAY_DISPATCH_CACHE_PATH: routeCache,

@@ -1,23 +1,22 @@
 'use strict';
 
 // SQ-239: the post-sleep /healthz wedge. The shim stayed bound to its port while
-// /healthz stopped answering. Three causes, each covered here:
+// /healthz stopped answering. Three causes:
 //   1. the worker's /healthz spawnSync'd `claude-code-proxy codex auth status`
-//      (Keychain-backed), blocking the worker's whole event loop per probe;
+//      (Keychain-backed), blocking the worker's whole event loop per probe --
+//      gone with claude-code-proxy (SQ-493): readiness reads the pinned Codex
+//      login from disk;
 //   2. probes rode pooled keep-alive sockets that were dead or about to be retired;
 //   3. the supervisor relayed /healthz to its worker with no deadline.
+// 2 and 3 are covered here.
 
 const assert = require('node:assert/strict');
-const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, spawnGatewayProcess, startGateway } = require('./support.js');
+const { gatewayTestEnvironment, startGateway } = require('./support.js');
 const { createWakeDetector, dropPooledSockets, fetchUrl } = require('../lib/process-supervision.js');
-const { createAuthStatusCache, getCodexReadiness, isAuthedAsync } = require('../lib/request-worker.js');
-
-const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 
 function listen(server) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server.address().port)));
@@ -125,159 +124,11 @@ test('fetchUrl probes never ride a pooled keep-alive socket', async (t) => {
   assert.equal(Object.values(http.globalAgent.freeSockets).flat().length, 0, 'no probe socket was left in the global pool');
 });
 
-test('auth status cache awaits only the first answer and serves the last one while a refresh runs', async () => {
-  let clock = 0;
-  const answers = [];
-  let calls = 0;
-  const cache = createAuthStatusCache({
-    ttlMs: 1000,
-    now: () => clock,
-    check: () => { calls += 1; return new Promise((resolve, reject) => answers.push({ resolve, reject })); },
-  });
-
-  const first = cache.status();
-  assert.equal(typeof first?.then, 'function', 'the first call has nothing cached and waits');
-  await null;
-  answers.shift().resolve(true);
-  assert.equal(await first, true);
-
-  assert.equal(cache.status(), true, 'a fresh answer is served synchronously');
-  assert.equal(calls, 1);
-
-  clock += 1000;
-  assert.equal(cache.status(), true, 'an expired answer is still served while its refresh runs');
-  await null;
-  assert.equal(cache.status(), true);
-  assert.equal(calls, 2, 'concurrent callers share one refresh');
-
-  answers.shift().reject(new Error('spawn failed'));
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cache.status(), true, 'a failed refresh keeps the last answer instead of flipping to auth-missing');
-
-  cache.invalidate();
-  assert.equal(cache.status(), true);
-  await null;
-  assert.equal(calls, 3, 'invalidate() makes the next read start a refresh');
-  answers.shift().resolve(false);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cache.status(), false, 'a completed refresh replaces the answer');
-});
-
-test('auth status cache reports signed-out when the very first check fails', async () => {
-  const cache = createAuthStatusCache({ check: async () => { throw new Error('ENOENT'); } });
-  assert.equal(await cache.status(), false);
-});
-
-function fakeChild() {
-  const child = new EventEmitter();
-  child.stdout = new EventEmitter();
-  child.stderr = new EventEmitter();
-  child.killed = false;
-  child.kill = () => { child.killed = true; };
-  return child;
-}
-
-test('isAuthedAsync reads auth status without blocking and bounds a hung check', async () => {
-  const signedIn = fakeChild();
-  const pendingSignedIn = isAuthedAsync({ spawnProcess: () => signedIn });
-  signedIn.stdout.emit('data', 'Logged in, account: someone\n');
-  signedIn.emit('close', 0);
-  assert.equal(await pendingSignedIn, true);
-
-  const signedOut = fakeChild();
-  const pendingSignedOut = isAuthedAsync({ spawnProcess: () => signedOut });
-  signedOut.stderr.emit('data', 'not logged in\n');
-  signedOut.emit('close', 1);
-  assert.equal(await pendingSignedOut, false);
-
-  const hung = fakeChild();
-  const startedAt = Date.now();
-  assert.equal(await isAuthedAsync({ timeout: 50, spawnProcess: () => hung }), false);
-  assert.equal(hung.killed, true, 'a hung check is killed at its timeout');
-  assert.ok(Date.now() - startedAt < 2000);
-
-  assert.equal(await isAuthedAsync({ spawnProcess: () => { throw new Error('EACCES'); } }), false);
-});
-
-test('getCodexReadiness awaits an asynchronous auth status', async () => {
-  const readiness = await getCodexReadiness({
-    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
-    binaryPresent: true,
-    probeProxyModels: async () => true,
-    authStatus: async () => true,
-    shimHealth: { ok: true, version: '0.0.0' },
-    foreignOwner: () => null,
-  });
-  assert.equal(readiness.checks.codexAuth, true);
-  const signedOut = await getCodexReadiness({
-    backend: 'proxy', // these probes exercise the proxy readiness path (US-9 default is direct)
-    binaryPresent: true,
-    probeProxyModels: async () => true,
-    authStatus: async () => false,
-    shimHealth: { ok: true, version: '0.0.0' },
-    foreignOwner: () => null,
-  });
-  assert.equal(signedOut.checks.codexAuth, false);
-});
-
-test('a slow auth status check does not stall the worker event loop', async (t) => {
-  const environment = gatewayTestEnvironment(t);
-  const home = environment.HOME;
-  const binDir = path.join(home, '.claude', 'model-gateway', 'bin');
-  fs.mkdirSync(binDir, { recursive: true });
-  const fakeProxy = path.join(binDir, 'claude-code-proxy');
-  // Stands in for a Keychain read after a wake: slow, then signed in.
-  fs.writeFileSync(fakeProxy, '#!/bin/sh\nsleep 3\necho "Logged in, account: test"\n', { mode: 0o755 });
-
-  const child = spawnGatewayProcess(t, process.execPath, [CLI, 'serve-worker'], {
-    env: environment,
-    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-  });
-  t.after(() => new Promise((done) => {
-    if (child.exitCode != null) return done();
-    child.once('exit', done);
-    child.kill();
-  }));
-  const port = await new Promise((resolve, reject) => {
-    let output = '';
-    const timer = setTimeout(() => reject(new Error(`worker did not listen: ${output}`)), 5000);
-    child.stdout.on('data', (chunk) => {
-      output += chunk;
-      const match = output.match(/listening on 127\.0\.0\.1:(\d+)/);
-      if (match) { clearTimeout(timer); resolve(Number(match[1])); }
-    });
-    child.stderr.on('data', (chunk) => { output += chunk; });
-  });
-
-  // The worker primes its auth answer at boot. While that 3s check runs, /healthz
-  // waits for it, but nothing else may: before SQ-239 the check was a spawnSync
-  // inside /healthz and every other request queued behind it.
-  const health = timedRequest(port, 'GET', '/healthz');
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  const head = await timedRequest(port, 'HEAD', '/');
-  assert.equal(head.status, 200);
-  assert.ok(head.ms < 1000, `HEAD answered in ${head.ms}ms while auth status was still running`);
-
-  const first = await health;
-  assert.equal(first.status, 200);
-  assert.equal(JSON.parse(first.body).ok, true);
-  const second = await timedRequest(port, 'GET', '/healthz');
-  assert.equal(second.status, 200);
-  assert.ok(second.ms < 1000, `a /healthz after the first answer used the cached auth status (${second.ms}ms)`);
-});
-
 test('supervisor answers /healthz with 503 when its worker is stopped, and recovers on resume', { timeout: 30000 }, async (t) => {
   const environment = gatewayTestEnvironment(t);
   const home = environment.HOME;
-  const proxy = http.createServer((req, res) => {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ data: [] }));
-  });
-  const proxyPort = await listen(proxy);
-  t.after(() => { proxy.closeAllConnections?.(); proxy.close(); });
-
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
-    isolatedOverrides: { CODEX_GATEWAY_PROXY_PORT: String(proxyPort), CODEX_GATEWAY_REQUEST_LOG: '0' },
+    isolatedOverrides: { CODEX_GATEWAY_REQUEST_LOG: '0' },
   });
   const workerPid = Number(fs.readFileSync(path.join(home, '.claude', 'model-gateway', 'shim.pid'), 'utf8'));
   assert.ok(workerPid > 0);

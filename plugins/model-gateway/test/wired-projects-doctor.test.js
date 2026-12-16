@@ -63,7 +63,7 @@ function runDoctor(home, project, { shimRunning = true, prune = false } = {}) {
   const readiness = {
     ready: shimRunning,
     state: shimRunning ? 'ready' : 'shim-down',
-    checks: { proxyBinary: false, proxyModels: true, codexAuth: true, shimRunning, servingVersion: 'test', servingVersionMatches: true },
+    checks: { backend: 'direct', codexAuth: true, shimRunning, servingVersion: 'test', servingVersionMatches: true },
   };
   return spawn(home, project, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor({ readiness: ${JSON.stringify(readiness)}, pruneWiredProjects: ${prune} })`]);
 }
@@ -186,11 +186,10 @@ test('the wired-projects subcommand prints the same WARN list and starts nothing
 
 // ------------------------------------------------- US-9 codex account (SQ-489)
 //
-// Direct mode (the default): doctor shows the pinned Codex home and email and
-// whether the live auth.json is still that identity, and no longer reports the
-// proxy at all; `codex-account set|show` pin and show it; nothing pins by
-// itself. These run with CODEX_GATEWAY_CODEX_BACKEND unset (null deletes the
-// fixture's proxy pin) and an account-shaped config dir, ~/.iarx/claude.
+// doctor shows the pinned Codex home and email and whether the live auth.json
+// is still that identity, and reports no proxy at all (SQ-493 removed it);
+// `codex-account set|show` pin and show it; nothing pins by itself. These run
+// with an account-shaped config dir, ~/.iarx/claude.
 
 const WORK = { accountId: 'acct-work-1111', email: 'worker@example.test' };
 const PERSONAL = { accountId: 'acct-personal-2222', email: 'personal@example.test' };
@@ -228,9 +227,8 @@ function spawnDirect(tree, args) {
     encoding: 'utf8',
     timeout: 20000,
     isolatedOverrides: {
-      CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9', CODEX_GATEWAY_PROXY_PORT: '9',
+      CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9',
       CLAUDE_CONFIG_DIR: tree.configDir,
-      CODEX_GATEWAY_CODEX_BACKEND: null,
     },
     env: { ...environment, HOME: tree.home, USERPROFILE: tree.home },
   });
@@ -238,18 +236,18 @@ function spawnDirect(tree, args) {
   return { code: result.status, output: result.stdout + result.stderr };
 }
 
-test('direct-mode doctor shows the pinned Codex home and email, verifies the live login, and does not report the proxy', (t) => {
+test('doctor shows the pinned Codex home and email, verifies the live login, and reports no proxy', (t) => {
   const tree = accountTree(t);
   writeLogin(tree.workHome, WORK);
   writeJson(tree.pinFile, { codexHome: tree.workHome, ...WORK });
 
   const { output } = spawnDirect(tree, ['-e', `require(${JSON.stringify(COMMANDS)}).commands.doctor()`]);
 
-  assert.match(output, /codex backend: direct/);
+  assert.match(output, /codex backend: ChatGPT Codex backend with this tree's pinned login/);
   assert.ok(output.includes(`codex account: pinned to ${WORK.email}, Codex home ${tree.workHome}`), output);
   assert.equal(output.includes(WORK.accountId), false, 'doctor names the email, never the account id');
   assert.ok(output.includes(`codex login: ${path.join(tree.workHome, 'auth.json')} is the pinned identity (${WORK.email})`), output);
-  assert.doesNotMatch(output, /proxy \(claude-code-proxy\) on/, 'proxy health is not reported in direct mode');
+  assert.doesNotMatch(output, /claude-code-proxy/, 'doctor no longer mentions the proxy');
   assert.doesNotMatch(output, /^binary: /m);
   assert.doesNotMatch(output, /proxy-down/);
   assert.match(output, /Codex readiness: shim-down/, 'with the account fine, only the stopped shim blocks Codex');
@@ -311,32 +309,6 @@ test('codex-account set pins a dedicated Codex home, show reports it, and ~/.cod
   const drifted = spawnDirect(tree, [CLI, 'codex-account', 'show']);
   assert.notEqual(drifted.code, 0);
   assert.match(drifted.output, /live login: REFUSED \(identity-mismatch\)/);
-});
-
-// SQ-501: on the proxy escape hatch doctor shows the pin and whether
-// claude-code-proxy's login is that pinned account, by email only.
-test('proxy-backend doctor lines: pin, proxy login match or refusal, never an account id', () => {
-  const { proxyAccountReportLines } = require(COMMANDS);
-  const pin = { codexHome: '/accounts/work/codex', ...WORK };
-  const text = (options) => proxyAccountReportLines({ setCommand: 'SET-CMD', ...options }).join('\n');
-
-  const matching = text({ readPin: () => pin, proxyAccountId: () => WORK.accountId });
-  assert.match(matching, /codex account: pinned to worker@example\.test, Codex home \/accounts\/work\/codex/);
-  assert.match(matching, /proxy login: claude-code-proxy's login is the pinned account \(worker@example\.test\)/);
-
-  const foreign = text({ readPin: () => pin, proxyAccountId: () => PERSONAL.accountId });
-  assert.match(foreign, /proxy login: REFUSED \(proxy-identity-mismatch\): claude-code-proxy's stored ChatGPT login is a different account/);
-
-  const unreadable = text({ readPin: () => pin, proxyAccountId: () => null });
-  assert.match(unreadable, /proxy login: REFUSED \(proxy-identity-unreadable\)/);
-
-  const unpinned = text({ readPin: () => { throw new Error('No Codex account is pinned for this tree.'); }, proxyAccountId: () => assert.fail('no proxy check without a pin') });
-  assert.match(unpinned, /codex account: NOT PINNED: No Codex account is pinned/);
-  assert.match(unpinned, /the proxy backend refuses Codex until this tree is pinned: `SET-CMD`/);
-
-  for (const output of [matching, foreign, unreadable, unpinned]) {
-    assert.equal(output.includes(WORK.accountId) || output.includes(PERSONAL.accountId), false, output);
-  }
 });
 
 test('setup\'s direct-mode guidance names this tree\'s Codex home and pin command, and says nothing pins by itself', () => {

@@ -1861,9 +1861,8 @@ async function catalogCommand() {
     const healthy = await shimHealthy();
     if (healthy) {
       try {
-        const written = await writeCatalog();
-        if (written) catalog = written;
-        else if (refresh) die('catalog refresh failed: the shim advertised no gateway models; existing catalog was not refreshed');
+        // Always written (SQ-493): with no rows, providers.codex says why.
+        catalog = await writeCatalog();
       } catch (error) {
         if (refresh) throw new Error(`catalog refresh failed: ${error.message}`);
       }
@@ -2037,16 +2036,21 @@ function runShim() {
     return portListening(workerPort, 100);
   }
 
-  function requestWorker(req, body, retry = 0, { timeoutMs = 0 } = {}) {
+  // `cancel` is the relay's record of its client: once the client has gone,
+  // no attempt or retry is made, and the in-flight worker request is left on
+  // it for the relay to destroy.
+  function requestWorker(req, body, retry = 0, { timeoutMs = 0, cancel = null } = {}) {
     return new Promise((resolve, reject) => {
+      if (cancel?.cancelled) return reject(Object.assign(new Error('client closed before the worker answered'), { code: 'ECLIENTCLOSED' }));
       if (!workerPort) {
-        if (retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs }).then(resolve, reject), 50);
+        if (retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs, cancel }).then(resolve, reject), 50);
         return reject(new Error('shim worker did not report a listener port'));
       }
       let timedOut = false;
       const upstream = http.request({
         host: '127.0.0.1', port: workerPort, method: req.method, path: req.url, headers: req.headers,
       }, (response) => resolve(response));
+      if (cancel) cancel.request = upstream;
       // SQ-239: a relay with no deadline turned a stalled worker into a /healthz
       // that never answered while :PUBLIC_SHIM_PORT stayed bound. A worker that is
       // not answering is not retried here: it gets a prompt 503 instead.
@@ -2057,20 +2061,35 @@ function runShim() {
         });
       }
       upstream.once('error', (error) => {
-        if (!timedOut && retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs }).then(resolve, reject), 50);
+        if (!cancel?.cancelled && !timedOut && retry < 80 && !stopped) return setTimeout(() => requestWorker(req, body, retry + 1, { timeoutMs, cancel }).then(resolve, reject), 50);
         reject(error);
       });
       upstream.end(body);
     });
   }
 
+  // SQ-29/SQ-493: a client that disconnects must cancel its worker request, or
+  // the worker never sees the close and the Codex request behind it runs to
+  // completion. The direct Codex backend sends no headers until Codex produces
+  // output, so the close usually lands while this relay is still waiting on the
+  // worker (destroy the request), and otherwise mid-stream (destroy the
+  // response this relay is piping).
   async function relay(req, res) {
+    const cancel = { cancelled: false, request: null, response: null };
+    res.once('close', () => {
+      if (res.writableFinished) return;
+      cancel.cancelled = true;
+      cancel.response?.destroy();
+      cancel.request?.destroy();
+    });
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = Buffer.concat(chunks);
     const isHealth = req.url.split('?')[0] === '/healthz';
     try {
-      const upstream = await requestWorker(req, body, 0, { timeoutMs: isHealth ? HEALTH_RELAY_TIMEOUT_MS : 0 });
+      const upstream = await requestWorker(req, body, 0, { timeoutMs: isHealth ? HEALTH_RELAY_TIMEOUT_MS : 0, cancel });
+      cancel.response = upstream;
+      if (cancel.cancelled) return upstream.destroy();
       if (isHealth) {
         const response = [];
         upstream.on('data', (chunk) => response.push(chunk));
@@ -2088,6 +2107,7 @@ function runShim() {
       res.writeHead(upstream.statusCode || 502, upstream.headers);
       upstream.pipe(res);
     } catch {
+      if (cancel.cancelled) return;
       res.writeHead(503, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'model-gateway is restarting; retry this request shortly' } }));
     }
@@ -2322,7 +2342,12 @@ const commands = {
     // fetchShimHealth here can land on the internal worker port instead of
     // the public supervisor port (see CODEX_GATEWAY_WORKER_PORT), whose bare
     // health never carries that flag even when everything is fine.
-    const alreadyHealthy = initialReadiness.checks.shimRunning && initialReadiness.checks.servingVersionMatches;
+    // SQ-493: never when that shim belongs to another install root. Its
+    // /v1/models is another tree's (usually another account's) roster, and
+    // writeCatalog would copy it into this tree's picker cache. Before SQ-493
+    // the proxy-binary readiness check refused first and hid this.
+    const alreadyHealthy = initialReadiness.checks.shimRunning && initialReadiness.checks.servingVersionMatches
+      && !initialReadiness.checks.foreignShimOwner;
     const result = alreadyHealthy
       ? await writeCatalog().then(() => ({ ok: true, started: [] }), () => ({ ok: true, started: [] }))
       : await startAll({

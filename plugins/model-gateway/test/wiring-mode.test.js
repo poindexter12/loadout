@@ -34,14 +34,12 @@ function run(home, project, args) {
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: '9',
       CODEX_GATEWAY_WORKER_PORT: '9',
-      CODEX_GATEWAY_PROXY_PORT: '9',
     },
     env: {
       ...environment,
       HOME: home,
       USERPROFILE: home,
       CODEX_GATEWAY_PORT: '9',
-      CODEX_GATEWAY_PROXY_PORT: '9',
     },
   });
   assert.ifError(result.error);
@@ -224,14 +222,12 @@ function runNode(home, project, script, extraEnv = {}) {
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: '9',
       CODEX_GATEWAY_WORKER_PORT: '9',
-      CODEX_GATEWAY_PROXY_PORT: '9',
     },
     env: {
       ...environment,
       HOME: home,
       USERPROFILE: home,
       CODEX_GATEWAY_PORT: '9',
-      CODEX_GATEWAY_PROXY_PORT: '9',
       ...extraEnv,
     },
   });
@@ -249,7 +245,7 @@ function runDoctor(home, project) {
   const readiness = {
     ready: true,
     state: 'ready',
-    checks: { proxyBinary: false, proxyModels: true, codexAuth: true, shimRunning: true, servingVersion: 'test', servingVersionMatches: true },
+    checks: { backend: 'direct', codexAuth: true, shimRunning: true, servingVersion: 'test', servingVersionMatches: true },
   };
   return runNode(home, project, `require(${JSON.stringify(COMMANDS)}).commands.doctor({ readiness: ${JSON.stringify(readiness)} })`);
 }
@@ -576,9 +572,8 @@ function runHook(home, project, environment = {}) {
     isolatedOverrides: {
       CODEX_GATEWAY_PORT: '9',
       CODEX_GATEWAY_WORKER_PORT: '9',
-      CODEX_GATEWAY_PROXY_PORT: '9',
     },
-    env: { ...inherited, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_PROXY_PORT: '9', ...environment },
+    env: { ...inherited, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '9', ...environment },
   });
   assert.ifError(result.error);
   return { code: result.status, stdout: result.stdout, stderr: result.stderr };
@@ -634,27 +629,31 @@ test('SQ-1901: the SessionStart hook shows the user an actionable state instead 
 
   const hook = runHook(home, project);
 
+  // This fixture's shim port (9) cannot be bound, so ensure cannot start the
+  // gateway. Since SQ-493 there is no proxy binary marking a tree "not set up":
+  // the user sees the start failure with its next step, not just a model name.
   assert.equal(hook.code, 0);
   const output = JSON.parse(hook.stdout);
-  assert.match(output.systemMessage, /installed but not set up/);
+  assert.match(output.systemMessage, /model-gateway could not start/);
+  assert.match(output.systemMessage, /doctor/);
   assert.equal(output.hookSpecificOutput.hookEventName, 'SessionStart');
-  assert.match(output.hookSpecificOutput.additionalContext, /installed but not set up/);
+  assert.match(output.hookSpecificOutput.additionalContext, /model-gateway could not start/);
 });
 
 test('SQ-1901: a refusal state reaches the user through the hook and still fails a direct ensure', (t) => {
   const { home, project } = fixture(t);
   writeJson(path.join(home, '.claude', 'settings.json'), { env: { ANTHROPIC_BASE_URL: DEFAULT_BASE_URL } });
 
-  // Wired with no proxy binary: exactly the shape that refused Codex dispatch while the user was told nothing.
+  // Wired, with a gateway that cannot start: Codex dispatch is refused, and the user must be told so.
   const hook = runHook(home, project);
   assert.equal(hook.code, 0, 'a nonzero exit would trade the user-visible line for a bare "hook failed" badge');
   const output = JSON.parse(hook.stdout);
-  assert.match(output.systemMessage, /claude-code-proxy is missing/);
-  assert.match(output.systemMessage, /setup/);
+  assert.match(output.systemMessage, /model-gateway could not start/);
+  assert.doesNotMatch(output.systemMessage, /claude-code-proxy/);
 
   const direct = run(home, project, ['ensure']);
   assert.equal(direct.code, 1, 'a person or the updater running ensure still gets a failing exit code');
-  assert.match(direct.output, /claude-code-proxy is missing/);
+  assert.match(direct.output, /model-gateway could not start/);
   assert.doesNotMatch(direct.output, /hookSpecificOutput/);
 });
 

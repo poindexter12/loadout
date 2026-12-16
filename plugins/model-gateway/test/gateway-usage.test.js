@@ -8,7 +8,7 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { spawnGatewayProcess } = require('./support.js');
+const { codexSse, spawnGatewayProcess } = require('./support.js');
 const zlib = require('node:zlib');
 
 const { inputComposition } = require('../lib/usage-observability.js');
@@ -64,12 +64,11 @@ async function waitFor(predicate, message) {
   throw new Error(message);
 }
 
-function proxyServer(onMessage) {
+// A stand-in Codex Responses backend. The shim forwards Codex requests
+// straight to it (CODEX_GATEWAY_CODEX_ENDPOINT) with the fixture login that
+// support.js pins for every serve-shim it spawns.
+function codexServer(onMessage) {
   return http.createServer((req, res) => {
-    if (req.url === '/v1/models') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    }
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => onMessage(req, Buffer.concat(chunks), res));
@@ -110,7 +109,7 @@ async function collector(t, delayMs = 0) {
   return { received, endpoint: `http://127.0.0.1:${port}/v1/logs` };
 }
 
-async function spawnShim(t, proxyPort, usageEndpoint, anthropicUpstream = undefined) {
+async function spawnShim(t, codexPort, usageEndpoint, anthropicUpstream = undefined) {
   const shimPort = await unusedPort();
   const compatPort = await unusedPort();
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-usage-integration-'));
@@ -123,7 +122,7 @@ async function spawnShim(t, proxyPort, usageEndpoint, anthropicUpstream = undefi
       HOME: directory,
       USERPROFILE: directory,
       CODEX_GATEWAY_PORT: String(shimPort),
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: `http://127.0.0.1:${codexPort}/backend-api/codex/responses`,
       CODEX_GATEWAY_COMPAT_PORT: String(compatPort),
       CODEX_GATEWAY_HOSTS_FILE: hostsFile,
       CODEX_GATEWAY_REQUEST_LOG: '0',
@@ -203,36 +202,33 @@ test('usage reader ignores a truncated final spool record', () => {
   assert.throws(() => usageRecords([{ body: truncatedRecord }, { body: completeRecord }]), SyntaxError);
 });
 
-test('isolated JSON proxy emits resolved, exact, counts-only gateway usage', async (t) => {
-  let forwarded;
+test('isolated JSON Codex request emits resolved, exact, counts-only gateway usage', async (t) => {
+  // Responses usage counts cached tokens inside input_tokens; the direct
+  // backend reports them as Anthropic cache reads and never creates cache.
   const rawUsage = {
-    input_tokens: 13,
+    input_tokens: 34,
+    input_tokens_details: { cached_tokens: 21 },
     output_tokens: 8,
-    cache_read_input_tokens: 21,
-    cache_creation_input_tokens: 5,
-    cache_creation: { ephemeral_5m_input_tokens: 2, ephemeral_1h_input_tokens: 3 },
     output_tokens_details: { reasoning_tokens: 4 },
-    server_tool_use: { web_search_requests: 1 },
   };
-  const proxy = proxyServer((req, body, res) => {
-    forwarded = JSON.parse(body.toString());
+  const codex = codexServer((req, body, res) => {
     res.writeHead(200, {
-      'content-type': 'application/json',
-      'request-id': 'provider-json-request',
+      'content-type': 'text/event-stream',
+      'x-request-id': 'provider-json-request',
       'anthropic-ratelimit-input-tokens-limit': '1000',
       'anthropic-ratelimit-input-tokens-remaining': '900',
     });
-    res.end(JSON.stringify({
-      id: 'msg-json',
-      model: 'gpt-5.6-terra',
-      content: [{ type: 'text', text: 'private upstream response' }],
-      usage: rawUsage,
-    }));
+    res.end(codexSse({ text: 'private upstream response', model: 'gpt-5.6-terra', usage: rawUsage }));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const usageCollector = await collector(t);
-  const shimPort = await spawnShim(t, proxyPort, usageCollector.endpoint);
+  const shimPort = await spawnShim(t, codexPort, usageCollector.endpoint);
+  // Composition is measured on the Anthropic payload after the shim applied
+  // the route marker's model and effort, before the Responses translation.
+  const forwarded = JSON.parse(dispatchBody());
+  forwarded.model = 'gpt-5.6-terra';
+  forwarded.output_config = { effort: 'xhigh' };
 
   const response = await request(shimPort, dispatchBody(), {
     'x-claude-code-session-id': 'session-json',
@@ -259,15 +255,12 @@ test('isolated JSON proxy emits resolved, exact, counts-only gateway usage', asy
   assert.equal(values.backend, 'codex');
   assert.equal(values.effort, 'xhigh');
   assert.equal(values.via, 'dispatch');
-  assert.equal(values.input_tokens, rawUsage.input_tokens);
+  assert.equal(values.input_tokens, 13);
   assert.equal(values.output_tokens, rawUsage.output_tokens);
-  assert.equal(values.cache_read_tokens, rawUsage.cache_read_input_tokens);
-  assert.equal(values.cache_creation_tokens, rawUsage.cache_creation_input_tokens);
-  assert.equal(values.cache_creation_5m_tokens, 2);
-  assert.equal(values.cache_creation_1h_tokens, 3);
+  assert.equal(values.cache_read_tokens, 21);
+  assert.equal(values.cache_creation_tokens, 0);
   assert.equal(values.thinking_tokens, 4);
-  assert.equal(values.server_tool_use_count, 1);
-  assert.equal(values.context_tokens, 39);
+  assert.equal(values.context_tokens, 34);
   assert.equal(values.rate_limit_input_tokens_limit, 1000);
   assert.equal(values.rate_limit_input_tokens_remaining, 900);
 
@@ -284,23 +277,18 @@ test('isolated JSON proxy emits resolved, exact, counts-only gateway usage', asy
 });
 
 test('isolated SSE usage merges final counts and a slow collector cannot delay inference', async (t) => {
-  const proxy = proxyServer((req, body, res) => {
-    res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'provider-sse-request' });
-    res.write(`event: message_start\ndata: ${JSON.stringify({
-      type: 'message_start',
-      message: {
-        id: 'msg-sse',
-        model: 'gpt-5.6-terra',
-        usage: { input_tokens: 5, output_tokens: 0, cache_read_input_tokens: 10, cache_creation_input_tokens: 0 },
-      },
-    })}\n\n`);
-    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'private SSE content' } })}\n\n`);
-    res.end(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 7, reasoning_tokens: 3 } })}\n\n`);
+  const codex = codexServer((req, body, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'provider-sse-request' });
+    res.end(codexSse({
+      text: 'private SSE content',
+      model: 'gpt-5.6-terra',
+      usage: { input_tokens: 15, input_tokens_details: { cached_tokens: 10 }, output_tokens: 7, output_tokens_details: { reasoning_tokens: 3 } },
+    }));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const usageCollector = await collector(t, 750);
-  const shimPort = await spawnShim(t, proxyPort, usageCollector.endpoint);
+  const shimPort = await spawnShim(t, codexPort, usageCollector.endpoint);
 
   const response = await request(shimPort, dispatchBody(true), {
     'x-claude-code-session-id': 'session-sse',
@@ -309,7 +297,7 @@ test('isolated SSE usage merges final counts and a slow collector cannot delay i
   assert.ok(response.body.includes('private SSE content'));
 
   const received = await waitFor(() => usageCollector.received[0], 'SSE usage log was not received');
-  assert.equal(received.responded, false, 'proxied response waited for the telemetry collector response');
+  assert.equal(received.responded, false, 'Codex response waited for the telemetry collector response');
   const { eventName, values } = attributesFrom(received);
   assert.equal(eventName, 'gateway.token.usage');
   assert.equal(values.request_id, 'provider-sse-request');
@@ -331,28 +319,27 @@ test('isolated SSE usage merges final counts and a slow collector cannot delay i
 // off. The gateway's own record is the wire truth the dashboard trusts: exactly
 // one per request, carrying the final merged counts.
 test('isolated multi-block Codex SSE emits one usage record per request', async (t) => {
-  const proxy = proxyServer((req, body, res) => {
+  const codex = codexServer((req, body, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write(`event: message_start\ndata: ${JSON.stringify({
-      type: 'message_start',
-      message: { id: 'msg-blocks', model: 'gpt-5.6-terra', usage: { input_tokens: 0, output_tokens: 0 } },
-    })}\n\n`);
-    ['thinking', 'thinking', 'text', 'tool_use'].forEach((type, index) => {
-      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index, content_block: { type } })}\n\n`);
-      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: 'private block content' } })}\n\n`);
-      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index })}\n\n`);
-    });
-    res.write(`event: message_delta\ndata: ${JSON.stringify({
-      type: 'message_delta',
-      delta: { stop_reason: 'tool_use' },
-      usage: { input_tokens: 64, output_tokens: 27, cache_read_input_tokens: 120000, cache_creation_input_tokens: 40 },
-    })}\n\n`);
-    res.end(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+    const events = [
+      { type: 'response.created', response: { id: 'resp-blocks', status: 'in_progress', model: 'gpt-5.6-terra', output: [] } },
+      { type: 'response.output_item.added', output_index: 0, item: { id: 'rs_1', type: 'reasoning', summary: [] } },
+      { type: 'response.reasoning_summary_text.delta', item_id: 'rs_1', output_index: 0, summary_index: 0, delta: 'private block content' },
+      { type: 'response.output_item.done', output_index: 0, item: { id: 'rs_1', type: 'reasoning', summary: [{ type: 'summary_text', text: 'private block content' }] } },
+      { type: 'response.output_item.added', output_index: 1, item: { id: 'msg_1', type: 'message', role: 'assistant', content: [] } },
+      { type: 'response.output_text.delta', item_id: 'msg_1', output_index: 1, content_index: 0, delta: 'private block content' },
+      { type: 'response.output_item.done', output_index: 1, item: { id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'private block content' }] } },
+      { type: 'response.output_item.added', output_index: 2, item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', item_id: 'fc_1', output_index: 2, delta: '{"file_path":"/private"}' },
+      { type: 'response.output_item.done', output_index: 2, item: { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'Read', arguments: '{"file_path":"/private"}' } },
+      { type: 'response.completed', response: { id: 'resp-blocks', status: 'completed', model: 'gpt-5.6-terra', output: [], usage: { input_tokens: 120064, input_tokens_details: { cached_tokens: 120000 }, output_tokens: 27 } } },
+    ];
+    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const usageCollector = await collector(t);
-  const shimPort = await spawnShim(t, proxyPort, usageCollector.endpoint);
+  const shimPort = await spawnShim(t, codexPort, usageCollector.endpoint);
 
   const response = await request(shimPort, dispatchBody(true), {
     'x-claude-code-session-id': 'session-blocks',
@@ -371,13 +358,13 @@ test('isolated multi-block Codex SSE emits one usage record per request', async 
   assert.equal(received.values.input_tokens, 64);
   assert.equal(received.values.output_tokens, 27);
   assert.equal(received.values.cache_read_tokens, 120000);
-  assert.equal(received.values.cache_creation_tokens, 40);
-  assert.equal(received.values.context_tokens, 120104);
+  assert.equal(received.values.cache_creation_tokens, 0);
+  assert.equal(received.values.context_tokens, 120064);
   assert.equal(usageCollector.received.some(({ body }) => body.includes('private block content')), false);
 });
 
-test('isolated throttled proxy emits header-only limit evidence', async (t) => {
-  const proxy = proxyServer((req, body, res) => {
+test('isolated throttled Codex request emits header-only limit evidence', async (t) => {
+  const codex = codexServer((req, body, res) => {
     res.writeHead(429, {
       'content-type': 'application/json',
       'retry-after': '4',
@@ -387,10 +374,10 @@ test('isolated throttled proxy emits header-only limit evidence', async (t) => {
     });
     res.end(JSON.stringify({ error: { message: 'private throttle error' } }));
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const usageCollector = await collector(t);
-  const shimPort = await spawnShim(t, proxyPort, usageCollector.endpoint);
+  const shimPort = await spawnShim(t, codexPort, usageCollector.endpoint);
 
   const response = await request(shimPort, dispatchBody(), {
     'x-claude-code-session-id': 'session-limit',
@@ -439,8 +426,8 @@ test('isolated Anthropic SSE emits usage for the requested model', async (t) => 
   const upstreamPort = await listen(upstream);
   t.after(() => upstream.close());
   const usageCollector = await collector(t);
-  const proxyPort = await unusedPort();
-  const shimPort = await spawnShim(t, proxyPort, usageCollector.endpoint, `http://127.0.0.1:${upstreamPort}`);
+  const codexPort = await unusedPort();
+  const shimPort = await spawnShim(t, codexPort, usageCollector.endpoint, `http://127.0.0.1:${upstreamPort}`);
 
   const response = await request(shimPort, JSON.stringify({
     model: 'claude-fable-5',

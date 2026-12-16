@@ -86,7 +86,7 @@ function codexAccountRefusal(account) {
   return `Codex dispatch refused: ${account?.message || 'The pinned Codex account could not be read.'}${pin} No Anthropic fallback was used.`;
 }
 
-const CODEX_READY_MESSAGE = (checks) => `Codex readiness confirms the pinned Codex account${checks.codexAccount?.email ? ` (${checks.codexAccount.email})` : ''} and its login on disk, the shim, and the serving version; Codex requests go directly to the ChatGPT Codex backend with that login, no claude-code-proxy involved. It does not prove a streaming request will succeed.`;
+const CODEX_READY_MESSAGE = (checks) => `Codex readiness confirms the pinned Codex account${checks.codexAccount?.email ? ` (${checks.codexAccount.email})` : ''} and its login on disk, the shim, and the serving version; Codex requests go directly to the ChatGPT Codex backend with that login. It does not prove a streaming request will succeed.`;
 
 // Shared by this file and lib/commands.js, which pass their own message tables.
 function codexReadinessMessage(state, checks, messages) {

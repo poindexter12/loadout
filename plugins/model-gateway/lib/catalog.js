@@ -48,7 +48,6 @@ function catalogReadiness(readiness) {
     state: readiness.state,
     message: readiness.message,
     checks: readiness.checks,
-    upstreamBlocked: readiness.upstreamBlocked,
   };
 }
 

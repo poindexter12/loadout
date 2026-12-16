@@ -7,8 +7,17 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { gatewayTestEnvironment, startGateway, spawnGatewayProcess } = require('./support.js');
-const { createProxyRecovery } = require('../lib/process-supervision.js');
+const { codexSse, gatewayTestEnvironment, startGateway, spawnGatewayProcess } = require('./support.js');
+
+// SQ-493: a Codex request is answered by the Codex backend (a stub here).
+function sendCodex(res) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(codexSse({ model: 'gpt-5.6-luna' }));
+}
+
+function codexEndpoint(port) {
+  return `http://127.0.0.1:${port}/backend-api/codex/responses`;
+}
 
 const CLI = path.join(__dirname, '..', 'bin', 'model-gateway.js');
 const gateway = require(CLI);
@@ -220,19 +229,18 @@ test('draining shim finishes an in-flight request before it exits', async (t) =>
   const environment = gatewayTestEnvironment(t);
   const home = environment.HOME;
   let release;
-  let proxyReceived;
-  const received = new Promise((resolve) => { proxyReceived = resolve; });
-  const proxy = http.createServer((req, res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    proxyReceived();
-    release = () => res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
+  let codexReceived;
+  const received = new Promise((resolve) => { codexReceived = resolve; });
+  const codex = http.createServer((req, res) => {
+    codexReceived();
+    release = () => sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
 
   const { child, port: shimPort } = await startGateway(t, 'serve-worker', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint(codexPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
@@ -243,7 +251,7 @@ test('draining shim finishes an in-flight request before it exits', async (t) =>
   ));
 
   const inFlight = request(shimPort, 'POST', '/v1/messages', {
-    model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1,
+    model: 'claude-gpt-5.6-luna', messages: [], max_tokens: 1,
   });
   await received;
   const draining = await request(shimPort, 'POST', '/drain', {});
@@ -265,21 +273,20 @@ test('supervisor keeps its listener available while a hard-killed worker restart
   const home = environment.HOME;
   let requests = 0;
   let release;
-  const proxy = http.createServer((req, res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
+  const codex = http.createServer((req, res) => {
     requests += 1;
     if (requests === 2) {
       release();
-      return res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
+      return sendCodex(res);
     }
-    release = () => res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
+    release = () => sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
 
   const { child: supervisor, port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint(codexPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
@@ -294,7 +301,7 @@ test('supervisor keeps its listener available while a hard-killed worker restart
   assert.match(supervisorStarted.startedAt, /^\d{4}-\d{2}-\d{2}T/);
 
   const requestPromise = request(shimPort, 'POST', '/v1/messages', {
-    model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1,
+    model: 'claude-gpt-5.6-luna', messages: [], max_tokens: 1,
   });
   while (requests === 0) await new Promise((resolve) => setTimeout(resolve, 10));
   const pidFile = path.join(home, '.claude', 'model-gateway', 'shim.pid');
@@ -324,15 +331,14 @@ test('supervisor keeps its listener available while a hard-killed worker restart
 test('supervisor records an orderly signal before it exits', async (t) => {
   const environment = gatewayTestEnvironment(t);
   const home = environment.HOME;
-  const proxy = http.createServer((req, res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
+  const codex = http.createServer((req, res) => {
+    sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const { child: supervisor } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint(codexPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
@@ -357,15 +363,14 @@ test('supervisor drains a planned worker restart without refusing connections', 
   const environment = gatewayTestEnvironment(t);
   const home = environment.HOME;
   let release;
-  const proxy = http.createServer((req, res) => {
-    if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
-    release = () => res.end(JSON.stringify({ type: 'message', model: 'gpt-5.6-terra', content: [] }));
+  const codex = http.createServer((req, res) => {
+    release = () => sendCodex(res);
   });
-  const proxyPort = await listen(proxy);
-  t.after(() => proxy.close());
+  const codexPort = await listen(codex);
+  t.after(() => codex.close());
   const { port: shimPort } = await startGateway(t, 'serve-shim', environment, {
     isolatedOverrides: {
-      CODEX_GATEWAY_PROXY_PORT: String(proxyPort),
+      CODEX_GATEWAY_CODEX_ENDPOINT: codexEndpoint(codexPort),
       CODEX_GATEWAY_REQUEST_LOG: '0',
     },
   });
@@ -375,7 +380,7 @@ test('supervisor drains a planned worker restart without refusing connections', 
     'fixture teardown removes the home after the supervisor and worker exit',
   ));
 
-  const inFlight = request(shimPort, 'POST', '/v1/messages', { model: 'claude-gpt-5.6-terra', messages: [], max_tokens: 1 });
+  const inFlight = request(shimPort, 'POST', '/v1/messages', { model: 'claude-gpt-5.6-luna', messages: [], max_tokens: 1 });
   while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal((await request(shimPort, 'POST', '/restart', {})).status, 202);
   const restartRequested = await waitForLifecycleRecord(home, (record) => record.event === 'restart-worker-requested');
@@ -489,7 +494,7 @@ test('a second supervisor exits when the singleton listener is already owned', a
 test('older serving supervisor is replaced instead of draining its worker', async () => {
   const calls = [];
   const result = await gateway.restartShimIfOutdated({
-    fetchHealth: async () => ({ version: '0.0.0', supervisorVersion: '0.0.0', proxyRecovery: true }),
+    fetchHealth: async () => ({ version: '0.0.0', supervisorVersion: '0.0.0', supervised: true }),
     restartWorker: async () => { calls.push('worker'); return { ok: true }; },
     restartSupervisor: async () => { calls.push('supervisor'); return { ok: true }; },
   });
@@ -500,7 +505,7 @@ test('older serving supervisor is replaced instead of draining its worker', asyn
 
 test('newer serving supervisor stays up and tells stale sessions to reload plugins', async () => {
   const calls = [];
-  const health = { version: '99.0.0', supervisorVersion: '99.0.0', proxyRecovery: true };
+  const health = { version: '99.0.0', supervisorVersion: '99.0.0', supervised: true };
   const result = await gateway.restartShimIfOutdated({
     fetchHealth: async () => health,
     restartWorker: async () => { calls.push('worker'); return { ok: true }; },
@@ -513,11 +518,13 @@ test('newer serving supervisor stays up and tells stale sessions to reload plugi
   assert.match(gateway.staleSessionReloadNotice(gateway.PLUGIN_VERSION, health), /\/reload-plugins or restart Claude Code/);
 });
 
-test('missing version, unparseable version, and missing proxy recovery restart the supervisor', async () => {
+test('missing version, unparseable version, and a missing supervised flag restart the supervisor', async () => {
   for (const health of [
-    { proxyRecovery: true },
-    { supervisorVersion: 'not-a-version', proxyRecovery: true },
-    { supervisorVersion: gateway.PLUGIN_VERSION, proxyRecovery: false },
+    { supervised: true },
+    { supervisorVersion: 'not-a-version', supervised: true },
+    { supervisorVersion: gateway.PLUGIN_VERSION, supervised: false },
+    // A pre-SQ-493 supervisor reported proxyRecovery, not supervised.
+    { supervisorVersion: gateway.PLUGIN_VERSION, proxyRecovery: true },
   ]) {
     const calls = [];
     const result = await gateway.restartShimIfOutdated({
@@ -548,7 +555,7 @@ test('newer installed sibling CLI is selected and missing cache layout keeps the
 test('same-version health keeps the supervisor and worker running', async () => {
   const calls = [];
   const result = await gateway.restartShimIfOutdated({
-    fetchHealth: async () => ({ version: gateway.PLUGIN_VERSION, supervisorVersion: gateway.PLUGIN_VERSION, proxyRecovery: true }),
+    fetchHealth: async () => ({ version: gateway.PLUGIN_VERSION, supervisorVersion: gateway.PLUGIN_VERSION, supervised: true }),
     restartWorker: async () => { calls.push('worker'); return { ok: true }; },
     restartSupervisor: async () => { calls.push('supervisor'); return { ok: true }; },
   });
@@ -634,130 +641,11 @@ test('doctor describes an observed lifecycle exit', async (t) => {
   assert.match(output.text, /lifecycle exit evidence: observed worker PID 4321; exit code null; signal SIGKILL/);
 });
 
-test('supervisor restores a proxy that dies after startup without another session', async () => {
-  let modelsAvailable = true;
-  let starts = 0;
-  const logs = [];
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => modelsAvailable,
-    listening: async () => false,
-    binaryExists: () => true,
-    start: () => { starts += 1; modelsAvailable = true; },
-    now: () => 0,
-    report: (message) => logs.push(message),
-  });
-
-  assert.equal((await recovery.recover()).state, 'healthy');
-  modelsAvailable = false;
-  assert.equal((await recovery.recover()).state, 'recovered');
-  assert.equal(starts, 1);
-  assert.match(logs.join('\n'), /^1970-01-01T00:00:00\.000Z model-gateway: proxy \/v1\/models unavailable; restart attempt 1/m);
-  assert.match(logs.join('\n'), /proxy recovered and \/v1\/models is ready/);
-});
-
-test('supervisor replaces an unresponsive bound proxy only after its owner releases the port', async () => {
-  let modelsAvailable = false;
-  const stopped = [];
-  let releaseChecks = 0;
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => modelsAvailable,
-    listening: async () => true,
-    owner: () => 4242,
-    ownsProxy: () => true,
-    stop: (pid) => stopped.push(pid),
-    waitForRelease: async () => { releaseChecks += 1; return true; },
-    binaryExists: () => true,
-    start: () => { modelsAvailable = true; },
-    now: () => 0,
-    report: () => {},
-    probeFailureThreshold: 1,
-  });
-
-  assert.equal((await recovery.recover()).state, 'recovered');
-  assert.deepEqual(stopped, [4242]);
-  assert.equal(releaseChecks, 1);
-});
-
-test('supervisor leaves a bound proxy running until consecutive probes confirm it is silent', async () => {
-  let modelsAvailable = false;
-  const stopped = [];
-  let starts = 0;
-  const logs = [];
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => modelsAvailable,
-    listening: async () => true,
-    owner: () => 4242,
-    ownsProxy: () => true,
-    stop: (pid) => stopped.push(pid),
-    waitForRelease: async () => true,
-    binaryExists: () => true,
-    start: () => { starts += 1; modelsAvailable = true; },
-    now: () => 0,
-    report: (message) => logs.push(message),
-  });
-
-  const first = await recovery.recover();
-  assert.equal(first.state, 'probe-unconfirmed');
-  assert.equal(first.probeFailures, 1);
-  assert.deepEqual(stopped, [], 'a single silent probe never stops a proxy that still holds the port');
-  assert.equal((await recovery.recover()).state, 'probe-unconfirmed');
-  assert.deepEqual(stopped, [], 'a second silent probe still leaves the proxy running');
-  assert.equal((await recovery.recover()).state, 'recovered');
-  assert.deepEqual(stopped, [4242], 'the third consecutive silent probe earns the restart');
-  assert.equal(starts, 1);
-  assert.match(logs.join('\n'), /did not answer \(1 of 3 consecutive checks\) while :\d+ is still bound/);
-});
-
-test('a bound proxy that answers again clears its silent-probe streak', async () => {
-  let modelsAvailable = false;
-  const stopped = [];
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => modelsAvailable,
-    listening: async () => true,
-    owner: () => 4242,
-    ownsProxy: () => true,
-    stop: (pid) => stopped.push(pid),
-    waitForRelease: async () => true,
-    binaryExists: () => true,
-    start: () => { modelsAvailable = true; },
-    now: () => 0,
-    report: () => {},
-  });
-
-  assert.equal((await recovery.recover()).state, 'probe-unconfirmed');
-  assert.equal((await recovery.recover()).state, 'probe-unconfirmed');
-  modelsAvailable = true;
-  assert.equal((await recovery.recover()).state, 'healthy');
-  modelsAvailable = false;
-  const afterRecovery = await recovery.recover();
-  assert.equal(afterRecovery.state, 'probe-unconfirmed');
-  assert.equal(afterRecovery.probeFailures, 1, 'the streak restarts from zero once the proxy answers');
-  assert.deepEqual(stopped, []);
-});
-
-test('concurrent supervisor checks share one proxy recovery attempt', async () => {
-  let releaseProbe;
-  const probeStarted = new Promise((resolve) => { releaseProbe = resolve; });
-  let starts = 0;
-  const recovery = createProxyRecovery({
-    proxyBinary: 'fake-proxy',
-    probe: async () => { await probeStarted; return starts > 0; },
-    listening: async () => false,
-    binaryExists: () => true,
-    start: () => { starts += 1; releaseProbe(); },
-    now: () => 0,
-    report: () => {},
-  });
-
-  const first = recovery.recover();
-  const second = recovery.recover();
-  releaseProbe();
-  const [firstResult, secondResult] = await Promise.all([first, second]);
-  assert.equal(starts, 1);
-  assert.equal(firstResult.state, 'recovered');
-  assert.equal(secondResult.state, 'recovered');
+// SQ-493: proxy recovery is gone with claude-code-proxy; the supervisor runs
+// only the shim worker.
+test('process supervision no longer exports a proxy recovery', () => {
+  const supervision = require('../lib/process-supervision.js');
+  for (const name of ['createProxyRecovery', 'spawnSupervisedProxy', 'proxyModelsProbe', 'proxyModelsAnswering']) {
+    assert.equal(supervision[name], undefined, name);
+  }
 });
