@@ -27,10 +27,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { CodexAccountError, codexModelsFromCache, verifyCodexAccount } = require('./codex-auth.js');
 const grokBackend = require('./grok-backend.js');
-const { codexBaseFromId } = require('./pins.js');
+const { listCopilotModels, readCopilotCache } = require('./copilot-catalog.js');
+const { codexBaseFromId, copilotBaseFromId } = require('./pins.js');
 const {
-  CODEX_FAMILY_RE, DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
-  codexContextWindow, codexTierVariants, gatewayAdvertisedWindow, gatewayClientModelId,
+  CODEX_FAMILY_RE, COPILOT_PREFIX, DISPATCH_MODEL_ID, GEMINI_PREFIX, GROK_PREFIX, PLUGIN_VERSION, PREFIX, STATE,
+  codexContextWindow, codexTierVariants, copilotCachedModel, gatewayAdvertisedWindow, gatewayClientModelId,
   registerCodexCacheWindows, resolveGatewayModelPolicy,
 } = require('./runtime.js');
 
@@ -69,6 +70,12 @@ function providerReadiness(readiness) {
 // true runtime, so don't chase the badge by editing display_name — it's a dead
 // end. See SQ-202.
 function displayName(id, backend = 'codex') {
+  // Copilot rows carry the name /models gave them; the upstream id is only the
+  // fallback for a row registered without one.
+  if (backend === 'copilot') {
+    const base = copilotBaseFromId(id) || id.replace(/\[1m\]$/, '');
+    return `Copilot · ${copilotCachedModel(base)?.name || base}`;
+  }
   if (backend === 'grok') return id.replace(/^grok-/, 'Grok ').replace(/-/g, ' ');
   if (backend === 'antigravity') return id.replace(/^gemini-/, 'Gemini ').replace(/\[1m\]$/, '') + ' (Antigravity)';
   return id.replace(/^gpt-/, 'GPT-').replace(/\[1m\]$/, '') + ' (Codex)';
@@ -148,6 +155,8 @@ function modelCatalogDetails(id) {
     const base = id.slice(PREFIX.length).replace(/\[1m\]$/, '');
     return { provider: 'antigravity', base, label: displayName(base, 'antigravity') };
   }
+  const copilotBase = copilotBaseFromId(id);
+  if (copilotBase) return { provider: 'copilot', base: copilotBase, label: displayName(id, 'copilot') };
   return null;
 }
 
@@ -181,6 +190,7 @@ function providerCatalogReadiness(provider, readiness) {
   const source = readiness?.[provider] ?? (provider === 'codex' ? readiness : null);
   if (source) return providerReadiness(source);
   if (provider === 'grok') return getGrokReadiness();
+  if (provider === 'copilot') return copilotCatalogRoster().readiness;
   // Antigravity has no local credential to probe: the proxy authenticates
   // per-request against the added Google account, so a static "ready" with the
   // instruction attached beats reporting a backend that works as unavailable.
@@ -263,6 +273,59 @@ function codexCatalogRoster({
   };
 }
 
+// ------------------------------------------------------------ Copilot roster
+//
+// US-11: the `copilot-*` ids this tree advertises are the listable rows of the
+// pinned GitHub login's copilot-models.json (lib/copilot-catalog.js), in the
+// order /models returned them. Policy-gated rows stay in the cache but never
+// list. As with Codex there is no fallback: an unpinned tree, or a cache some
+// other login fetched, advertises no Copilot rows and the readiness says why.
+// Listing also registers each row's window and name with runtime.js, which is
+// what gatewayModel() and the policy table read.
+function copilotCatalogRoster({ stateDir = STATE } = {}) {
+  const { cache, state, pin, cacheLogin } = readCopilotCache({ stateDir });
+  const listed = listCopilotModels({ stateDir });
+  const ids = listed.map((model) => `${COPILOT_PREFIX}${model.id}`);
+  if (state === 'not_pinned') {
+    return {
+      ids,
+      models: listed,
+      readiness: { ready: false, state, message: 'No GitHub Copilot account is pinned for this tree. Run `model-gateway copilot-account login`.' },
+    };
+  }
+  if (state === 'pin_mismatch') {
+    return {
+      ids,
+      models: listed,
+      readiness: {
+        ready: false,
+        state,
+        message: `copilot-models.json was fetched for ${cacheLogin || 'another account'}, but this tree is pinned to ${pin.githubLogin}. Run \`model-gateway copilot-models refresh\`.`,
+      },
+    };
+  }
+  if (!cache || !listed.length) {
+    return {
+      ids,
+      models: listed,
+      readiness: {
+        ready: false,
+        state: 'models-cache-empty',
+        message: `The pinned Copilot account (${pin.githubLogin}) has no listable models cached. Run \`model-gateway copilot-models refresh\`.`,
+      },
+    };
+  }
+  return {
+    ids,
+    models: listed,
+    readiness: {
+      ready: true,
+      state: 'ready',
+      message: `Copilot models are listed from the pinned account's (${pin.githubLogin}) copilot-models.json; requests use that login only.`,
+    },
+  };
+}
+
 // `reportProviders` names providers whose readiness the catalog carries even
 // with no rows, so a direct-mode tree whose Codex account is unpinned or
 // mismatched still tells sidequest WHY Codex is absent (providers.codex with
@@ -302,6 +365,7 @@ module.exports = {
   buildCatalog,
   catalogReadiness,
   codexCatalogRoster,
+  copilotCatalogRoster,
   displayName,
   gatewayModel,
   getGrokReadiness,
