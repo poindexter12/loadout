@@ -123,19 +123,42 @@ function resolveCodexModel(model) {
 // Reasoning signatures
 // ---------------------------------------------------------------------------
 
-function accountTag(accountId) {
-  return crypto.createHash('sha256')
-    .update(`model-gateway codex account\0${accountId == null ? '' : String(accountId)}`)
-    .digest('hex')
-    .slice(0, 16);
+// A signature namespace names the backend that minted a reasoning replay and
+// the account it minted it for: signatures read `${prefix}${tag}:...`, where
+// prefix is `mgw:<provider>:v1:` and tag is the first 16 hex characters of
+// sha256("model-gateway <provider> account\0" + identity). Codex's namespace is
+// ('codex', chatgpt account id), exactly the format described in the header;
+// the Copilot backend (lib/copilot-backend.js) uses ('copilot', GitHub login).
+// A signature from any other namespace, or from another account in the same
+// one, never decodes, so it is never replayed.
+const PROVIDER_NAME = /^[a-z][a-z0-9-]*$/;
+
+function reasoningSignatureNamespace(provider, identity) {
+  if (typeof provider !== 'string' || !PROVIDER_NAME.test(provider)) {
+    throw new TypeError('reasoningSignatureNamespace needs a lowercase provider name');
+  }
+  return Object.freeze({
+    provider,
+    prefix: `mgw:${provider}:v1:`,
+    tag: crypto.createHash('sha256')
+      .update(`model-gateway ${provider} account\0${identity == null ? '' : String(identity)}`)
+      .digest('hex')
+      .slice(0, 16),
+  });
 }
 
-function encodeReasoningSignature(replay, { accountId } = {}) {
+// Codex callers pass { accountId }; other backends pass their own namespace.
+function signatureNamespace({ accountId, namespace } = {}) {
+  return namespace || reasoningSignatureNamespace('codex', accountId);
+}
+
+function encodeReasoningSignature(replay, options = {}) {
   const id = replay?.id;
   const encryptedContent = replay?.encryptedContent;
   if (typeof id !== 'string' || !id || Buffer.byteLength(id) > MAX_REASONING_ID_BYTES) return null;
   if (typeof encryptedContent !== 'string' || !encryptedContent || encryptedContent.length > MAX_ENCRYPTED_CONTENT_BYTES) return null;
-  return `${SIGNATURE_PREFIX}${accountTag(accountId)}:${Buffer.from(id, 'utf8').toString('base64url')}:${encryptedContent}`;
+  const namespace = signatureNamespace(options);
+  return `${namespace.prefix}${namespace.tag}:${Buffer.from(id, 'utf8').toString('base64url')}:${encryptedContent}`;
 }
 
 function decodeReasoningId(encoded) {
@@ -149,14 +172,15 @@ function decodeReasoningId(encoded) {
 
 // Returns { id, encryptedContent, source } or null when the signature is not a
 // reasoning replay this account can use.
-function decodeReasoningSignature(signature, { accountId } = {}) {
+function decodeReasoningSignature(signature, options = {}) {
   if (typeof signature !== 'string') return null;
+  const namespace = signatureNamespace(options);
   let rest;
   let source;
-  if (signature.startsWith(SIGNATURE_PREFIX)) {
-    rest = signature.slice(SIGNATURE_PREFIX.length);
+  if (signature.startsWith(namespace.prefix)) {
+    rest = signature.slice(namespace.prefix.length);
     const separator = rest.indexOf(':');
-    if (separator < 0 || rest.slice(0, separator) !== accountTag(accountId)) return null;
+    if (separator < 0 || rest.slice(0, separator) !== namespace.tag) return null;
     rest = rest.slice(separator + 1);
     source = 'gateway';
   } else {
@@ -270,7 +294,7 @@ function appendUserMessage(input, blocks) {
   flush();
 }
 
-function appendAssistantMessage(input, blocks, { accountId, dropReasoning }) {
+function appendAssistantMessage(input, blocks, { accountId, namespace, dropReasoning }) {
   let parts = [];
   const flush = () => {
     if (parts.length) input.push({ type: 'message', role: 'assistant', content: parts });
@@ -292,7 +316,7 @@ function appendAssistantMessage(input, blocks, { accountId, dropReasoning }) {
     } else if (block?.type === 'thinking' && !dropReasoning) {
       // Unknown, foreign, or malformed signatures drop the block: the backend
       // refuses an encrypted_content it cannot verify.
-      const replay = decodeReasoningSignature(block.signature, { accountId });
+      const replay = decodeReasoningSignature(block.signature, { accountId, namespace });
       if (!replay) continue;
       flush();
       input.push({ type: 'reasoning', id: replay.id, summary: [], encrypted_content: replay.encryptedContent });
@@ -324,11 +348,14 @@ function stringList(values) {
   return Array.isArray(values) ? values.filter((value) => typeof value === 'string') : [];
 }
 
-function translateTools(tools, { lite }) {
+// hostedTools false (translateResponsesRequest) drops Anthropic's hosted web
+// search instead of mapping it to the ChatGPT backend's web_search tool.
+function translateTools(tools, { lite, hostedTools = true }) {
   if (!Array.isArray(tools)) return [];
   return sanitizeToolSchemas(tools).flatMap((tool) => {
     if (!tool || typeof tool !== 'object') return [];
     if (isHostedWebSearch(tool)) {
+      if (!hostedTools) return [];
       const allowed = stringList(tool.allowed_domains);
       const blocked = stringList(tool.blocked_domains);
       const filters = {
@@ -422,7 +449,7 @@ function translateRequest(payload, model, options = {}) {
   const lite = !hostedWebSearch;
   const instructions = systemText(payload?.system);
   const tools = translateTools(payload?.tools, { lite });
-  const messages = translateInput(payload, { accountId, dropReasoning });
+  const messages = translateInput(payload, { accountId, namespace: options.namespace, dropReasoning });
 
   // Key order follows the proxy's ResponsesRequest struct.
   const body = { model: hostedWebSearch ? (FULL_LANE_WEB_SEARCH_MODELS[resolved.model] || resolved.model) : resolved.model };
@@ -451,6 +478,46 @@ function translateRequest(payload, model, options = {}) {
   body.text = format ? { verbosity: 'low', format } : { verbosity: 'low' };
   if (effort) body.reasoning = lite ? { effort, summary: 'auto', context: 'all_turns' } : { effort, summary: 'auto' };
   else if (lite) body.reasoning = { context: 'all_turns' };
+  return body;
+}
+
+// Anthropic Messages payload -> a plain OpenAI Responses body, for a backend
+// that speaks the public Responses API rather than the ChatGPT Codex lanes
+// (the Copilot backend's `responses` endpoint). It reuses the Codex translation
+// of messages, images, tool calls and results, tools, tool_choice, effort and
+// output format, and none of the Codex-only shape: no Lite lane, no -fast or
+// -ultrafast tiers, no prompt_cache_key or text.verbosity, and no hosted web
+// search (dropped, like any tool such a backend cannot run). Thinking blocks
+// replay only when their signature decodes under `namespace`
+// (reasoningSignatureNamespace); every other signature drops its block.
+function translateResponsesRequest(payload, model, options = {}) {
+  const { namespace, defaultEffort = null, dropReasoning = false } = options;
+  if (!namespace || typeof namespace.prefix !== 'string' || typeof namespace.tag !== 'string') {
+    throw new TypeError('translateResponsesRequest needs a reasoning signature namespace');
+  }
+  if (typeof model !== 'string' || !model) {
+    throw new CodexRequestError(400, 'invalid_request_error', 'model-gateway: no upstream model was named.');
+  }
+  const instructions = systemText(payload?.system);
+  const tools = translateTools(payload?.tools, { lite: false, hostedTools: false });
+  const body = { model };
+  if (instructions) body.instructions = instructions;
+  body.input = translateInput(payload, { namespace, dropReasoning });
+  if (tools.length) {
+    body.tools = tools;
+    const toolChoice = translateToolChoice(payload, false);
+    if (toolChoice !== undefined) body.tool_choice = toolChoice;
+    body.parallel_tool_calls = parallelToolCalls(payload);
+  }
+  body.store = false;
+  body.stream = true;
+  const effort = resolveEffort(payload, defaultEffort);
+  if (effort) {
+    body.include = ['reasoning.encrypted_content'];
+    body.reasoning = { effort, summary: 'auto' };
+  }
+  const format = textFormat(payload);
+  if (format) body.text = { format };
   return body;
 }
 
@@ -523,8 +590,9 @@ function retryAfterFrom(headers, error) {
 }
 
 // `source` is an SSE event ({type:'error', ...} or response.failed) or a parsed
-// HTTP error body; `status` is the HTTP status when there is one.
-function classifyCodexFailure(source, { status: httpStatus = null, headers = {} } = {}) {
+// HTTP error body; `status` is the HTTP status when there is one. `label` names
+// the backend in the fallback message (another Responses backend passes its own).
+function classifyCodexFailure(source, { status: httpStatus = null, headers = {}, label = 'Codex' } = {}) {
   const error = source?.error && typeof source.error === 'object'
     ? source.error
     : source?.response?.error && typeof source.response.error === 'object'
@@ -534,7 +602,7 @@ function classifyCodexFailure(source, { status: httpStatus = null, headers = {} 
   const errorType = nonEmpty(error.type);
   const detail = source?.detail;
   const message = nonEmpty(error.message) || nonEmpty(source?.message) || nonEmpty(source?.error)
-    || nonEmpty(detail) || nonEmpty(detail?.message) || 'Codex upstream error';
+    || nonEmpty(detail) || nonEmpty(detail?.message) || `${label} upstream error`;
   const lower = message.toLowerCase();
   const contextOverflow = code === 'context_length_exceeded' || lower.includes('context window') || lower.includes('context length exceeded');
   const usageLimit = errorType === 'usage_limit_reached' || code === 'usage_limit_reached';
@@ -625,8 +693,10 @@ function sseFrame(event) {
 }
 
 // Codex Responses events -> Anthropic stream events, handed to `emit` as
-// objects. `accountId` binds the thinking signatures it mints.
-function createCodexEventTranslator(emit, model, { accountId } = {}) {
+// objects. `accountId` binds the thinking signatures it mints; another
+// Responses backend passes its own `namespace` (reasoningSignatureNamespace)
+// instead, and its own `label` and `messageIdPrefix` for messages and ids.
+function createCodexEventTranslator(emit, model, { accountId, namespace, label = 'Codex', messageIdPrefix = 'msg_codex_' } = {}) {
   let started = false;
   let finished = false;
   let failure = null;
@@ -652,7 +722,7 @@ function createCodexEventTranslator(emit, model, { accountId } = {}) {
     emit({
       type: 'message_start',
       message: {
-        id: nonEmpty(response?.id) || `msg_codex_${crypto.randomUUID()}`,
+        id: nonEmpty(response?.id) || `${messageIdPrefix}${crypto.randomUUID()}`,
         type: 'message',
         role: 'assistant',
         model,
@@ -665,7 +735,7 @@ function createCodexEventTranslator(emit, model, { accountId } = {}) {
   }
 
   function signatureFor(outputIndex) {
-    return encodeReasoningSignature(reasoning.get(outputIndex), { accountId });
+    return encodeReasoningSignature(reasoning.get(outputIndex), { accountId, namespace });
   }
 
   function closeActive() {
@@ -793,7 +863,7 @@ function createCodexEventTranslator(emit, model, { accountId } = {}) {
       if (reason === 'max_output_tokens') stopReason = 'max_tokens';
       else if (reason === 'content_filter') stopReason = 'refusal';
       else {
-        return fail({ status: 503, type: 'api_error', message: `model-gateway: Codex returned an incomplete response (reason: ${reason || 'unknown'}).` });
+        return fail({ status: 503, type: 'api_error', message: `model-gateway: ${label} returned an incomplete response (reason: ${reason || 'unknown'}).` });
       }
     }
     closeActive();
@@ -842,7 +912,7 @@ function createCodexEventTranslator(emit, model, { accountId } = {}) {
       case 'response.incomplete':
         return complete(event);
       default:
-        if (isFailureEvent(event)) return fail(classifyCodexFailure(event));
+        if (isFailureEvent(event)) return fail(classifyCodexFailure(event, { label }));
         return undefined;
     }
   }
@@ -853,11 +923,11 @@ function createCodexEventTranslator(emit, model, { accountId } = {}) {
       try {
         handle(event);
       } catch (error) {
-        fail({ status: 500, type: 'api_error', message: `model-gateway: could not translate the Codex stream: ${error?.message || error}` });
+        fail({ status: 500, type: 'api_error', message: `model-gateway: could not translate the ${label} stream: ${error?.message || error}` });
       }
     },
     end() {
-      if (!finished) fail({ status: 502, type: 'api_error', message: 'model-gateway: the Codex stream ended before the response completed.' });
+      if (!finished) fail({ status: 502, type: 'api_error', message: `model-gateway: the ${label} stream ended before the response completed.` });
     },
     get finished() { return finished; },
     get failure() { return failure; },
@@ -1306,4 +1376,14 @@ module.exports = {
   resolveCodexModel,
   translateRequest,
   upstreamAgents,
+  // Shared with lib/copilot-backend.js (US-11): the Responses translation
+  // parameterized by signature namespace, and the stream plumbing around it.
+  imageUrl,
+  isFailureEvent,
+  isOutputEvent,
+  isTerminalEvent,
+  reasoningSignatureNamespace,
+  sseFrame,
+  systemText,
+  translateResponsesRequest,
 };
