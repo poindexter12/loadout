@@ -44,6 +44,11 @@ const {
   codexAccountSetCommand, suggestedCodexHome,
 } = require('./runtime.js');
 const { CodexAccountError, pinCodexAccount, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
+const {
+  CopilotAuthError, copilotAccountPath, copilotTokenPath, getCopilotSession, loginCopilotAccount, logoutCopilotAccount,
+  readCopilotPin, showCopilotAccount,
+} = require('./copilot-auth.js');
+const { listCopilotModels, readCopilotCache, refreshCopilotModels } = require('./copilot-catalog.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
@@ -107,7 +112,17 @@ const USAGE = `usage: model-gateway.js <command>
                    \`CODEX_HOME=<dir> codex login\`. Required for Codex models;
                    ~/.codex is refused. Nothing pins automatically.
   login            print the Codex CLI login and codex-account set commands for this tree
-  start | stop     start/stop the shim (detached, logs in ${LOGS})
+  copilot-account login [--replace] | copilot-account show [--offline] | copilot-account logout
+                   sign in to GitHub Copilot with a device code and pin that GitHub account to
+                   this tree (login), show the pinned login, host, whether a GitHub token is
+                   saved, and the Copilot seat (show; --offline skips the seat lookup), or
+                   remove this tree's token and pin (logout). login refuses a different
+                   account than the one already pinned unless --replace is given. Copilot
+                   CLI, gh, VS Code and keychain credentials are never used.
+  copilot-models refresh
+                   re-fetch the pinned account's Copilot model list into
+                   ${path.join(STATE, 'copilot-models.json')} and refresh the catalog
+  start | stop    start/stop the shim (detached, logs in ${LOGS})
   ensure [--quiet] start whatever isn't running; used by the SessionStart hook
                    lifecycle changes require confirmed listener ownership;
                    unknown listeners are untouched: restore process inspection, retry
@@ -141,6 +156,11 @@ const USAGE = `usage: model-gateway.js <command>
   Codex backend:
     Codex requests go straight to the ChatGPT Codex backend with this tree's pinned
     login (codex-account set); models come from that login's models_cache.json.
+
+  Copilot backend:
+    copilot-<model> ids use this tree's pinned GitHub account (copilot-account login);
+    models come from that account's copilot-models.json (copilot-models refresh).
+    Tokens are stored only under ${STATE} and are never printed.
 
   Request route logging (on by default; set CODEX_GATEWAY_REQUEST_LOG=0 to opt out):
     CODEX_GATEWAY_REQUEST_LOG=0
@@ -1440,7 +1460,7 @@ function policyGatewayModelIds(liveIds = []) {
   if (liveIds.length) {
     return [...new Set(liveIds.filter((id) => {
       const backend = resolveGatewayModelPolicy(id)?.backend;
-      return backend === 'codex' || backend === 'grok' || backend === 'antigravity';
+      return backend === 'codex' || backend === 'grok' || backend === 'antigravity' || backend === 'copilot';
     }))];
   }
   // Template-only default rows ('default', 'geminiDefault') have no concrete
@@ -1517,6 +1537,9 @@ async function doctor({
   readiness: suppliedReadiness = null,
   enablement = gatewayPluginEnablement(),
   pruneWiredProjects = flag('--prune-wired-projects'),
+  // Test seams for the Copilot seat lookup; production uses the real fetch.
+  copilotFetch,
+  copilotHosts,
 } = {}) {
   recordedGatewayPids();
   const readiness = suppliedReadiness || await getCodexReadiness();
@@ -1526,6 +1549,11 @@ async function doctor({
     log(`grok auth: present (${grokBackend.readGrokVersion()})`);
   } catch (error) {
     log(`grok auth: ${error.message}`);
+  }
+  try {
+    log(await copilotDoctorLine({ fetchImpl: copilotFetch, hosts: copilotHosts }));
+  } catch (error) {
+    log(`copilot: unavailable (${copilotErrorCode(error)}): ${error.message}`);
   }
   const status = await statusReport({ readiness });
   const servingVersion = readiness.checks.servingVersion;
@@ -1719,6 +1747,255 @@ async function codexAccountCommand({
     return { account };
   }
   return fail(codexAccountUsage());
+}
+
+// --------------------------------------------------------- copilot account
+//
+// US-11 contract section E. The GitHub account a tree uses for Copilot is the
+// pin copilot-auth writes at $STATE/copilot-account.json, and only
+// `copilot-account login` writes it (a device flow the user completes in a
+// browser). Nothing here prints a GitHub token, a token prefix or the Copilot
+// bearer: lines name the GitHub login, the host and file paths only. doctor
+// reads the pin and the token file and at most exchanges the saved token for
+// the seat; it never starts a device flow.
+//
+// These command strings match the ones copilot-auth's own error messages tell
+// the user to run, so the advice and the CLI cannot drift apart.
+const COPILOT_LOGIN_COMMAND = 'model-gateway copilot-account login';
+const COPILOT_REPLACE_COMMAND = `${COPILOT_LOGIN_COMMAND} --replace`;
+const COPILOT_REFRESH_COMMAND = 'model-gateway copilot-models refresh';
+// doctor and show look the seat up online; a dead network must cost seconds,
+// not copilot-auth's 30s per-request ceiling. The models fetch has no ceiling
+// of its own, so the CLI gives it one.
+const COPILOT_SEAT_LOOKUP_TIMEOUT_MS = 8000;
+const COPILOT_MODELS_TIMEOUT_MS = 30000;
+
+function copilotAccountUsage() {
+  return `usage: model-gateway.js copilot-account login [--replace] | copilot-account show [--offline] | copilot-account logout`;
+}
+
+function copilotModelsUsage() {
+  return 'usage: model-gateway.js copilot-models refresh';
+}
+
+// globalThis.fetch with a deadline. Only ever wraps the real fetch for the
+// real GitHub hosts: copilot-auth refuses its test-only hosts override unless
+// a test injects its own fetchImpl, and nothing here passes hosts by default.
+function copilotFetchWithTimeout(ms, base = globalThis.fetch) {
+  return (url, init = {}) => {
+    const deadline = AbortSignal.timeout(ms);
+    return base(url, { ...init, signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline });
+  };
+}
+
+function copilotErrorCode(error) {
+  return typeof error?.code === 'string' && error.code ? error.code : 'unavailable';
+}
+
+// Fetches the pinned account's /models into copilot-models.json through a
+// fresh, identity-checked session. Returns counts for the caller to print.
+async function refreshCopilotModelList({ stateDir, fetchImpl, hosts }) {
+  const session = await getCopilotSession({ stateDir, fetchImpl, hosts });
+  const record = await refreshCopilotModels({
+    stateDir,
+    session,
+    fetchImpl: fetchImpl || copilotFetchWithTimeout(COPILOT_MODELS_TIMEOUT_MS),
+  });
+  const listed = listCopilotModels({ stateDir });
+  return { githubLogin: session.githubLogin, listed: listed.length, total: record.models.length, path: record.path };
+}
+
+// catalog.json is written from the running shim's /v1/models, so it can only
+// be refreshed while the shim is up; otherwise the next ensure writes it.
+async function refreshCatalogAfterCopilot({ healthy = shimHealthy, write = writeCatalog } = {}) {
+  if (!(await healthy())) {
+    return `catalog: not refreshed (the shim is not running); \`node "${CLI_PATH}" ensure\` starts it and rewrites ${CATALOG_PATH}`;
+  }
+  try {
+    const catalog = await write();
+    return `catalog: refreshed, ${Array.isArray(catalog?.models) ? catalog.models.length : 0} models at ${CATALOG_PATH}`;
+  } catch (error) {
+    return `catalog: refresh failed: ${error.message}`;
+  }
+}
+
+// One models refresh plus one catalog refresh, reported as lines. ok:false
+// when the models refresh failed (the catalog is then left alone).
+async function copilotModelsRefreshLines({ stateDir, fetchImpl, hosts, refreshCatalog }) {
+  let result;
+  try {
+    result = await refreshCopilotModelList({ stateDir, fetchImpl, hosts });
+  } catch (error) {
+    return {
+      ok: false,
+      lines: [`copilot models: refresh failed (${copilotErrorCode(error)}): ${error.message}`],
+    };
+  }
+  const lines = [`copilot models: ${result.listed} listed for ${result.githubLogin} (${result.total} in ${result.path}; rows awaiting a Copilot policy opt-in are kept but not listed)`];
+  lines.push(await refreshCatalog());
+  return { ok: true, lines };
+}
+
+// What login prints when it refuses. pinned_to_other_account names the pinned
+// login and the one that signed in (copilot-auth's message does), never a token.
+function copilotLoginRefusal(error) {
+  const code = copilotErrorCode(error);
+  if (code === 'pinned_to_other_account') {
+    // copilot-auth's messages already name `--replace`; say it only if one stops.
+    const replaceHint = error.message.includes('--replace')
+      ? ''
+      : ` Without --replace the pin is never changed; \`${COPILOT_REPLACE_COMMAND}\` re-pins this tree to the account you sign in with.`;
+    return `copilot-account login refused (pinned_to_other_account): ${error.message}${replaceHint}`;
+  }
+  return `copilot-account login failed (${code}): ${error.message}`;
+}
+
+// `copilot-account login [--replace]` runs the device flow and pins the
+// account that signed in, then refreshes the model list and the catalog;
+// `show` prints the pin, whether a token is saved and (online) the seat;
+// `logout` removes this tree's token and pin. fetchImpl, hosts and sleep are
+// test seams; production passes none of them.
+async function copilotAccountCommand({
+  argv = args,
+  stateDir = STATE,
+  fetchImpl,
+  hosts,
+  sleep,
+  write = log,
+  fail = die,
+  setExitCode = (code) => { process.exitCode = code; },
+  refreshCatalog = refreshCatalogAfterCopilot,
+} = {}) {
+  const [action, ...rest] = argv;
+  if (action === 'login') {
+    const unknown = rest.filter((value) => value !== '--replace');
+    if (unknown.length) return fail(`copilot-account login does not take ${unknown.join(' ')}.\n${copilotAccountUsage()}`);
+    let pinned;
+    try {
+      pinned = await loginCopilotAccount({
+        stateDir,
+        fetchImpl,
+        hosts,
+        sleep,
+        replace: rest.includes('--replace'),
+        onDeviceCode: ({ verificationUri, userCode }) => write(`Open ${verificationUri} and enter ${userCode}`),
+      });
+    } catch (error) {
+      return fail(copilotLoginRefusal(error));
+    }
+    write(`Pinned this tree to GitHub account ${pinned.githubLogin}`);
+    write(`pin file: ${copilotAccountPath(stateDir)}; GitHub token saved to ${copilotTokenPath(stateDir)} (never printed). Copilot requests from this tree use only that account.`);
+    const refreshed = await copilotModelsRefreshLines({ stateDir, fetchImpl, hosts, refreshCatalog });
+    for (const line of refreshed.lines) write(line);
+    if (!refreshed.ok) {
+      write(`The account is pinned, but its model list was not fetched. Fix the cause above, then run \`${COPILOT_REFRESH_COMMAND}\`.`);
+      setExitCode(1);
+    }
+    return { pinned, modelsRefreshed: refreshed.ok };
+  }
+  if (action === 'show') {
+    const unknown = rest.filter((value) => value !== '--offline');
+    if (unknown.length) return fail(`copilot-account show does not take ${unknown.join(' ')}.\n${copilotAccountUsage()}`);
+    let account;
+    try {
+      account = await showCopilotAccount({ stateDir });
+    } catch (error) {
+      write(`copilot account: not pinned: ${error.message}`);
+      setExitCode(1);
+      return { account: null };
+    }
+    if (!account.pinned) {
+      write('copilot account: not pinned');
+      write(`for this tree: ${COPILOT_LOGIN_COMMAND}`);
+      setExitCode(1);
+      return { account };
+    }
+    write(`copilot account: ${account.githubLogin}`);
+    write(`host: ${account.host}`);
+    write(`github token: ${account.token}${account.token === 'present' ? ` (${copilotTokenPath(stateDir)}; never printed)` : ''}`);
+    write(`pin file: ${copilotAccountPath(stateDir)}`);
+    if (account.token !== 'present') {
+      write(`sign in again as ${account.githubLogin}: ${COPILOT_LOGIN_COMMAND}`);
+      setExitCode(1);
+      return { account };
+    }
+    if (rest.includes('--offline')) return { account };
+    try {
+      const online = await showCopilotAccount({ stateDir, fetchImpl: fetchImpl || copilotFetchWithTimeout(COPILOT_SEAT_LOOKUP_TIMEOUT_MS), hosts });
+      account = online;
+      const note = {
+        none: ' (this account has no Copilot seat the gateway can use)',
+        unknown: ' (the Copilot token exchange failed; try again, or run doctor)',
+      }[online.seat] || '';
+      write(`seat: ${online.seat || 'unknown'}${note}`);
+      if (online.seat === 'none' || online.seat === 'unknown') setExitCode(1);
+    } catch (error) {
+      write(`seat: REFUSED (${copilotErrorCode(error)}): ${error.message}`);
+      setExitCode(1);
+    }
+    return { account };
+  }
+  if (action === 'logout') {
+    if (rest.length) return fail(`copilot-account logout takes no arguments.\n${copilotAccountUsage()}`);
+    const { tokenRemoved, pinRemoved } = logoutCopilotAccount({ stateDir });
+    const removed = [tokenRemoved && 'GitHub token', pinRemoved && 'account pin'].filter(Boolean);
+    write(removed.length
+      ? `Removed this tree's Copilot ${removed.join(' and ')}. Copilot models are unavailable here until \`${COPILOT_LOGIN_COMMAND}\`.`
+      : 'copilot account: nothing to remove; this tree had no Copilot token or pin.');
+    return { tokenRemoved, pinRemoved };
+  }
+  return fail(copilotAccountUsage());
+}
+
+// `copilot-models refresh`: re-fetch the pinned account's model list, then
+// the catalog.
+async function copilotModelsCommand({
+  argv = args,
+  stateDir = STATE,
+  fetchImpl,
+  hosts,
+  write = log,
+  fail = die,
+  refreshCatalog = refreshCatalogAfterCopilot,
+} = {}) {
+  if (argv.length !== 1 || argv[0] !== 'refresh') return fail(copilotModelsUsage());
+  const refreshed = await copilotModelsRefreshLines({ stateDir, fetchImpl, hosts, refreshCatalog });
+  if (!refreshed.ok) return fail(refreshed.lines.join('\n'));
+  for (const line of refreshed.lines) write(line);
+  return { refreshed: true };
+}
+
+// doctor's one Copilot line. Offline checks first (pin, token, cache owner);
+// only a tree with a pin and a saved token is looked up online, for the seat,
+// and that lookup exchanges the saved token: it never starts a device flow.
+async function copilotDoctorLine({ stateDir = STATE, fetchImpl, hosts } = {}) {
+  let pin;
+  try {
+    pin = readCopilotPin({ stateDir });
+  } catch (error) {
+    return `copilot: not logged in (${error.message})`;
+  }
+  if (!pin) return 'copilot: not logged in';
+  const offline = await showCopilotAccount({ stateDir });
+  if (offline.token !== 'present') {
+    return `copilot: not logged in (pinned to ${pin.githubLogin}, but no usable GitHub token is saved; run \`${COPILOT_LOGIN_COMMAND}\`)`;
+  }
+  const { state, cacheLogin } = readCopilotCache({ stateDir });
+  if (state === 'pin_mismatch') {
+    return `copilot: pin mismatch (cache for ${cacheLogin || 'another account'}, pinned ${pin.githubLogin}); run \`${COPILOT_REFRESH_COMMAND}\``;
+  }
+  let seat = 'unknown';
+  try {
+    const online = await showCopilotAccount({ stateDir, fetchImpl: fetchImpl || copilotFetchWithTimeout(COPILOT_SEAT_LOOKUP_TIMEOUT_MS), hosts });
+    seat = online.seat || 'unknown';
+  } catch (error) {
+    if (error instanceof CopilotAuthError && error.code === 'identity_mismatch') return `copilot: pin mismatch (${error.message})`;
+    if (error instanceof CopilotAuthError && error.code === 'not_logged_in') return `copilot: not logged in (${error.message})`;
+    return `copilot: ${pin.githubLogin} (unknown), seat lookup failed (${copilotErrorCode(error)}): ${error.message}`;
+  }
+  const count = listCopilotModels({ stateDir }).length;
+  const hint = state === 'models-cache-empty' ? `; no model list cached, run \`${COPILOT_REFRESH_COMMAND}\`` : '';
+  return `copilot: ${pin.githubLogin} (${seat}), ${count} models${hint}`;
 }
 
 // What setup prints, and does instead of wiring, on a direct-mode tree whose
@@ -2419,6 +2696,8 @@ const commands = {
   env: () => envCommand(),
   doctor: (options) => doctor(options),
   'codex-account': (options) => codexAccountCommand(options),
+  'copilot-account': (options) => copilotAccountCommand(options),
+  'copilot-models': (options) => copilotModelsCommand(options),
   'wired-projects': (options) => wiredProjectsCommand(options),
   'remote-control': () => remoteControlCommand(),
   'serve-shim': () => runShim(),
@@ -2493,6 +2772,10 @@ module.exports = {
   getCodexReadiness,
   codexAccountCommand,
   codexAccountReportLines,
+  copilotAccountCommand,
+  copilotModelsCommand,
+  copilotDoctorLine,
+  refreshCatalogAfterCopilot,
   directSetupAccountLines,
   writeCatalog,
   catalogReadiness,
