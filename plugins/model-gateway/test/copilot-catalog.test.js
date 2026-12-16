@@ -15,13 +15,13 @@ delete process.env.CODEX_GATEWAY_CONTEXT_WINDOW;
 
 const { writeAccountPin } = require('../lib/account-pin.js');
 const {
-  CopilotCatalogError, chooseCopilotEndpoint, copilotModelsPath, listCopilotModels, readCopilotCache,
-  refreshCopilotModels, resolveCopilotModel,
+  CopilotCatalogError, chooseCopilotEndpoint, copilotModelsPath, describeHiddenCopilotModels, hiddenCopilotModels,
+  listCopilotModels, readCopilotCache, refreshCopilotModels, resolveCopilotModel,
 } = require('../lib/copilot-catalog.js');
 const { buildCatalog, copilotCatalogRoster, gatewayModel, modelCatalogDetails } = require('../lib/catalog.js');
 const { copilotBaseFromId, codexBaseFromId } = require('../lib/pins.js');
 const {
-  COPILOT_DEFAULT_WINDOW, MODEL_WINDOW_POLICY, gatewayAdvertisedWindow, gatewayClientModelId,
+  COPILOT_ADVERTISED_WINDOW_FLOOR, COPILOT_DEFAULT_WINDOW, MODEL_WINDOW_POLICY, gatewayAdvertisedWindow, gatewayClientModelId,
   registerCopilotCacheModels, resolveGatewayModelPolicy,
 } = require('../lib/runtime.js');
 
@@ -31,7 +31,8 @@ const PERSONAL = { githubLogin: 'home-octo', githubUserId: 2222 };
 
 // The /models fixture: Claude (advertises messages + chat), a Claude that
 // advertises chat only, gpt-5.x and gemini with no endpoint metadata, a gpt-4
-// chat model, an embeddings row and a policy-disabled row.
+// chat model at 128k (under the SQ-521 window floor, so cached and routable but
+// not listed), an embeddings row and a policy-disabled row.
 const MODELS_RESPONSE = {
   object: 'list',
   data: [
@@ -40,7 +41,7 @@ const MODELS_RESPONSE = {
       supported_endpoints: ['/v1/messages', '/chat/completions'],
       capabilities: {
         family: 'claude-sonnet-4.5', type: 'chat',
-        limits: { max_context_window_tokens: 144000, max_output_tokens: 16000, max_prompt_tokens: 128000, vision: { max_prompt_images: 5 } },
+        limits: { max_context_window_tokens: 200000, max_output_tokens: 16000, max_prompt_tokens: 128000, vision: { max_prompt_images: 5 } },
         supports: { tool_calls: true, parallel_tool_calls: true },
       },
       policy: { state: 'enabled', terms: 'Enable access to the latest Claude Sonnet model.' },
@@ -48,7 +49,7 @@ const MODELS_RESPONSE = {
     {
       id: 'claude-haiku-4.5', name: 'Claude Haiku 4.5', vendor: 'Anthropic',
       supported_endpoints: ['/chat/completions'],
-      capabilities: { type: 'chat', limits: { max_context_window_tokens: 128000, max_output_tokens: 8192 }, supports: { tool_calls: true } },
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 200000, max_output_tokens: 8192 }, supports: { tool_calls: true } },
     },
     {
       id: 'gpt-5.2', name: 'GPT-5.2', vendor: 'Azure OpenAI',
@@ -57,7 +58,7 @@ const MODELS_RESPONSE = {
     },
     {
       id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', vendor: 'Google',
-      capabilities: { type: 'chat', limits: { max_context_window_tokens: 128000, max_output_tokens: 64000 }, supports: { tool_calls: true } },
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 200000, max_output_tokens: 64000 }, supports: { tool_calls: true } },
     },
     {
       id: 'gpt-4.1', name: 'GPT-4.1', vendor: 'Azure OpenAI',
@@ -147,7 +148,7 @@ test('refresh fetches {apiBase}/models with the injected headers and caches mapp
   ]);
   assert.deepEqual(cache.models[0], {
     id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5', vendor: 'Anthropic',
-    endpoints: ['messages', 'chat'], contextWindow: 144000, maxOutput: 16000,
+    endpoints: ['messages', 'chat'], contextWindow: 200000, maxOutput: 16000,
     tools: true, vision: true, policyState: 'enabled',
   });
   const byId = Object.fromEntries(cache.models.map((model) => [model.id, model]));
@@ -165,13 +166,13 @@ test('without injected headers, refresh still sends the bearer and the vscode-ch
   const sent = Object.fromEntries(Object.entries(stub.calls[0].init.headers).map(([key, value]) => [key.toLowerCase(), value]));
   assert.equal(sent.authorization, `Bearer ${BEARER}`);
   assert.equal(sent['copilot-integration-id'], 'vscode-chat');
-  assert.equal(listCopilotModels({ stateDir }).length, 5);
+  assert.equal(listCopilotModels({ stateDir }).length, 4);
 });
 
 test('policy-disabled rows stay cached but never list or resolve', async (t) => {
   const { stateDir } = await refreshed(t);
   const listed = listCopilotModels({ stateDir }).map((model) => model.id);
-  assert.deepEqual(listed, ['claude-sonnet-4.5', 'claude-haiku-4.5', 'gpt-5.2', 'gemini-2.5-pro', 'gpt-4.1']);
+  assert.deepEqual(listed, ['claude-sonnet-4.5', 'claude-haiku-4.5', 'gpt-5.2', 'gemini-2.5-pro']);
   assert.equal(resolveCopilotModel('copilot-claude-opus-4.1', { stateDir }), null);
   assert.equal(resolveCopilotModel('copilot-text-embedding-3-small', { stateDir }), null);
   // The full cache still explains the refusal.
@@ -183,7 +184,7 @@ test('endpoint resolution: advertised endpoints first, then the family fallback'
   const { stateDir } = await refreshed(t);
   // Advertised messages + chat: the family's own endpoint wins among them.
   assert.deepEqual(resolveCopilotModel('copilot-claude-sonnet-4.5', { stateDir }), {
-    upstreamId: 'claude-sonnet-4.5', endpoint: 'messages', contextWindow: 144000, maxOutput: 16000, vision: true, tools: true,
+    upstreamId: 'claude-sonnet-4.5', endpoint: 'messages', contextWindow: 200000, maxOutput: 16000, vision: true, tools: true,
   });
   // Advertised chat only overrides the claude family's messages.
   assert.equal(resolveCopilotModel('copilot-claude-haiku-4.5', { stateDir }).endpoint, 'chat');
@@ -207,7 +208,7 @@ test('endpoint resolution: advertised endpoints first, then the family fallback'
 
 test('a cache fetched by another login lists nothing and resolves nothing', async (t) => {
   const { stateDir } = await refreshed(t);
-  assert.equal(listCopilotModels({ stateDir }).length, 5);
+  assert.equal(listCopilotModels({ stateDir }).length, 4);
   // The tree is re-pinned to a different account; the old cache stays on disk.
   pinTo(stateDir, PERSONAL);
   assert.deepEqual(listCopilotModels({ stateDir }), []);
@@ -233,7 +234,7 @@ test('no pin, or an unreadable pin, lists nothing', async (t) => {
 // lists exactly when the request path would accept the pin.
 test('a pin missing its numeric user id lists and resolves nothing, and the readiness says why', async (t) => {
   const { stateDir } = await refreshed(t);
-  assert.equal(listCopilotModels({ stateDir }).length, 5);
+  assert.equal(listCopilotModels({ stateDir }).length, 4);
   // The same login as the cache, but no githubUserId: copilot-auth refuses it.
   fs.writeFileSync(path.join(stateDir, 'copilot-account.json'), JSON.stringify({ provider: 'copilot', host: 'github.com', githubLogin: 'work-octo', pinnedAt: 'x' }));
   assert.deepEqual(listCopilotModels({ stateDir }), []);
@@ -274,7 +275,7 @@ test('a copilot-models.json that is a symlink to another tree\'s cache is refuse
   assert.ok(roster.readiness.message.includes(copilotModelsPath(treeA)), roster.readiness.message);
   assert.match(roster.readiness.message, /is a symlink, not this tree's own model cache/);
   // Tree B still lists its own cache.
-  assert.equal(listCopilotModels({ stateDir: treeB }).length, 5);
+  assert.equal(listCopilotModels({ stateDir: treeB }).length, 4);
   // A refresh in tree A replaces the link with its own file and leaves B's alone.
   const before = fs.readFileSync(copilotModelsPath(treeB), 'utf8');
   await refreshCopilotModels({ stateDir: treeA, session: session(), fetchImpl: stubFetch({ data: [MODELS_RESPONSE.data[2]] }).fetchImpl, headers });
@@ -323,8 +324,8 @@ test('runtime policy resolution recognizes copilot- and takes windows from the c
   const sonnet = resolveGatewayModelPolicy('copilot-claude-sonnet-4.5');
   assert.equal(sonnet.backend, 'copilot');
   assert.equal(sonnet.backendId, 'claude-sonnet-4.5');
-  assert.equal(sonnet.backendWindow, 144000);
-  assert.equal(sonnet.advertisedWindow, 144000);
+  assert.equal(sonnet.backendWindow, 200000);
+  assert.equal(sonnet.advertisedWindow, 200000);
   assert.equal(sonnet.maxOutput, 16000);
   assert.equal(sonnet.sentry, 'none');
   assert.equal(gatewayClientModelId('copilot-claude-sonnet-4.5'), 'copilot-claude-sonnet-4.5');
@@ -354,12 +355,12 @@ test('catalog emits copilot rows next to unchanged Codex and Grok rows', async (
   assert.equal(roster.readiness.ready, true);
   assert.match(roster.readiness.message, /work-octo/);
   assert.deepEqual(roster.ids, [
-    'copilot-claude-sonnet-4.5', 'copilot-claude-haiku-4.5', 'copilot-gpt-5.2', 'copilot-gemini-2.5-pro', 'copilot-gpt-4.1',
+    'copilot-claude-sonnet-4.5', 'copilot-claude-haiku-4.5', 'copilot-gpt-5.2', 'copilot-gemini-2.5-pro',
   ]);
 
   const copilotShimRows = roster.ids.map((id) => gatewayModel(id, 'copilot'));
   assert.deepEqual(copilotShimRows[0], {
-    id: 'copilot-claude-sonnet-4.5', display_name: 'Copilot · Claude Sonnet 4.5', type: 'model', max_input_tokens: 144000,
+    id: 'copilot-claude-sonnet-4.5', display_name: 'Copilot · Claude Sonnet 4.5', type: 'model', max_input_tokens: 200000,
   });
   assert.equal(copilotShimRows[2].id, 'copilot-gpt-5.2[1m]');
   // A copilot id is never served as another backend's row, nor vice versa.
@@ -383,7 +384,7 @@ test('catalog emits copilot rows next to unchanged Codex and Grok rows', async (
   const copilotRows = withCopilot.models.filter((row) => row.provider === 'copilot');
   assert.deepEqual(copilotRows[0], { slug: 'copilot-claude-sonnet-4-5', id: 'copilot-claude-sonnet-4.5', label: 'Copilot · Claude Sonnet 4.5', provider: 'copilot' });
   assert.deepEqual(copilotRows.map((row) => row.label), [
-    'Copilot · Claude Sonnet 4.5', 'Copilot · Claude Haiku 4.5', 'Copilot · GPT-5.2', 'Copilot · Gemini 2.5 Pro', 'Copilot · GPT-4.1',
+    'Copilot · Claude Sonnet 4.5', 'Copilot · Claude Haiku 4.5', 'Copilot · GPT-5.2', 'Copilot · Gemini 2.5 Pro',
   ]);
   assert.equal(copilotRows[2].id, 'copilot-gpt-5.2[1m]');
   assert.equal(withCopilot.providers.copilot.ready, true);
@@ -391,4 +392,134 @@ test('catalog emits copilot rows next to unchanged Codex and Grok rows', async (
   // Codex/Grok ids still classify exactly as before.
   assert.equal(modelCatalogDetails('claude-gpt-6-astra[1m]').provider, 'codex');
   assert.equal(modelCatalogDetails('claude-grok-4.5[1m]').provider, 'grok');
+});
+
+// SQ-521: Claude Code gives an id without `[1m]` a 200000-token client window
+// and compacts about 33k below it, with no per-model override. A seat row whose
+// backend window is smaller would overflow upstream before Claude Code
+// compacted, so it is cached (with a reason) and routable when typed, but never
+// advertised. The 400k row, and every Codex and Grok row, is unchanged.
+const SMALL_WINDOW_SEAT = {
+  object: 'list',
+  data: [
+    {
+      id: 'gpt-3.5-turbo', name: 'GPT 3.5 Turbo', vendor: 'Azure OpenAI',
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 16384, max_output_tokens: 4096 }, supports: { tool_calls: true } },
+    },
+    {
+      id: 'gpt-4o', name: 'GPT-4o', vendor: 'Azure OpenAI',
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 128000, max_output_tokens: 4096 }, supports: { tool_calls: true, vision: true } },
+    },
+    {
+      id: 'gpt-5.4', name: 'GPT-5.4', vendor: 'OpenAI', supported_endpoints: ['/responses'],
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 400000, max_output_tokens: 128000 }, supports: { tool_calls: true, vision: true } },
+    },
+    {
+      id: 'claude-sonnet-5', name: 'Claude Sonnet 5', vendor: 'Anthropic', supported_endpoints: ['/v1/messages'],
+      capabilities: { type: 'chat', limits: { max_context_window_tokens: 200000, max_output_tokens: 32000 }, supports: { tool_calls: true } },
+    },
+    {
+      id: 'mystery-model', name: 'Mystery', vendor: 'Unknown',
+      capabilities: { type: 'chat', limits: {}, supports: { tool_calls: true } },
+    },
+  ],
+};
+
+async function smallWindowSeat(t, data = SMALL_WINDOW_SEAT) {
+  const stateDir = tree(t);
+  await refreshCopilotModels({ stateDir, session: session(), fetchImpl: stubFetch(data).fetchImpl, headers });
+  return stateDir;
+}
+
+test('SQ-521: seat rows under the 200k client window are cached with a reason but not advertised; the 400k row is unchanged', async (t) => {
+  const stateDir = await smallWindowSeat(t);
+  assert.equal(COPILOT_ADVERTISED_WINDOW_FLOOR, 200000);
+
+  // Every row stays in the cache file.
+  const onDisk = JSON.parse(fs.readFileSync(copilotModelsPath(stateDir), 'utf8'));
+  assert.deepEqual(onDisk.models.map((model) => model.id), ['gpt-3.5-turbo', 'gpt-4o', 'gpt-5.4', 'claude-sonnet-5', 'mystery-model']);
+  // ...and the cache read gives the reason each one is not listed.
+  const reasons = Object.fromEntries(readCopilotCache({ stateDir }).cache.models.map((model) => [model.id, model.hiddenReason]));
+  assert.deepEqual(reasons, {
+    'gpt-3.5-turbo': 'window_below_floor',
+    'gpt-4o': 'window_below_floor',
+    'gpt-5.4': null,
+    'claude-sonnet-5': null,
+    'mystery-model': 'window_unknown',
+  });
+
+  // Not advertised: the listing, the roster ids, and the shim's /v1/models rows.
+  assert.deepEqual(listCopilotModels({ stateDir }).map((model) => model.id), ['gpt-5.4', 'claude-sonnet-5']);
+  assert.deepEqual(hiddenCopilotModels({ stateDir }).map((model) => [model.id, model.hiddenReason]), [
+    ['gpt-3.5-turbo', 'window_below_floor'], ['gpt-4o', 'window_below_floor'], ['mystery-model', 'window_unknown'],
+  ]);
+  const roster = copilotCatalogRoster({ stateDir });
+  assert.deepEqual(roster.ids, ['copilot-gpt-5.4', 'copilot-claude-sonnet-5']);
+  assert.deepEqual(roster.hidden.map((model) => model.id), ['gpt-3.5-turbo', 'gpt-4o', 'mystery-model']);
+  assert.equal(roster.readiness.ready, true);
+  assert.ok(roster.readiness.message.includes(
+    'Not listed: 3 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000), mystery-model (window unknown).',
+  ), roster.readiness.message);
+
+  // The 400k row is exactly what it was before SQ-521: the [1m] alias and its own window.
+  const shimRows = roster.ids.map((id) => gatewayModel(id, 'copilot'));
+  assert.deepEqual(shimRows, [
+    { id: 'copilot-gpt-5.4[1m]', display_name: 'Copilot · GPT-5.4', type: 'model', max_input_tokens: 400000 },
+    { id: 'copilot-claude-sonnet-5', display_name: 'Copilot · Claude Sonnet 5', type: 'model', max_input_tokens: 200000 },
+  ]);
+  assert.equal(gatewayClientModelId('copilot-gpt-5.4'), 'copilot-gpt-5.4[1m]');
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.4[1m]').backendWindow, 400000);
+
+  // A hidden id typed by hand still routes, on its own window, never the default.
+  assert.deepEqual(resolveCopilotModel('copilot-gpt-3.5-turbo', { stateDir }), {
+    upstreamId: 'gpt-3.5-turbo', endpoint: 'chat', contextWindow: 16384, maxOutput: 4096, vision: false, tools: true,
+  });
+  assert.equal(resolveCopilotModel('copilot-gpt-4o', { stateDir }).contextWindow, 128000);
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-3.5-turbo').backendWindow, 16384);
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-4o').backendWindow, 128000);
+
+  assert.equal(describeHiddenCopilotModels([]), '');
+});
+
+test('SQ-521: Codex and Grok catalog rows are byte-identical with or without a small-window Copilot seat', async (t) => {
+  // Codex and Grok rows first, with no Copilot rows registered at all.
+  registerCopilotCacheModels([]);
+  const existingIds = [
+    gatewayModel('gpt-6-astra').id, gatewayModel('gpt-6-astra-fast').id, gatewayModel('gpt-5.6-luna').id,
+    gatewayModel('grok-4.5', 'grok').id,
+  ];
+  const existingShimRows = JSON.stringify([gatewayModel('gpt-6-astra'), gatewayModel('gpt-5.6-luna'), gatewayModel('grok-4.5', 'grok')]);
+  const readiness = { codex: { ready: true, state: 'ready', message: 'codex ok' }, grok: { ready: true, state: 'ready', message: 'grok ok' } };
+  const without = buildCatalog(existingIds, readiness, { reportProviders: ['codex'] });
+  // Then the small-window seat is fetched and listed.
+  const stateDir = await smallWindowSeat(t);
+  const roster = copilotCatalogRoster({ stateDir });
+  const copilotIds = roster.ids.map((id) => gatewayModel(id, 'copilot').id);
+  const withCopilot = buildCatalog([...existingIds, ...copilotIds], { ...readiness, copilot: roster.readiness }, { reportProviders: ['codex'] });
+
+  assert.equal(
+    JSON.stringify(withCopilot.models.filter((row) => row.provider !== 'copilot')),
+    JSON.stringify(without.models),
+  );
+  assert.equal(JSON.stringify(withCopilot.providers.codex), JSON.stringify(without.providers.codex));
+  assert.equal(JSON.stringify(withCopilot.providers.grok), JSON.stringify(without.providers.grok));
+  assert.equal(
+    JSON.stringify([gatewayModel('gpt-6-astra'), gatewayModel('gpt-5.6-luna'), gatewayModel('grok-4.5', 'grok')]),
+    existingShimRows,
+  );
+  assert.deepEqual(withCopilot.models.filter((row) => row.provider === 'copilot').map((row) => row.id), ['copilot-gpt-5.4[1m]', 'copilot-claude-sonnet-5']);
+});
+
+test('SQ-521: a seat whose every usable row is under the floor lists nothing and says why, without a refresh hint', async (t) => {
+  const stateDir = await smallWindowSeat(t, { data: SMALL_WINDOW_SEAT.data.slice(0, 2) });
+  assert.deepEqual(listCopilotModels({ stateDir }), []);
+  const roster = copilotCatalogRoster({ stateDir });
+  assert.deepEqual(roster.ids, []);
+  assert.equal(roster.readiness.ready, false);
+  assert.equal(roster.readiness.state, 'models-cache-empty');
+  assert.equal(roster.readiness.reason, 'models_below_window_floor');
+  assert.equal(
+    roster.readiness.message,
+    'The pinned Copilot account (work-octo) lists no models: 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000). Claude Code would overflow them before it auto-compacts.',
+  );
 });
