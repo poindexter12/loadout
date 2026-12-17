@@ -4331,18 +4331,65 @@ function listExternalLinks(slug?: any, options: any = {}) {
   return rows.map((row?: any) => Object.assign({}, row, { number: Number(row.number) }));
 }
 
-function parseGitHubIssue(slug?: any, input?: any) {
+const GITHUB_REMOTE_HOSTS = new Set(['github.com', 'www.github.com', 'ssh.github.com']);
+
+/** Splits a git remote into host and repository path: URL form (https://, ssh://, git://) or scp form (user@host:path). */
+function parseGitRemote(remote?: any): { host: string; path: string; ssh: boolean } | null {
+  const value = String(remote || '').trim();
+  let match = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^/:]+)(?::\d*)?\/(.+)$/i.exec(value);
+  if (match) return { host: match[2]!.toLowerCase(), path: match[3]!, ssh: /ssh/i.test(match[1]!) };
+  match = /^(?:[^@/:]+@)?([^/:\s]+):(?!\/\/)(.+)$/.exec(value);
+  if (match) return { host: match[1]!.toLowerCase(), path: match[2]!, ssh: true };
+  return null;
+}
+
+/** `ssh -G` prints the effective config for a host without connecting, so it resolves a Host alias offline. */
+function resolveSshHostname(host: string): string {
+  const out = String(execFileSync('ssh', ['-G', host], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5_000, killSignal: 'SIGKILL' }));
+  const line = /^hostname\s+(\S+)\s*$/im.exec(out);
+  return line ? line[1]!.toLowerCase() : '';
+}
+
+// SQ-530: `#N` used to accept only a remote whose text contains github.com, so an SSH host alias
+// (git@personal-github:owner/repo.git, a Host entry in ~/.ssh/config pointing at github.com) was
+// refused as "not a GitHub remote". An SSH remote's host is now resolved through the ssh config.
+function githubRepoFromRemote(remote?: any, options: any = {}): { repo: string | null; host: string; resolvedHost: string } {
+  const parsed = parseGitRemote(remote);
+  if (!parsed) return { repo: null, host: '', resolvedHost: '' };
+  let resolvedHost = parsed.host;
+  if (!GITHUB_REMOTE_HOSTS.has(resolvedHost) && parsed.ssh && !parsed.host.startsWith('-')) {
+    const resolve = typeof options.resolveSshHost === 'function' ? options.resolveSshHost : resolveSshHostname;
+    try { resolvedHost = String(resolve(parsed.host) || '').trim().toLowerCase() || parsed.host; } catch (_) { resolvedHost = parsed.host; }
+  }
+  if (!GITHUB_REMOTE_HOSTS.has(resolvedHost)) return { repo: null, host: parsed.host, resolvedHost };
+  const repoPath = parsed.path.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '');
+  const repo = /^[^/\s]+\/[^/\s]+$/.test(repoPath) ? repoPath.toLowerCase() : null;
+  return { repo, host: parsed.host, resolvedHost };
+}
+
+function originGitHubRepo(slug?: any, options: any = {}): string {
+  const where = readMeta(slug)?.path;
+  if (!where) throw new Error(`issue: #N resolves against the project's origin remote, but board ${slug} records no project path. Pass the issue URL or owner/repo#N instead.`);
+  let origin = '';
+  try {
+    origin = String(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: where, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })).trim();
+  } catch (error: any) {
+    const detail = String(error?.stderr || error?.message || error || '').replace(/\s+/g, ' ').trim();
+    throw new Error(`issue: #N could not read the origin remote in ${where}${detail ? ` (${detail})` : ''}. Pass the issue URL or owner/repo#N instead.`);
+  }
+  const { repo, host, resolvedHost } = githubRepoFromRemote(origin, options);
+  if (repo) return repo;
+  const hostNote = host && resolvedHost && resolvedHost !== host ? `; ssh host ${host} resolves to ${resolvedHost}` : '';
+  throw new Error(`issue: #N needs an origin remote on github.com with an owner/repo path, but origin in ${where} is ${origin || '(empty)'}${hostNote}. Pass the issue URL or owner/repo#N instead.`);
+}
+
+function parseGitHubIssue(slug?: any, input?: any, options: any = {}) {
   const value = String(input || '').trim();
   let repo = ''; let number = 0;
   let match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)\/?$/i.exec(value) || /^([^/\s]+\/[^/#\s]+)#(\d+)$/i.exec(value);
   if (match) { repo = match[1]!.toLowerCase(); number = Number(match[2]!); }
   else if (/^#\d+$/.test(value)) {
-    const meta = readMeta(slug);
-    let origin = '';
-    try { origin = String(execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: meta?.path, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })).trim(); } catch (_) { throw new Error('issue: #N requires an origin GitHub remote.'); }
-    const remote = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i.exec(origin);
-    if (!remote) throw new Error('issue: #N requires an origin GitHub remote.');
-    repo = remote[1]!.replace(/\.git$/i, '').toLowerCase(); number = Number(value.slice(1));
+    repo = originGitHubRepo(slug, options); number = Number(value.slice(1));
   } else throw new Error('issue: expected a GitHub issue URL, owner/repo#N, or #N.');
   if (!Number.isInteger(number) || number < 1) throw new Error('issue: expected a positive issue number.');
   return { provider: 'github', repo, number, url: `https://github.com/${repo}/issues/${number}` };
@@ -4561,6 +4608,7 @@ module.exports = {
   removeExternalLink,
   listExternalLinks,
   parseGitHubIssue,
+  githubRepoFromRemote,
   createTicketFromIssue,
   createTicket,
   updateTicket,

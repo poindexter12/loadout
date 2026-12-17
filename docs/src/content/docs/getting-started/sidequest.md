@@ -208,7 +208,7 @@ Link a GitHub issue to its execution ticket when that issue should follow the de
 sidequest issue link SQ-123 https://github.com/owner/repo/issues/42
 ```
 
-Use `sidequest issue list SQ-123` to see the links and `sidequest issue unlink SQ-123 <url|#N>` to remove one. A link is explicit: Sidequest never treats a ticket title, a comment, or a `TRACKS` convention as permission to change an issue.
+Use `sidequest issue list SQ-123` to see the links and `sidequest issue unlink SQ-123 <url|#N>` to remove one. The `#N` shorthand takes owner/repo from the project's `origin` remote, which must point at github.com over HTTPS or SSH; an SSH host alias such as `git@personal-github:owner/repo.git` counts when your ssh config resolves it to github.com. A link is explicit: Sidequest never treats a ticket title, a comment, or a `TRACKS` convention as permission to change an issue.
 
 When the work starts from an issue, import it instead of filing and linking separately:
 
