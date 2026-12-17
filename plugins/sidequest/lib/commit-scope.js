@@ -50,6 +50,7 @@ __export(commit_scope_exports, {
   scopedWorkPending: () => scopedWorkPending,
   submissionCommitReachedIntegrationBranch: () => submissionCommitReachedIntegrationBranch,
   submissionRange: () => submissionRange,
+  submissionRefSuccession: () => submissionRefSuccession,
   ticketCommitRef: () => ticketCommitRef,
   ticketCommitScope: () => ticketCommitScope,
   ticketReleaseFragment: () => ticketReleaseFragment,
@@ -547,10 +548,41 @@ function repinSubmissionRef(cwd, gitRef, commit, approve) {
   const refValue = gitResult(cwd, ["rev-parse", "--verify", "--quiet", ref]);
   const refTip = resolvedCommit(cwd, ref);
   if (!refValue.ok || !refTip.ok || refTip.value === tip.value) return { ok: true, moved: false };
-  if (!approve(tip.value)) return { ok: true, moved: false };
-  const updated = gitResult(cwd, ["update-ref", "-m", `sidequest: repin ${ref} to waived candidate`, ref, tip.value, refValue.value]);
-  if (!updated.ok) return { ok: false, reason: "git_error", message: updated.message, gitRef: ref, from: refTip.value, to: tip.value };
-  return { ok: true, moved: true, gitRef: ref, from: refTip.value, to: tip.value };
+  const approval = approve(tip.value, refTip.value);
+  if (!approval) return { ok: true, moved: false };
+  const basis = isRecord(approval) && typeof approval.basis === "string" && approval.basis ? approval.basis : null;
+  const labelled = basis ? { approval } : {};
+  const label = !basis || basis === "waiver" ? "waived candidate" : `${basis} verified candidate`;
+  const updated = gitResult(cwd, ["update-ref", "-m", `sidequest: repin ${ref} to ${label}`, ref, tip.value, refValue.value]);
+  if (!updated.ok) return { ok: false, reason: "git_error", message: updated.message, gitRef: ref, from: refTip.value, to: tip.value, ...labelled };
+  return { ok: true, moved: true, gitRef: ref, from: refTip.value, to: tip.value, ...labelled };
+}
+function submissionRefSuccession(cwd, refTip, candidate, upstream) {
+  const pinned = resolvedCommit(cwd, refTip);
+  const tip = resolvedCommit(cwd, candidate);
+  if (!pinned.ok || !tip.ok || pinned.value === tip.value) return null;
+  if (isAncestor(cwd, pinned.value, tip.value)) return { relation: "descendant" };
+  const upstreamName = String(upstream || "").trim();
+  if (!upstreamName) return null;
+  const line = resolvedCommit(cwd, upstreamName);
+  if (!line.ok) return null;
+  const oldBase = gitResult(cwd, ["merge-base", line.value, pinned.value]);
+  const newBase = gitResult(cwd, ["merge-base", line.value, tip.value]);
+  if (!oldBase.ok || !newBase.ok || !oldBase.value || !newBase.value) return null;
+  if (oldBase.value === pinned.value || newBase.value === tip.value) return null;
+  if (!isAncestor(cwd, oldBase.value, newBase.value)) return null;
+  const replayed = gitResult(cwd, ["merge-tree", "--write-tree", `--merge-base=${oldBase.value}`, newBase.value, pinned.value]);
+  const trees = gitResult(cwd, ["log", "--first-parent", "--format=%T", `${newBase.value}..${tip.value}`]);
+  if (replayed.ok && trees.ok) {
+    const replayedTree = replayed.value.split(/\r?\n/)[0]?.trim();
+    return replayedTree && trees.value.split(/\r?\n/).map((line2) => line2.trim()).includes(replayedTree) ? { relation: "rebased" } : null;
+  }
+  const pinnedPatch = patchIds(cwd, ["diff", "--no-ext-diff", "--binary", oldBase.value, pinned.value]);
+  const candidatePatch = patchIds(cwd, ["diff", "--no-ext-diff", "--binary", newBase.value, tip.value]);
+  if (!pinnedPatch.ok || !candidatePatch.ok) return null;
+  const pinnedId = pinnedPatch.value.split(/\s+/)[0];
+  const candidateId = candidatePatch.value.split(/\s+/)[0];
+  return pinnedId && pinnedId === candidateId ? { relation: "rebased" } : null;
 }
 function submissionRange(cwd, options) {
   const opts = isRecord(options) ? options : {};
@@ -822,6 +854,7 @@ function commitScoped(cwd, message, files, options) {
   scopedWorkPending,
   submissionCommitReachedIntegrationBranch,
   submissionRange,
+  submissionRefSuccession,
   ticketCommitRef,
   ticketCommitScope,
   ticketReleaseFragment,

@@ -61,7 +61,7 @@ const {
 const { sourceRevisionBaseline } = require('./source-revision-capability');
 const backupRefs = require('./backup-refs');
 const { prDeliveryGuidance } = require('./refusal-guidance');
-const { waivedSubmissionCandidate } = require('./store/submissions.js');
+const { waivedSubmissionCandidate, verifiedSubmissionCandidate } = require('./store/submissions.js');
 
 // Backups under refs/sidequest-backup/<REF>/ exist only to protect live work,
 // so every board closure prunes those of any done ticket (SQ-178). Board-wide,
@@ -372,7 +372,10 @@ function submissionRangeRemedy(ticket: any, range: any, gitRef: string): string 
     // SQ-456: executors are guarded from writing refs/sidequest, so this remedy must not
     // send them there. The board repins the ticket ref itself when an orchestrator capture
     // waiver binds exactly the submitted candidate; anything else is a wrong candidate.
-    tip_mismatch: `${gitRef} points to ${String(range.refTip || 'a different commit')}, not the submitted commit${range.tip ? ` ${range.tip}` : ''}, and no orchestrator capture waiver binds the submitted commit. Do not hand-edit refs/sidequest. Resubmit the commit ${gitRef} already names if that is the verified candidate. If the candidate really changed, run the pinned verify-capture wrapper on it and resubmit; if that capture keeps failing only from host load, keep the claim and ask the orchestrator to post a capture waiver for this candidate, and the board repins ${gitRef} when you resubmit.`,
+    // SQ-520: submit also repins on its own when the candidate has a passed capture and descends
+    // from, or is a content-identical rebase of, the pinned commit, so this remedy names that
+    // route first and keeps the waiver for the load-only case.
+    tip_mismatch: `${gitRef} points to ${String(range.refTip || 'a different commit')}, not the submitted commit${range.tip ? ` ${range.tip}` : ''}, and the board could not repin it. Do not hand-edit refs/sidequest. Submit repins ${gitRef} itself when the submitted commit has a passed capture of the pinned verifier for this dispatch attempt and either descends from ${String(range.refTip || 'the pinned commit')} (commits made after the pin) or carries exactly its changes rebased onto a newer base, with or without commits on top (the continuation sync's rebase). So: if this is your final candidate, run the pinned verify-capture wrapper on it and resubmit it; if ${gitRef} already names the verified candidate, resubmit that commit instead. A rewrite that changed content (conflict resolution, a squash with new edits) is neither: undo only its last commit with \`git reset --soft HEAD~1\` and recommit through the board \`commit\` tool, which pins ${gitRef} to the new commit, then capture and resubmit that commit. If the capture keeps failing only from host load, keep the claim and ask the orchestrator to post a capture waiver for this candidate, and the board repins ${gitRef} when you resubmit.`,
     missing_recorded_upstream: `fetch the recorded upstream commit, then resubmit the preserved commit without changing its base.`,
     expected_upstream_diverged: `preserve the submission for orchestrator reconciliation; do not replace it by syncing to a branch tip.`,
     unrelated_history: `rebuild only this ticket's work from ${pinnedBase}, update ${gitRef}, and resubmit.`,
@@ -426,18 +429,35 @@ function submissionRoot(meta: any, worktree: any, commit: string, gitRef: string
 }
 
 // SQ-456: before range validation, move the ticket's own ref to the submitted candidate
-// when an orchestrator capture waiver binds exactly that candidate. Without `by` (the
-// submitter, who must hold the claim), for any other ref, or without a matching waiver,
-// nothing moves and submissionRange refuses tip_mismatch exactly as before.
-function repinWaivedSubmissionRef(ticket: any, root: string, commit: string, gitRef: string, by: unknown) {
+// when an orchestrator capture waiver binds exactly that candidate. SQ-520: also when the
+// candidate has a passed capture of the pinned command for the live dispatch attempt and
+// succeeds the pinned commit in Git, either as a descendant (commits made past the pin) or as
+// a content-identical rebase onto a newer base (a continuation's briefing sync). Without `by`
+// (the submitter, who must hold the claim), for any other ref, or without one of those, nothing
+// moves and submissionRange refuses tip_mismatch exactly as before.
+function repinSubmissionRef(ticket: any, root: string, commit: string, gitRef: string, by: unknown, upstream?: unknown) {
   if (!by || !ticket?.ref || gitRef !== `refs/sidequest/${ticket.ref}`) return null;
-  const repinned = commitScope.repinSubmissionRef(root, gitRef, commit, (tip: string) => waivedSubmissionCandidate(ticket, by, tip));
+  const repinned = commitScope.repinSubmissionRef(root, gitRef, commit, (tip: string, refTip: string) => {
+    if (waivedSubmissionCandidate(ticket, by, tip)) return { basis: 'waiver' };
+    const verified = verifiedSubmissionCandidate(ticket, by, tip);
+    if (!verified) return null;
+    const succession = commitScope.submissionRefSuccession(root, refTip, tip, upstream);
+    return succession ? { basis: succession.relation, capture: verified.capture } : null;
+  });
   return repinned.moved || !repinned.ok ? repinned : null;
+}
+
+function repinBasisText(repin: any): string {
+  const basis = String(repin?.approval?.basis || 'waiver');
+  if (basis === 'waiver') return 'an orchestrator capture waiver';
+  const capture = repin?.approval?.capture ? ` (capture ${repin.approval.capture})` : '';
+  return basis === 'descendant'
+    ? `a passed capture${capture} on a descendant of the pinned commit`
+    : `a passed capture${capture} on a content-identical rebase of the pinned commit`;
 }
 
 function collectGitSubmissionFacts(options: any) {
   const { slug, ticket, root, commit, gitRef, base } = options;
-  const repin = repinWaivedSubmissionRef(ticket, root, commit, gitRef, options.by);
   const dispatchTarget = ticket.dispatch && ticket.dispatch.integrationTarget;
   let target: any = null;
   let targetFailure: any = null;
@@ -449,6 +469,8 @@ function collectGitSubmissionFacts(options: any) {
       : String(dispatchTarget || 'the configured integration target');
     targetFailure = { code: 'integration_target_unavailable', message: `submit: refused ${ticket.ref}; ${boundedSubmissionText((error && error.message) || String(error))}. Remedy: Fetch or recreate ${targetName}, then resubmit the preserved candidate.`, retryable: true };
   }
+  // The rebase test measures both commits from the integration line, so the target resolves first.
+  const repin = repinSubmissionRef(ticket, root, commit, gitRef, options.by, target?.upstream);
   const dispatchBase = String(ticket.dispatch?.baseCommit || '').trim() || null;
   // SQ-287. A ticket that names its base (SQ-286: an open pull request's branch, say) was forked
   // from that commit, and the dispatch recorded what the name resolved to. Without this the
@@ -497,7 +519,7 @@ function collectGitSubmissionFacts(options: any) {
   const excludedScopePaths: Array<{ path: string; owners: string[] }> = [];
   if (!range?.ok) {
     const repinFailure = repin && !repin.ok
-      ? ` The board found an orchestrator capture waiver for ${repin.to} but could not repin ${gitRef} from ${repin.from}: ${boundedSubmissionText(String(repin.message || repin.reason))}. Keep the claim and resubmit; if it repeats, comment this refusal for the orchestrator.`
+      ? ` The board found ${repinBasisText(repin)} for ${repin.to} but could not repin ${gitRef} from ${repin.from}: ${boundedSubmissionText(String(repin.message || repin.reason))}. Keep the claim and resubmit; if it repeats, comment this refusal for the orchestrator.`
       : '';
     surfaces.diagnostic = { code: range?.reason || 'integration_target_unavailable', message: `${range ? submissionRangeFailureMessage(ticket, range, gitRef) : targetFailure.message}${repinFailure}`, retryable: true };
   } else {
@@ -1089,7 +1111,7 @@ const tools: ToolDefinition[] = [
         },
         base: { type: 'string', description: 'Optional prior submitted or integrated commit to exclude from this submission range. Set it equal to commit for a verified no-op submission.' },
         verify: { type: 'string' },
-        gitRef: { type: 'string', description: 'Usually omit: it defaults to refs/sidequest/<ref>, which the board commit tool pins to every commit it makes. The board resolves the stored ref later in its own checkout, so a worktree-relative name (HEAD, @, ORIG_HEAD and other *_HEAD, refs/worktree/*, refs/bisect/*, or any name outside refs/ except a full commit hash) is never stored: submit stores refs/sidequest/<ref> instead, creating it at commit when it is missing. An existing refs/sidequest/<ref> naming another commit is not moved and refuses tip_mismatch.' },
+        gitRef: { type: 'string', description: 'Usually omit: it defaults to refs/sidequest/<ref>, which the board commit tool pins to every commit it makes. The board resolves the stored ref later in its own checkout, so a worktree-relative name (HEAD, @, ORIG_HEAD and other *_HEAD, refs/worktree/*, refs/bisect/*, or any name outside refs/ except a full commit hash) is never stored: submit stores refs/sidequest/<ref> instead, creating it at commit when it is missing. An existing refs/sidequest/<ref> naming another commit is moved to the submitted commit only when that commit has a passed capture of the pinned verifier for this dispatch attempt and descends from the pinned commit or is a content-identical rebase of it, or when an orchestrator capture waiver binds it; otherwise submit refuses tip_mismatch.' },
         worktree: { type: 'string', description: 'Absolute path to this executor’s git worktree root. Required for isolated worktrees.' },
         body: { type: 'string', description: 'Final report: paths, verification, and skips.' },
         session: { type: 'string' },
@@ -1190,7 +1212,9 @@ const tools: ToolDefinition[] = [
       });
       if (res.ok) closeDispatchExecutor(ticket);
       const repinned = collected.repin?.moved
-        ? `The board repinned ${gitRef} from ${collected.repin.from} to the waived candidate ${collected.repin.to}.`
+        ? (String(collected.repin.approval?.basis || 'waiver') === 'waiver'
+          ? `The board repinned ${gitRef} from ${collected.repin.from} to the waived candidate ${collected.repin.to}.`
+          : `The board repinned ${gitRef} from ${collected.repin.from} to the verified candidate ${collected.repin.to} on ${repinBasisText(collected.repin)}.`)
         : '';
       const normalized = normalizedGitRef && res?.ok
         ? `gitRef ${requestedGitRef} names a commit only inside this worktree, so the board stored ${gitRef} instead${normalizedGitRef.pinned ? `, pinned to ${commit}` : ''}. Omit gitRef next time; submit defaults to ${gitRef}.`
