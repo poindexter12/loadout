@@ -1112,6 +1112,9 @@ async function forwardCodex(req, res, options = {}) {
   let clientClosed = false;
   let currentUpstream = null;
 
+  // Every outcome calls finishTelemetry once. Where the gateway ends the
+  // response itself it calls it before res.end(), so the request worker's
+  // route-log entry (SQ-514) is written before the client sees the end.
   const finishTelemetry = (status, label) => {
     if (telemetryDone) return;
     telemetryDone = true;
@@ -1121,8 +1124,9 @@ async function forwardCodex(req, res, options = {}) {
     if (clientClosed) return finishTelemetry(499, 'client_closed');
     const buffer = Buffer.from(body);
     res.writeHead(status, { 'content-type': 'application/json', 'content-length': buffer.length, ...headers });
+    finishTelemetry(status, label);
     res.end(buffer);
-    return finishTelemetry(status, label);
+    return undefined;
   };
   const writeError = (status, type, message, headers = {}) => (
     writeJson(status, JSON.stringify({ type: 'error', error: { type, message } }), headers, type)
@@ -1253,8 +1257,8 @@ async function forwardCodex(req, res, options = {}) {
           }
           translator.end();
           if (streamed) {
-            res.end();
             finishTelemetry(200, translator.failure ? translator.failure.type : undefined);
+            res.end();
             return done();
           }
           const { message, error } = assembler.result();

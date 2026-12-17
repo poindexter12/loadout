@@ -69,11 +69,11 @@ async function stub(t, respond) {
   return { port: server.address().port, url: `http://127.0.0.1:${server.address().port}`, calls };
 }
 
-async function upstreams(t) {
-  const codexBackend = await stub(t, (req, res) => {
+async function upstreams(t, codexRespond = null) {
+  const codexBackend = await stub(t, codexRespond || ((req, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(SSE);
-  });
+  }));
   // Where claude-code-proxy used to listen. It must never be contacted.
   const proxy = await stub(t, (req, res) => {
     if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'gpt-5.6-terra' }] }));
@@ -87,10 +87,13 @@ async function upstreams(t) {
   return { codexBackend, proxy, anthropic };
 }
 
-async function shim(t, { backend = null, login, pin, prepare } = {}) {
+async function shim(t, { backend = null, login, pin, prepare, routeLog = false, codexRespond = null } = {}) {
   // `backend` sets the retired CODEX_GATEWAY_CODEX_BACKEND switch; SQ-493 made the shim ignore it.
-  const stubs = await upstreams(t);
-  const environment = gatewayTestEnvironment(t, { CODEX_GATEWAY_REQUEST_LOG: '0' }, {
+  // `routeLog` keeps the request-route log on (support.js points it at
+  // <home>/request-routes.jsonl); every other test here turns it off.
+  const stubs = await upstreams(t, codexRespond);
+  const environment = gatewayTestEnvironment(t, routeLog ? {} : { CODEX_GATEWAY_REQUEST_LOG: '0' }, {
+    ...(routeLog ? { CODEX_GATEWAY_REQUEST_LOG: '1' } : {}),
     CODEX_GATEWAY_CODEX_BACKEND: backend,
     CODEX_GATEWAY_CODEX_ENDPOINT: `${stubs.codexBackend.url}/backend-api/codex/responses`,
     CODEX_GATEWAY_PROXY_PORT: String(stubs.proxy.port),
@@ -262,4 +265,110 @@ test('count_tokens for a Codex model is estimated locally and never forwarded', 
   const local = await request(unpinned.port, 'POST', '/v1/messages/count_tokens', body);
   assert.equal(local.status, 200, 'counting needs no login');
   assert.equal(unpinned.anthropic.calls.length, 0);
+});
+
+// SQ-514: the route log (request-routes.jsonl) is the after-the-fact audit of
+// which model and which account served a Codex request. Each direct-Codex
+// request writes one entry once its outcome is known: the usual route fields
+// plus status, latencyMs and the pinned account's email. Never the account id,
+// and never a token.
+function routeLogText(home) {
+  try {
+    return fs.readFileSync(path.join(home, 'request-routes.jsonl'), 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+function codexRouteEntries(home) {
+  return routeLogText(home).trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    .filter((entry) => entry.backend === 'codex');
+}
+
+function assertNoCredentialMaterial(home, login = PINNED) {
+  const text = routeLogText(home);
+  const auth = JSON.parse(fs.readFileSync(path.join(home, '.work', 'codex', 'auth.json'), 'utf8'));
+  for (const secret of [login.accountId, PINNED.accountId, auth.tokens.access_token, auth.tokens.id_token, auth.tokens.refresh_token]) {
+    assert.equal(text.includes(secret), false, `the route log carries no account id or token (${secret.slice(0, 12)}...): ${text}`);
+  }
+  assert.doesNotMatch(text, /Bearer|access_token|refresh_token|id_token|accountId|account_id|chatgpt-account-id/i);
+}
+
+test('SQ-514: a successful streamed direct-Codex call writes one route-log entry with model, backend, account email, status and latency', async (t) => {
+  const gateway = await shim(t, { routeLog: true });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages());
+
+  assert.equal(response.status, 200, response.body);
+  assert.match(response.body, /event: message_stop/);
+  assert.equal(gateway.codexBackend.calls.length, 1);
+  const entries = codexRouteEntries(gateway.home);
+  assert.equal(entries.length, 1, routeLogText(gateway.home));
+  const [entry] = entries;
+  assert.equal(entry.backend, 'codex');
+  assert.equal(entry.model, 'gpt-6.3-astra');
+  assert.equal(entry.path, '/v1/messages');
+  assert.equal(entry.sessionId, 'session-routing-1');
+  assert.equal(entry.accountEmail, PINNED.email, 'names the pinned account by email');
+  assert.equal(entry.status, 200);
+  assert.ok(Number.isInteger(entry.latencyMs) && entry.latencyMs >= 0, `latencyMs: ${entry.latencyMs}`);
+  assert.ok(!Number.isNaN(Date.parse(entry.at)), `at: ${entry.at}`);
+  assertNoCredentialMaterial(gateway.home);
+});
+
+test('SQ-514: a successful non-streamed direct-Codex call is route-logged the same way', async (t) => {
+  const gateway = await shim(t, { routeLog: true });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages({ stream: false }));
+
+  assert.equal(response.status, 200, response.body);
+  const entries = codexRouteEntries(gateway.home);
+  assert.equal(entries.length, 1, routeLogText(gateway.home));
+  assert.equal(entries[0].status, 200);
+  assert.equal(entries[0].accountEmail, PINNED.email);
+  assert.equal(entries[0].model, 'gpt-6.3-astra');
+  assert.ok(Number.isInteger(entries[0].latencyMs), routeLogText(gateway.home));
+  assertNoCredentialMaterial(gateway.home);
+});
+
+test('SQ-514: an upstream Codex failure is route-logged with its status and the account email', async (t) => {
+  const gateway = await shim(t, {
+    routeLog: true,
+    codexRespond: (req, res) => {
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '7' });
+      res.end(JSON.stringify({ error: { type: 'rate_limit_exceeded', code: 'rate_limit_exceeded', message: 'Rate limit reached' } }));
+    },
+  });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages());
+
+  assert.equal(response.status, 429, response.body);
+  const entries = codexRouteEntries(gateway.home);
+  assert.equal(entries.length, 1, routeLogText(gateway.home));
+  assert.equal(entries[0].status, 429);
+  assert.equal(entries[0].accountEmail, PINNED.email);
+  assert.ok(Number.isInteger(entries[0].latencyMs), routeLogText(gateway.home));
+  assertNoCredentialMaterial(gateway.home);
+});
+
+test('SQ-514: an unpinned refusal is route-logged with its 401 and no account', async (t) => {
+  const gateway = await shim(t, { routeLog: true, pin: null });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages());
+
+  assert.equal(response.status, 401, response.body);
+  const entries = codexRouteEntries(gateway.home);
+  assert.equal(entries.length, 1, routeLogText(gateway.home));
+  assert.equal(entries[0].status, 401);
+  assert.equal('accountEmail' in entries[0], false, 'no account served the request');
+  assert.equal(gateway.codexBackend.calls.length, 0);
+  assertNoCredentialMaterial(gateway.home);
+});
+
+test('SQ-514: an identity-mismatch refusal is route-logged without naming either account', async (t) => {
+  const gateway = await shim(t, { routeLog: true, login: OTHER, pin: PINNED });
+  const response = await request(gateway.port, 'POST', '/v1/messages', messages());
+
+  assert.equal(response.status, 401, response.body);
+  const entries = codexRouteEntries(gateway.home);
+  assert.equal(entries.length, 1, routeLogText(gateway.home));
+  assert.equal(entries[0].status, 401);
+  assert.equal(gateway.codexBackend.calls.length, 0);
+  assertNoCredentialMaterial(gateway.home, OTHER);
 });
