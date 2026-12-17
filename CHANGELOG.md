@@ -8,6 +8,15 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.30.0 (2026-12-17)
+
+### sidequest 5.17.4 → 5.17.5
+
+#### Fixes
+
+- sidequest audit: local-mode integrations report their release, and read-only tickets say they made no repository change (SQ-526)
+  The release audit warned `<ref>: delivery commit unavailable; release status cannot be determined.` for two kinds of done ticket where that was wrong. A ticket integrated in the old local mode recorded its landing only as `submission.integration.resultingHead` / `pinnedCommit` under a `verified` outcome, which the audit never read, so it could not find the release that shipped it. The audit now falls back to `resultingHead`, then `pinnedCommit`, when the integration outcome is `verified` or `delivered`, and then to the last of `submission.commits` when the submission was stamped `integratedAt`. A submission that was never integrated, or whose integration failed, was abandoned, superseded, or is still pending, still yields no delivery commit. A read-only ticket, or a done ticket with no submission at all, now gets the reason `no_repository_change` and the warning `<ref>: made no repository change, so no release closes its linked issue; close #N by hand if the work is finished.` instead of the "cannot be determined" wording.
+
 ## v4.29.0 (2026-12-17)
 
 ### model-gateway 0.57.0 → 0.57.1
