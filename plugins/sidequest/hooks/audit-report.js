@@ -47,6 +47,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var require_local = __commonJS({
   "src/lib/audit/local.ts"(exports2, module2) {
     "use strict";
+    var DELIVERED_OUTCOMES = /* @__PURE__ */ new Set(["verified", "delivered"]);
     function execute(git, args) {
       try {
         return git(args);
@@ -86,9 +87,27 @@ var require_local = __commonJS({
       }
       return null;
     }
-    function deliveryCommit(ticket) {
-      const values = [ticket.submission?.integration?.deliveryCommit, ticket.completion?.delivery?.commit];
+    function firstCommit(values) {
       return values.map((value) => String(value || "").trim()).find(Boolean) || null;
+    }
+    function deliveryCommit(ticket) {
+      const recorded = firstCommit([ticket.submission?.integration?.deliveryCommit, ticket.completion?.delivery?.commit]);
+      if (recorded) return recorded;
+      const submission = ticket.submission;
+      const integration = submission?.integration;
+      if (integration) {
+        if (!DELIVERED_OUTCOMES.has(String(integration.outcome || ""))) return null;
+        const landed = firstCommit([integration.resultingHead, integration.pinnedCommit]);
+        if (landed) return landed;
+      }
+      if (!submission?.integratedAt || !Array.isArray(submission.commits)) return null;
+      return firstCommit([...submission.commits].reverse());
+    }
+    function isReadOnly(ticket) {
+      return ticket.readonly === true || ticket.readonlyOverride === true || ticket.dispatch?.readonly === true;
+    }
+    function madeNoRepositoryChange(ticket) {
+      return isReadOnly(ticket) || !ticket.submission;
     }
     function findLandedFixes(tickets, git) {
       const candidates = tickets.filter((ticket) => !ticket.archived && (ticket.status === "todo" || ticket.status === "doing") && ticket.id && ticket.ref);
@@ -122,7 +141,10 @@ var require_local = __commonJS({
     function releasedIn(ticket, git) {
       if (ticket.status !== "done") return null;
       const commit = deliveryCommit(ticket);
-      if (!commit) return { version: null, tag: null, reason: "delivery_commit_unavailable" };
+      if (!commit) {
+        const reason = madeNoRepositoryChange(ticket) ? "no_repository_change" : "delivery_commit_unavailable";
+        return { version: null, tag: null, reason };
+      }
       const tags = execute(git, ["tag", "--contains", commit, "--list", "v*", "--sort=creatordate"]);
       if (tags === null) return { version: null, tag: null, reason: "git_evidence_unavailable" };
       const tag = tags.split(/\r?\n/).find(Boolean);
@@ -610,7 +632,10 @@ var require_report = __commonJS({
         const result = commit && releaseByCommit.has(commit) ? releaseByCommit.get(commit) : releasedIn(ticket, input.git);
         if (commit) releaseByCommit.set(commit, result);
         if (result && result.version && ticket.id) released.set(String(ticket.id), { version: `v${result.version}` });
-        else if (result?.reason === "delivery_commit_unavailable" && ticket.ref) warnings.push(`${ticket.ref}: delivery commit unavailable; release status cannot be determined.`);
+        else if (result?.reason === "no_repository_change" && ticket.ref) {
+          const issues = input.links.filter((link) => link.provider === "github" && link.ticketId === String(ticket.id)).map((link) => `#${link.number}`);
+          warnings.push(`${ticket.ref}: made no repository change, so no release closes its linked issue; close ${issues.join(", ") || "it"} by hand if the work is finished.`);
+        } else if (result?.reason === "delivery_commit_unavailable" && ticket.ref) warnings.push(`${ticket.ref}: delivery commit unavailable; release status cannot be determined.`);
         else if (result?.reason === "git_evidence_unavailable") {
           evidenceUnavailable = true;
           warnings.push(`${ticket.ref}: git evidence unavailable; release status cannot be determined: ${evidenceError(input.git, "git command failed")}.`);
