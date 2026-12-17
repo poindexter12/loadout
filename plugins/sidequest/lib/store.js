@@ -3760,7 +3760,53 @@ function listExternalLinks(slug, options = {}) {
   const rows = database().prepare(`SELECT e.ticket_id AS ticketId, t.ref AS ref, e.provider AS provider, e.repo AS repo, e.number AS number, e.url AS url, e.created_at AS createdAt FROM external_links e JOIN tickets t ON t.id = e.ticket_id WHERE t.project = ?${ticketId ? " AND e.ticket_id = ?" : ""} ORDER BY e.created_at, e.repo, e.number`).all(...ticketId ? [String(slug || ""), ticketId] : [String(slug || "")]);
   return rows.map((row) => Object.assign({}, row, { number: Number(row.number) }));
 }
-function parseGitHubIssue(slug, input) {
+const GITHUB_REMOTE_HOSTS = /* @__PURE__ */ new Set(["github.com", "www.github.com", "ssh.github.com"]);
+function parseGitRemote(remote) {
+  const value = String(remote || "").trim();
+  let match = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^/:]+)(?::\d*)?\/(.+)$/i.exec(value);
+  if (match) return { host: match[2].toLowerCase(), path: match[3], ssh: /ssh/i.test(match[1]) };
+  match = /^(?:[^@/:]+@)?([^/:\s]+):(?!\/\/)(.+)$/.exec(value);
+  if (match) return { host: match[1].toLowerCase(), path: match[2], ssh: true };
+  return null;
+}
+function resolveSshHostname(host) {
+  const out = String(execFileSync("ssh", ["-G", host], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true, timeout: 5e3, killSignal: "SIGKILL" }));
+  const line = /^hostname\s+(\S+)\s*$/im.exec(out);
+  return line ? line[1].toLowerCase() : "";
+}
+function githubRepoFromRemote(remote, options = {}) {
+  const parsed = parseGitRemote(remote);
+  if (!parsed) return { repo: null, host: "", resolvedHost: "" };
+  let resolvedHost = parsed.host;
+  if (!GITHUB_REMOTE_HOSTS.has(resolvedHost) && parsed.ssh && !parsed.host.startsWith("-")) {
+    const resolve = typeof options.resolveSshHost === "function" ? options.resolveSshHost : resolveSshHostname;
+    try {
+      resolvedHost = String(resolve(parsed.host) || "").trim().toLowerCase() || parsed.host;
+    } catch (_) {
+      resolvedHost = parsed.host;
+    }
+  }
+  if (!GITHUB_REMOTE_HOSTS.has(resolvedHost)) return { repo: null, host: parsed.host, resolvedHost };
+  const repoPath = parsed.path.replace(/^\/+/, "").replace(/\/+$/, "").replace(/\.git$/i, "");
+  const repo = /^[^/\s]+\/[^/\s]+$/.test(repoPath) ? repoPath.toLowerCase() : null;
+  return { repo, host: parsed.host, resolvedHost };
+}
+function originGitHubRepo(slug, options = {}) {
+  const where = readMeta(slug)?.path;
+  if (!where) throw new Error(`issue: #N resolves against the project's origin remote, but board ${slug} records no project path. Pass the issue URL or owner/repo#N instead.`);
+  let origin = "";
+  try {
+    origin = String(execFileSync("git", ["remote", "get-url", "origin"], { cwd: where, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true })).trim();
+  } catch (error) {
+    const detail = String(error?.stderr || error?.message || error || "").replace(/\s+/g, " ").trim();
+    throw new Error(`issue: #N could not read the origin remote in ${where}${detail ? ` (${detail})` : ""}. Pass the issue URL or owner/repo#N instead.`);
+  }
+  const { repo, host, resolvedHost } = githubRepoFromRemote(origin, options);
+  if (repo) return repo;
+  const hostNote = host && resolvedHost && resolvedHost !== host ? `; ssh host ${host} resolves to ${resolvedHost}` : "";
+  throw new Error(`issue: #N needs an origin remote on github.com with an owner/repo path, but origin in ${where} is ${origin || "(empty)"}${hostNote}. Pass the issue URL or owner/repo#N instead.`);
+}
+function parseGitHubIssue(slug, input, options = {}) {
   const value = String(input || "").trim();
   let repo = "";
   let number = 0;
@@ -3769,16 +3815,7 @@ function parseGitHubIssue(slug, input) {
     repo = match[1].toLowerCase();
     number = Number(match[2]);
   } else if (/^#\d+$/.test(value)) {
-    const meta = readMeta(slug);
-    let origin = "";
-    try {
-      origin = String(execFileSync("git", ["remote", "get-url", "origin"], { cwd: meta?.path, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], windowsHide: true })).trim();
-    } catch (_) {
-      throw new Error("issue: #N requires an origin GitHub remote.");
-    }
-    const remote = /github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i.exec(origin);
-    if (!remote) throw new Error("issue: #N requires an origin GitHub remote.");
-    repo = remote[1].replace(/\.git$/i, "").toLowerCase();
+    repo = originGitHubRepo(slug, options);
     number = Number(value.slice(1));
   } else throw new Error("issue: expected a GitHub issue URL, owner/repo#N, or #N.");
   if (!Number.isInteger(number) || number < 1) throw new Error("issue: expected a positive issue number.");
@@ -4003,6 +4040,7 @@ module.exports = {
   removeExternalLink,
   listExternalLinks,
   parseGitHubIssue,
+  githubRepoFromRemote,
   createTicketFromIssue,
   createTicket,
   updateTicket,
