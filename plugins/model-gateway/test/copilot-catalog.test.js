@@ -329,9 +329,10 @@ test('runtime policy resolution recognizes copilot- and takes windows from the c
   assert.equal(sonnet.maxOutput, 16000);
   assert.equal(sonnet.sentry, 'none');
   assert.equal(gatewayClientModelId('copilot-claude-sonnet-4.5'), 'copilot-claude-sonnet-4.5');
-  // A window over 200k earns the [1m] picker marker, and the marked id resolves the same.
+  // SQ-523: a 400k window stays on the plain id (Claude Code's 200000 client
+  // window); only a 1M window earns [1m]. A [1m] id saved earlier resolves the same.
   assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.2').backendWindow, 400000);
-  assert.equal(gatewayClientModelId('copilot-gpt-5.2'), 'copilot-gpt-5.2[1m]');
+  assert.equal(gatewayClientModelId('copilot-gpt-5.2'), 'copilot-gpt-5.2');
   assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.2[1m]').maxOutput, 128000);
   assert.equal(gatewayAdvertisedWindow('copilot-gpt-5.2'), 400000);
   // A copilot id absent from the cache is still Copilot's, on the default window.
@@ -362,7 +363,7 @@ test('catalog emits copilot rows next to unchanged Codex and Grok rows', async (
   assert.deepEqual(copilotShimRows[0], {
     id: 'copilot-claude-sonnet-4.5', display_name: 'Copilot · Claude Sonnet 4.5', type: 'model', max_input_tokens: 200000,
   });
-  assert.equal(copilotShimRows[2].id, 'copilot-gpt-5.2[1m]');
+  assert.equal(copilotShimRows[2].id, 'copilot-gpt-5.2');
   // A copilot id is never served as another backend's row, nor vice versa.
   assert.equal(gatewayModel('copilot-gpt-5.2', 'codex'), null);
   assert.equal(gatewayModel('gpt-5.2', 'copilot'), null);
@@ -386,7 +387,7 @@ test('catalog emits copilot rows next to unchanged Codex and Grok rows', async (
   assert.deepEqual(copilotRows.map((row) => row.label), [
     'Copilot · Claude Sonnet 4.5', 'Copilot · Claude Haiku 4.5', 'Copilot · GPT-5.2', 'Copilot · Gemini 2.5 Pro',
   ]);
-  assert.equal(copilotRows[2].id, 'copilot-gpt-5.2[1m]');
+  assert.equal(copilotRows[2].id, 'copilot-gpt-5.2');
   assert.equal(withCopilot.providers.copilot.ready, true);
   assert.deepEqual(modelCatalogDetails('copilot-gpt-5.2[1m]'), { provider: 'copilot', base: 'gpt-5.2', label: 'Copilot · GPT-5.2' });
   // Codex/Grok ids still classify exactly as before.
@@ -461,13 +462,13 @@ test('SQ-521: seat rows under the 200k client window are cached with a reason bu
     'Not listed: 3 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000), mystery-model (window unknown).',
   ), roster.readiness.message);
 
-  // The 400k row is exactly what it was before SQ-521: the [1m] alias and its own window.
+  // The 400k row keeps its own window; since SQ-523 it has no [1m] alias.
   const shimRows = roster.ids.map((id) => gatewayModel(id, 'copilot'));
   assert.deepEqual(shimRows, [
-    { id: 'copilot-gpt-5.4[1m]', display_name: 'Copilot · GPT-5.4', type: 'model', max_input_tokens: 400000 },
+    { id: 'copilot-gpt-5.4', display_name: 'Copilot · GPT-5.4', type: 'model', max_input_tokens: 400000 },
     { id: 'copilot-claude-sonnet-5', display_name: 'Copilot · Claude Sonnet 5', type: 'model', max_input_tokens: 200000 },
   ]);
-  assert.equal(gatewayClientModelId('copilot-gpt-5.4'), 'copilot-gpt-5.4[1m]');
+  assert.equal(gatewayClientModelId('copilot-gpt-5.4'), 'copilot-gpt-5.4');
   assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.4[1m]').backendWindow, 400000);
 
   // A hidden id typed by hand still routes, on its own window, never the default.
@@ -507,7 +508,7 @@ test('SQ-521: Codex and Grok catalog rows are byte-identical with or without a s
     JSON.stringify([gatewayModel('gpt-6-astra'), gatewayModel('gpt-5.6-luna'), gatewayModel('grok-4.5', 'grok')]),
     existingShimRows,
   );
-  assert.deepEqual(withCopilot.models.filter((row) => row.provider === 'copilot').map((row) => row.id), ['copilot-gpt-5.4[1m]', 'copilot-claude-sonnet-5']);
+  assert.deepEqual(withCopilot.models.filter((row) => row.provider === 'copilot').map((row) => row.id), ['copilot-gpt-5.4', 'copilot-claude-sonnet-5']);
 });
 
 test('SQ-521: a seat whose every usable row is under the floor lists nothing and says why, without a refresh hint', async (t) => {
@@ -599,7 +600,7 @@ test('SQ-522: catalog.json lists every Copilot row the shim advertises after the
   const { port } = await startGateway(t, 'serve-shim', environment, { codexAccount: false });
   // Let the shim's boot refresh finish, so its list is the pre-opt-in one.
   const copilotRows = (body) => JSON.parse(body).data.map((row) => row.id).filter((id) => id.startsWith('copilot-')).sort();
-  const before = ['copilot-claude-sonnet-4.5', 'copilot-gemini-2.5-pro[1m]', 'copilot-gpt-5.2[1m]'];
+  const before = ['copilot-claude-sonnet-4.5', 'copilot-gemini-2.5-pro[1m]', 'copilot-gpt-5.2'];
   const deadline = Date.now() + 10000;
   let served;
   do {
@@ -613,7 +614,7 @@ test('SQ-522: catalog.json lists every Copilot row the shim advertises after the
   sq522Write(stateDir, sq522Seat({ optedIn: true }));
   const expected = [
     'copilot-claude-opus-4.1', 'copilot-claude-sonnet-4.5', 'copilot-gemini-2.5-pro[1m]',
-    'copilot-gpt-5.2-codex[1m]', 'copilot-gpt-5.2[1m]', 'copilot-grok-code-fast-1[1m]',
+    'copilot-gpt-5.2', 'copilot-gpt-5.2-codex', 'copilot-grok-code-fast-1',
   ];
   // doctor's `copilot: <login> (<seat>), N models` count.
   assert.equal(listCopilotModels({ stateDir }).length, expected.length);
@@ -631,7 +632,7 @@ test('SQ-522: catalog.json lists every Copilot row the shim advertises after the
   assert.deepEqual(advertised, catalogRows(onDisk));
   assert.equal(JSON.parse((await sq522Get(port, '/healthz')).body).models, onDisk.models.length);
   assert.equal(
-    onDisk.models.find((row) => row.id === 'copilot-gpt-5.2-codex[1m]')?.label,
+    onDisk.models.find((row) => row.id === 'copilot-gpt-5.2-codex')?.label,
     'Copilot · GPT-5.2-Codex',
   );
 });
