@@ -55,13 +55,17 @@ function errorCause(error: unknown): string {
   return String((error as { message?: unknown })?.message || error || 'gh command failed').replace(/\s+/g, ' ').trim();
 }
 
+// The cause is this attempt's own. Every port in the process shares the default
+// executor, so a lastError kept on it from an earlier attempt would be replayed
+// as every later failure's cause (SQ-528). command() clears it before each gh
+// call; a lastError present now was recorded by a wrapping executor during this
+// attempt, and nothing is written back to the shared executor.
 function unavailable(exec: GhExecutor, error: unknown): PrDeliveryUnavailableError {
-  const cause = exec.lastError || errorCause(error);
-  if (!exec.lastError) exec.lastError = cause;
-  return new PrDeliveryUnavailableError(cause);
+  return new PrDeliveryUnavailableError(exec.lastError || errorCause(error));
 }
 
 function command(exec: GhExecutor, cwd: string, arguments_: string[], input?: string): string {
+  delete exec.lastError;
   try {
     const output = exec('gh', arguments_, {
       cwd,
