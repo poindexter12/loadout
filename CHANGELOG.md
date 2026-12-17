@@ -8,6 +8,19 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.29.0 (2026-12-17)
+
+### model-gateway 0.57.0 → 0.57.1
+
+#### Fixes
+
+- model-gateway: Copilot seat models with a context window under 200k are cached but no longer advertised, because Claude Code would overflow them before it auto-compacts (SQ-521)
+  Claude Code gives a gateway id without `[1m]` a 200000-token client window and auto-compacts about 33k below it, and nothing per model can lower that. Copilot seat rows with a smaller backend window (gpt-3.5-turbo at 16k, gpt-4 at 32k, gpt-4o and gpt-4.1 at 128k) were advertised anyway, so a long session on one of them failed upstream before Claude Code compacted. Rows under 200000 tokens, or with no recorded window, now stay in `copilot-models.json` but are left out of `/model`, `/v1/models` and `catalog.json`. Typing such an id still routes it. `doctor`'s `copilot:` line, `copilot-models refresh` and the catalog's Copilot readiness name each hidden row and its window. Rows at 200k or more, and every Codex and Grok row, are unchanged.
+- model-gateway: catalog.json lists every Copilot model the shim advertises, and doctor flags a catalog that falls behind (SQ-522)
+  `catalog.json`, which Sidequest dispatch reads, could list fewer Copilot models than Claude Code saw. A live check showed `catalog: 36 models` next to `models advertised to Claude Code: 39`. There were two causes. First, the catalog was written from the shim's `/v1/models` answer, and the shim can serve a list up to a minute old while it refreshes in the background. So a `copilot-models refresh` or `copilot-account login` that changed which models are listed, for example after a policy opt-in, rewrote the catalog from the old list. Second, the CLI rebuilt each Copilot id without first loading the model windows, so catalog rows lost their `[1m]` marker and their model names. The catalog writer now asks the shim for a freshly read list (`/v1/models?refresh=1`) and loads the Copilot windows first, so the catalog matches `/v1/models` id for id. `doctor`'s `catalog:` line now says `OUT OF DATE`, names any advertised model the catalog lacks, and prints the `catalog --refresh` command. Codex and Grok rows are unchanged.
+- model-gateway: Copilot seat models with a window between 200k and 1M lose the [1m] alias, so Claude Code compacts them before they overflow (SQ-523)
+  Claude Code gives an id ending in `[1m]` a 1000000-token client window and, without an `autoCompactWindow` cap, compacts only near 967k. Copilot rows with a 264k, 328k or 400k backend window (for example claude-fable-5.1, claude-opus-5.5, gpt-5.4, gpt-5.3-codex) carried `[1m]`, and Copilot has no synthetic-413 sentry, so an uncapped session could grow past the real window and be rejected upstream. A `copilot-*` row now gets `[1m]` only when its window is at least 1000000; smaller listed rows keep the plain id and its 200000 client window, which compacts near 167k. Rows at 1M or more keep `[1m]`. A `[1m]` Copilot id saved earlier still routes; re-select the plain id to get the smaller client window. Codex and Grok rows are unchanged.
+
 ## v4.28.0 (2026-12-16)
 
 ### model-gateway 0.56.2 → 0.57.0
