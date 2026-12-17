@@ -8,13 +8,29 @@ type Ticket = {
   status?: string;
   archived?: boolean | number;
   createdAt?: string;
-  submission?: { integration?: { deliveryCommit?: string } };
+  readonly?: boolean;
+  readonlyOverride?: boolean | null;
+  dispatch?: { readonly?: boolean };
+  submission?: {
+    integratedAt?: string;
+    commits?: string[];
+    integration?: { deliveryCommit?: string; outcome?: string; resultingHead?: string; pinnedCommit?: string };
+  };
   completion?: { delivery?: { commit?: string } };
 };
 
 type CommitEvidence = { sha: string; subject: string; date: string };
 type LoggedCommit = CommitEvidence & { body: string };
-type ReleaseResult = { version: string | null; tag: string | null; reason?: 'delivery_commit_unavailable' | 'git_evidence_unavailable' };
+type ReleaseResult = {
+  version: string | null;
+  tag: string | null;
+  reason?: 'delivery_commit_unavailable' | 'git_evidence_unavailable' | 'no_repository_change';
+};
+
+// Integration outcomes that mean the pinned work reached the target branch.
+// Local-mode integrations ('verified') and later deliveries ('delivered') both
+// count; 'failed', 'abandoned', 'superseded', 'pending' and 'awaiting-merge' do not.
+const DELIVERED_OUTCOMES = new Set(['verified', 'delivered']);
 
 type LandedFix = {
   ticketId: string;
@@ -70,9 +86,40 @@ function changelogVersionFor(changelog: string, ref: string) {
   return null;
 }
 
-function deliveryCommit(ticket: Ticket) {
-  const values = [ticket.submission?.integration?.deliveryCommit, ticket.completion?.delivery?.commit];
+function firstCommit(values: unknown[]) {
   return values.map((value) => String(value || '').trim()).find(Boolean) || null;
+}
+
+/**
+ * The commit that landed a done ticket's work, or null when none was recorded.
+ * Current integrations record `submission.integration.deliveryCommit` or
+ * `completion.delivery.commit`. Local-mode integrations recorded only
+ * `resultingHead` / `pinnedCommit` under a successful outcome, and older closes
+ * only stamped `integratedAt` beside `submission.commits`. A submission that was
+ * never integrated yields null: its commits never reached the target branch.
+ */
+function deliveryCommit(ticket: Ticket) {
+  const recorded = firstCommit([ticket.submission?.integration?.deliveryCommit, ticket.completion?.delivery?.commit]);
+  if (recorded) return recorded;
+  const submission = ticket.submission;
+  const integration = submission?.integration;
+  if (integration) {
+    if (!DELIVERED_OUTCOMES.has(String(integration.outcome || ''))) return null;
+    const landed = firstCommit([integration.resultingHead, integration.pinnedCommit]);
+    if (landed) return landed;
+  }
+  if (!submission?.integratedAt || !Array.isArray(submission.commits)) return null;
+  return firstCommit([...submission.commits].reverse());
+}
+
+function isReadOnly(ticket: Ticket) {
+  return ticket.readonly === true || ticket.readonlyOverride === true || ticket.dispatch?.readonly === true;
+}
+
+// A submission is how repository work reaches the board, so a done ticket with
+// none (closed through `done` as non-repo or artifact work) has no commits to release.
+function madeNoRepositoryChange(ticket: Ticket) {
+  return isReadOnly(ticket) || !ticket.submission;
 }
 
 /**
@@ -115,11 +162,19 @@ function findLandedFixes(tickets: Ticket[], git: GitExecutor): LandedFix[] | nul
   });
 }
 
-/** Reports the first release tag containing a done ticket's recorded delivery commit. */
+/**
+ * Reports the first release tag containing a done ticket's recorded delivery commit.
+ * A read-only ticket, or one closed with no submission at all, made no repository
+ * change, so no release can ever contain it: that is `no_repository_change`, not
+ * missing evidence.
+ */
 function releasedIn(ticket: Ticket, git: GitExecutor): ReleaseResult | null {
   if (ticket.status !== 'done') return null;
   const commit = deliveryCommit(ticket);
-  if (!commit) return { version: null, tag: null, reason: 'delivery_commit_unavailable' };
+  if (!commit) {
+    const reason = madeNoRepositoryChange(ticket) ? 'no_repository_change' : 'delivery_commit_unavailable';
+    return { version: null, tag: null, reason };
+  }
 
   const tags = execute(git, ['tag', '--contains', commit, '--list', 'v*', '--sort=creatordate']);
   if (tags === null) return { version: null, tag: null, reason: 'git_evidence_unavailable' };
