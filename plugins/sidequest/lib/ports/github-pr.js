@@ -40,11 +40,10 @@ function errorCause(error) {
   return String(error?.message || error || "gh command failed").replace(/\s+/g, " ").trim();
 }
 function unavailable(exec, error) {
-  const cause = exec.lastError || errorCause(error);
-  if (!exec.lastError) exec.lastError = cause;
-  return new PrDeliveryUnavailableError(cause);
+  return new PrDeliveryUnavailableError(exec.lastError || errorCause(error));
 }
 function command(exec, cwd, arguments_, input) {
+  delete exec.lastError;
   try {
     const output = exec("gh", arguments_, {
       cwd,
