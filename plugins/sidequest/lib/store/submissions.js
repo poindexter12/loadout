@@ -10,7 +10,7 @@ const { assembleWave, openWave, recordAssembledWaveGate, recordWaveDelivery } = 
 const { AWAITING_MERGE_OUTCOME, isSafeBranchName, isSafeRefComponent, validateWavePullRequest, waveBranchName } = require("../kernel/pr-delivery.js");
 const { createGhPrPort, PrDeliveryUnavailableError } = require("../ports/github-pr.js");
 const { isInScope, scopedPaths } = require("../scope-match");
-const { parseWorktreeList, provisionDependencyDirectory } = require("../worktrees.js");
+const { parseWorktreeList, provisionWorktreeSync } = require("../worktrees.js");
 const backupRefs = require("../backup-refs");
 const os = require("node:os");
 const PR_CONVENTIONAL_TYPES = ["feat", "fix", "perf", "refactor", "revert", "docs", "test", "build", "ci", "style", "chore"];
@@ -1544,10 +1544,21 @@ ${verify.outputTail}` : null
       }
     });
   }
-  function verifyInScratchWorktree(repo, commit, run) {
+  function verifyInScratchWorktree(slug, repo, commit, run) {
     const scratch = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "sq-delivery-verify-"));
     try {
       addIntegrationWorktree(repo, ["--detach", "--force", scratch, commit]);
+      const config = boardConfig(slug) || {};
+      let setupFailure;
+      try {
+        setupFailure = provisionWorktreeSync(repo, scratch, config, { setupTimeoutMs: normalizeIntegrationVerifyTimeoutMs(config.integrationVerifyTimeoutMs) });
+      } catch (error) {
+        return { provisioningProblem: `could not provision the verification checkout: ${error?.message || error}.` };
+      }
+      if (setupFailure) {
+        const { command, reason, stderrTail } = setupFailure;
+        return { provisioningProblem: `verification checkout setup ${JSON.stringify(command)} ${reason}.${stderrTail ? ` ${stderrTail}` : ""} Fix the configured worktreeSetup and retry.` };
+      }
       return run(scratch);
     } finally {
       try {
@@ -1965,7 +1976,15 @@ ${verify.outputTail}` : null
       if (contentFromWorkingTree && landedRemote) {
         deliveryRevision = { source: `git-checkout:${target.branch}`, value: resultingHead, observedAt: deliveryRevision.observedAt };
       }
-      const verify = contentFromWorkingTree ? verifyDeliveredSubmission(slug, ticket) : verifyInScratchWorktree(repo, landingCommit || deliveryCommit, (cwd) => verifyDeliveredSubmission(slug, ticket, { cwd }));
+      const verify = contentFromWorkingTree ? verifyDeliveredSubmission(slug, ticket) : verifyInScratchWorktree(slug, repo, landingCommit || deliveryCommit, (cwd) => verifyDeliveredSubmission(slug, ticket, { cwd }));
+      if (verify?.provisioningProblem) {
+        return {
+          ok: false,
+          reason: "recorded_delivery_environment_problem",
+          ticket,
+          message: `${ticket.ref} merged-tree verification for recorded delivery ${deliveryCommit} ${verify.provisioningProblem} No verifier ran, nothing was recorded, and the delivery was not judged; fix board_config worktreeDependencyPaths or worktreeSetup and retry.`
+        };
+      }
       if (!verificationAccepted(verify)) {
         return integrationFailure(slug, ticket, {
           reason: `${verificationOutcome(verify)}_recorded_delivery`,
@@ -4126,20 +4145,15 @@ ${verify.outputTail}` : null
       }
       participants.push({ ref: ticket.ref, commit });
     }
-    const config = boardConfig(slug) || {};
+    let setupFailure;
     try {
-      for (const dependency of config.worktreeDependencyPaths || []) provisionDependencyDirectory(repo, worktree, dependency);
+      setupFailure = provisionWorktreeSync(repo, worktree, boardConfig(slug) || {}, { setupTimeoutMs });
     } catch (error) {
       return refuse({ ok: false, reason: "assembled_wave_environment_problem", message: `Wave ${waveId} could not provision its gate tree: ${error?.message || error}. No verifier ran and no candidate was rejected.` });
     }
-    const setup = String(config.worktreeSetup || "").trim();
-    if (setup) {
-      const result = spawnSync(setup, { cwd: worktree, shell: true, encoding: "utf8", timeout: setupTimeoutMs, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
-      if (result.error || result.status !== 0) {
-        const detail = result.error ? String(result.error.message || result.error) : `exited with status ${result.status}`;
-        const stderrTail = String(result.stderr || "").trim().slice(-1e3);
-        return refuse({ ok: false, reason: "assembled_wave_environment_problem", message: `Wave ${waveId} gate tree setup ${JSON.stringify(setup)} ${detail}.${stderrTail ? ` ${stderrTail}` : ""} No verifier ran and no candidate was rejected; fix the configured worktreeSetup and retry.` });
-      }
+    if (setupFailure) {
+      const { command, reason, stderrTail } = setupFailure;
+      return refuse({ ok: false, reason: "assembled_wave_environment_problem", message: `Wave ${waveId} gate tree setup ${JSON.stringify(command)} ${reason}.${stderrTail ? ` ${stderrTail}` : ""} No verifier ran and no candidate was rejected; fix the configured worktreeSetup and retry.` });
     }
     const treeHead = integrationGit(worktree, ["rev-parse", "HEAD"]).toLowerCase();
     return {
