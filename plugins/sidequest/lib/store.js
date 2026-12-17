@@ -1041,14 +1041,84 @@ function changedTestNames(delta, changedPaths) {
 function normalizedNegativeControlTestName(name) {
   return String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
 }
+function negativeControlTemplatePattern(normalizedName) {
+  if (!normalizedName.includes("${")) return null;
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let source = "";
+  let literal = "";
+  let placeholders = 0;
+  let index = 0;
+  while (index < normalizedName.length) {
+    if (normalizedName.startsWith("${", index)) {
+      let depth = 1;
+      let cursor = index + 2;
+      while (cursor < normalizedName.length && depth > 0) {
+        if (normalizedName[cursor] === "{") depth += 1;
+        else if (normalizedName[cursor] === "}") depth -= 1;
+        cursor += 1;
+      }
+      if (depth === 0) {
+        source += `${escape(literal)}[\\s\\S]*?`;
+        literal = "";
+        placeholders += 1;
+        index = cursor;
+        continue;
+      }
+    }
+    literal += normalizedName[index];
+    index += 1;
+  }
+  if (!placeholders) return null;
+  return new RegExp(source + escape(literal));
+}
 function negativeControlTestReport(comments, expectedTestNames = []) {
   const markerLines = comments.flatMap((comment) => String(comment?.body || "").split(/\r?\n/).map((line) => line.trim()).filter((line) => /^\[sidequest:negative-control-test\]\s+/i.test(line)));
   const reportedNames = markerLines.map((line) => line.match(/^\[sidequest:negative-control-test\]\s+(?:failed|unaffected)\s+(.+)$/i)?.[1] || "").map(normalizedNegativeControlTestName).filter(Boolean);
   const unreported = expectedTestNames.filter((expectedName) => {
     const normalizedExpectedName = normalizedNegativeControlTestName(expectedName);
-    return !reportedNames.some((reportedName) => reportedName.includes(normalizedExpectedName) || normalizedExpectedName.includes(reportedName));
+    const template = negativeControlTemplatePattern(normalizedExpectedName);
+    return !reportedNames.some((reportedName) => reportedName.includes(normalizedExpectedName) || normalizedExpectedName.includes(reportedName) || Boolean(template?.test(reportedName)));
   });
   return { markerLines, unreported };
+}
+function negativeControlMarkerProblems(markerLine) {
+  const fields = markerLine.replace(/^\[sidequest:negative-control\]\s*/, "");
+  const problems = [];
+  const targetMatch = fields.match(/(?:^|\s)target=/);
+  const assertionMatch = fields.match(/(?:^|[\s;])assertion=/);
+  const assertionAt = assertionMatch ? (assertionMatch.index || 0) + assertionMatch[0].indexOf("assertion=") : -1;
+  if (!targetMatch) problems.push("the target= field is missing; begin with target=<broken file:line or behavior>");
+  else if (!fields.startsWith("target=")) problems.push("target= must come first, right after [sidequest:negative-control]");
+  if (assertionAt === -1) {
+    problems.push("the assertion= field is missing; add assertion=<named assertion> after the target field");
+  } else if (targetMatch) {
+    const beforeAssertion = fields.slice(0, assertionAt);
+    if (!/;\s*$/.test(beforeAssertion)) problems.push('a ";" must separate the target field from assertion=');
+    else if (!beforeAssertion.slice(beforeAssertion.indexOf("target=") + "target=".length).replace(/;\s*$/, "").trim()) problems.push("the target= field is empty");
+  }
+  const counts = Array.from(fields.matchAll(/(?:^|\s)failed=(\S*)/g));
+  const count = counts.at(-1);
+  if (!count) {
+    problems.push("the failed=<n> count is missing; end the fields with <command> failed=<n>");
+  } else {
+    if (!/^\d+/.test(count[1] || "")) problems.push(`failed= must be followed by a whole number, got "failed=${count[1] || ""}"`);
+    if (assertionAt !== -1) {
+      const assertionAndCommand = fields.slice(assertionAt + "assertion=".length, count.index || 0);
+      const lastSeparator = assertionAndCommand.lastIndexOf(";");
+      if (lastSeparator === -1) {
+        problems.push('a ";" must separate the assertion field from <command> failed=<n>');
+      } else {
+        if (!assertionAndCommand.slice(0, lastSeparator).trim()) problems.push("the assertion= field is empty");
+        if (!assertionAndCommand.slice(lastSeparator + 1).trim()) problems.push("the <command> before failed=<n> is missing");
+      }
+    }
+  }
+  return problems;
+}
+function negativeControlProblemSentence(result) {
+  const problems = Array.isArray(result?.problems) ? result.problems : [];
+  if (!problems.length) return "";
+  return ` Found "${result.markerLine}": ${problems.join("; ")}.`;
 }
 function negativeControlResult(ticket, expectedTestNames = []) {
   const claimHolder = String(ticket?.claim?.by || "").trim();
@@ -1069,17 +1139,17 @@ function negativeControlResult(ticket, expectedTestNames = []) {
     if (waiverReason) return waiverReason.length >= 20 ? { kind: "waived" } : { kind: "short_waiver" };
     const failed = markerLine.match(/^\[sidequest:negative-control\]\s+target=(.+);\s*assertion=(.+);\s*(.+?)\s+failed=(\d+)/);
     if (failed) {
-      if (!failed[1]?.trim() || !failed[2]?.trim()) return { kind: "missing_target_or_assertion" };
+      if (!failed[1]?.trim() || !failed[2]?.trim()) return { kind: "missing_target_or_assertion", markerLine, problems: negativeControlMarkerProblems(markerLine) };
       if (Number(failed[4]) === 0) return { kind: "zero_failures" };
       const failureKind = negativeControlFailureKind(markerLine);
       if (failureKind) return { kind: failureKind };
       const testReport = negativeControlTestReport(comments.filter((comment2) => comment2.by === claimHolder), expectedTestNames);
       return testReport.unreported.length ? { kind: "unreported_tests", tests: testReport.unreported, markerLines: testReport.markerLines } : { kind: "failed" };
     }
-    if (/^\[sidequest:negative-control\]\s+.+?\s+failed=\d+/.test(markerLine)) return { kind: "missing_target_or_assertion" };
+    if (/^\[sidequest:negative-control\]\s+.+?\s+failed=\d+/.test(markerLine)) return { kind: "missing_target_or_assertion", markerLine, problems: negativeControlMarkerProblems(markerLine) };
     if (!malformedMarkerLine) malformedMarkerLine = markerLine;
   }
-  if (malformedMarkerLine) return { kind: "malformed_marker", markerLine: malformedMarkerLine };
+  if (malformedMarkerLine) return { kind: "malformed_marker", markerLine: malformedMarkerLine, problems: negativeControlMarkerProblems(malformedMarkerLine) };
   return otherControlAuthor ? { kind: "wrong_author", by: otherControlAuthor } : { kind: "missing" };
 }
 function negativeControlRefusal(ticket, result) {
@@ -1096,7 +1166,7 @@ function negativeControlRefusal(ticket, result) {
     return {
       ok: false,
       reason: "negative_control_evidence_required",
-      message: `${ticket.ref} completion refused: the negative control must name the broken target and the assertion that failed. ${recipe}`
+      message: `${ticket.ref} completion refused: the negative control must name the broken target and the assertion that failed.${negativeControlProblemSentence(result)} ${recipe}`
     };
   }
   if (result.kind === "zero_failures") {
@@ -1110,7 +1180,7 @@ function negativeControlRefusal(ticket, result) {
     return {
       ok: false,
       reason: "negative_control_test_required",
-      message: `${ticket.ref} completion refused: the negative control did not report these added or modified tests: ${result.tests.map((name) => JSON.stringify(name)).join(", ")}. Each quoted value is one exact test name; report it without the quotes. Claim-holder test markers found: ${(result.markerLines || []).map((line) => `"${line}"`).join(", ") || "none"}. ${recipe}`
+      message: `${ticket.ref} completion refused: the negative control did not report these added or modified tests: ${result.tests.map((name) => JSON.stringify(name)).join(", ")}. Each quoted value is one exact test name; report it without the quotes.${result.tests.some((name) => negativeControlTemplatePattern(normalizedNegativeControlTestName(name))) ? " A name with a ${...} placeholder is a template literal: report the runtime name the test runner printed, and any text fits each placeholder." : ""} Claim-holder test markers found: ${(result.markerLines || []).map((line) => `"${line}"`).join(", ") || "none"}. ${recipe}`
     };
   }
   if (result.kind === "short_waiver") {
@@ -1124,7 +1194,7 @@ function negativeControlRefusal(ticket, result) {
     return {
       ok: false,
       reason: "negative_control_required",
-      message: `${ticket.ref} completion refused: found negative-control marker line "${result.markerLine}", but the number was not where it was expected. ${recipe}`
+      message: `${ticket.ref} completion refused: found negative-control marker line "${result.markerLine}", but the number was not where it was expected${result.problems?.length ? `: ${result.problems.join("; ")}` : ""}. ${recipe}`
     };
   }
   if (result.kind === "wrong_author") {

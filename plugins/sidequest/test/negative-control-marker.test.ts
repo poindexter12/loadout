@@ -141,3 +141,106 @@ test('negative control marker still requires both target and assertion fields', 
   assert.equal(refusal.ok, false);
   assert.equal(refusal.reason, 'negative_control_evidence_required', refusal.message);
 });
+
+// SQ-497: a test generated in a loop is named by a template literal, so the
+// source holds `renders the ${entry.label} body (${entry.capture})` while
+// node --test prints each concrete expansion. The gate accepted only the raw
+// template; an executor reporting the runtime name it actually saw failing
+// was refused as having left the test unreported.
+const loopFixtureSource = [
+  "const entries = [{ label: 'json', capture: 'chat.json' }, { label: 'sse', capture: 'stream.sse' }];",
+  'for (const entry of entries) {',
+  `  ${fixtureTestDefinition}(\`renders the \${entry.label} body byte for byte (\${entry.capture})\`, () => {});`,
+  '}',
+  '',
+].join('\n');
+
+function completeWithControl(by: string, body: string) {
+  const ticket = createClaimedMixedChangeTicket(by);
+  fs.writeFileSync(path.join(PROJECT_DIR, 'test', 'fixture.test.js'), loopFixtureSource);
+  const recorded = store.addComment(slug, ticket.ref, { by, body, source: 'mcp' });
+  assert.equal(recorded.ok, true, recorded.message);
+  return store.addComment(slug, ticket.ref, {
+    by,
+    body: '[sidequest:verify-complete] passed: fixture verification passed.',
+    source: 'mcp',
+  });
+}
+
+test('negative control accepts the runtime name of a loop-generated template-literal test', () => {
+  resetFixtureTree();
+  const completion = completeWithControl('sq-497-template-runtime-name', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; assertion=renders the json body byte for byte; npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed renders the json body byte for byte (chat.json)',
+  ].join('\n'));
+  assert.equal(completion.ok, true, completion.message);
+});
+
+test('negative control still accepts the raw template name of a loop-generated test', () => {
+  resetFixtureTree();
+  const completion = completeWithControl('sq-497-template-raw-name', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; assertion=renders the json body byte for byte; npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed renders the ${entry.label} body byte for byte (${entry.capture})',
+  ].join('\n'));
+  assert.equal(completion.ok, true, completion.message);
+});
+
+test('negative control refuses a runtime name that does not fit the template', () => {
+  resetFixtureTree();
+  const refusal = completeWithControl('sq-497-template-wrong-name', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; assertion=renders the json body byte for byte; npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed parses the json header (chat.json)',
+  ].join('\n'));
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.reason, 'negative_control_test_required', refusal.message);
+  assert.match(refusal.message, /\$\{\.\.\.\} placeholder/);
+});
+
+// SQ-497: a marker missing the ';' before assertion= was refused with a
+// generic "must name the broken target and the assertion" message that never
+// said which separator or field was wrong.
+test('a marker missing the semicolon before assertion= is refused naming that separator', () => {
+  resetFixtureTree();
+  const refusal = completeWithControl('sq-497-missing-target-semicolon', [
+    '[sidequest:negative-control] target=lib/fixture.js:1 assertion=renders the json body byte for byte; npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed renders the json body byte for byte (chat.json)',
+  ].join('\n'));
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.reason, 'negative_control_evidence_required', refusal.message);
+  assert.match(refusal.message, /a ";" must separate the target field from assertion=/);
+  assert.doesNotMatch(refusal.message, /assertion= field is missing/);
+});
+
+test('a marker missing the semicolon after the assertion is refused naming that separator', () => {
+  resetFixtureTree();
+  const refusal = completeWithControl('sq-497-missing-assertion-semicolon', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; assertion=renders the json body npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed renders the json body byte for byte (chat.json)',
+  ].join('\n'));
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.reason, 'negative_control_evidence_required', refusal.message);
+  assert.match(refusal.message, /a ";" must separate the assertion field from <command> failed=<n>/);
+});
+
+test('a marker with no assertion= field is refused naming the missing field', () => {
+  resetFixtureTree();
+  const refusal = completeWithControl('sq-497-missing-assertion-field', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; npm run test:files test/fixture.test.js failed=2',
+    '[sidequest:negative-control-test] failed renders the json body byte for byte (chat.json)',
+  ].join('\n'));
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.reason, 'negative_control_evidence_required', refusal.message);
+  assert.match(refusal.message, /the assertion= field is missing/);
+});
+
+test('a marker with a non-numeric failure count is refused naming the count', () => {
+  resetFixtureTree();
+  const refusal = completeWithControl('sq-497-bad-count', [
+    '[sidequest:negative-control] target=lib/fixture.js:1; assertion=renders the json body; npm run test:files test/fixture.test.js failed=two',
+    '[sidequest:negative-control-test] failed renders the json body byte for byte (chat.json)',
+  ].join('\n'));
+  assert.equal(refusal.ok, false);
+  assert.equal(refusal.reason, 'negative_control_required', refusal.message);
+  assert.match(refusal.message, /failed= must be followed by a whole number, got "failed=two"/);
+  assert.doesNotMatch(refusal.message, /target= field is missing/);
+});
