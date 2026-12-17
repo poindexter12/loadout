@@ -92,6 +92,7 @@ The other commands:
 - `model-gateway copilot-account logout` removes this tree's GitHub token and pin. Copilot models are unavailable in that tree until you log in again.
 - `model-gateway copilot-models refresh` fetches the pinned account's model list again, saves it to `$CLAUDE_CONFIG_DIR/model-gateway/copilot-models.json`, and refreshes the catalog. Run it when GitHub adds a model or your organization changes its Copilot policy.
 - `doctor` prints one Copilot line: `copilot: <login> (<seat>), N models` when the tree is pinned and working, `copilot: not logged in` when it is not pinned (with a reason in parentheses when a pin exists but has no usable token), or `copilot: pin mismatch (...)` when the saved model list or the token belongs to a different account than the pin. For a cache mismatch the line names the `copilot-models refresh` command that fixes it. `doctor` never starts a sign-in, and the Copilot line never changes its exit code.
+- The catalog that Sidequest dispatch reads (`catalog.json`) is rebuilt from the gateway's current model list each time it is written, so it lists the same Copilot models that `/model` shows. If it falls behind, for example because it was written by an older gateway version, the `catalog:` line in `doctor` says `OUT OF DATE`, names the missing models, and gives the `catalog --refresh` command that rewrites the file.
 
 ### Copilot model ids
 

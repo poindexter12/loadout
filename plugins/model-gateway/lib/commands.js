@@ -1578,10 +1578,14 @@ async function doctor({
     log(`model-gateway: VERSION MISMATCH: CLI ${PLUGIN_VERSION}, serving shim ${servingVersion}. Run node "${resolveNewestInstalledCliPath()}" ensure to replace the stale supervisor.`);
   }
   const catalog = readCatalog();
+  let liveModels = null;
+  if (readiness.checks.shimRunning) {
+    try { liveModels = await fetchShimModels(); } catch { /* no comparison without a live list */ }
+  }
   log(catalog && Array.isArray(catalog.models)
-    ? `catalog: ${catalog.models.length} models at ${CATALOG_PATH} (writtenBy: ${catalog.writtenBy || 'unknown'})`
+    ? `catalog: ${catalog.models.length} models at ${CATALOG_PATH} (writtenBy: ${catalog.writtenBy || 'unknown'})${catalogDriftNote(catalog, liveModels)}`
     : 'catalog: not written yet');
-  await reportGatewayDiscoveryCache();
+  await reportGatewayDiscoveryCache({ fetched: liveModels });
   for (const [alias, pin] of Object.entries(effectivePins())) {
     log(`Claude ${alias} pin: ${pin.value}${pin.override ? ` (overridden; shipped default: ${pin.default})` : ' (default)'}`);
   }
@@ -2037,6 +2041,21 @@ function catalogModelIds(catalog) {
   );
 }
 
+// SQ-522: what doctor appends to its `catalog:` line when catalog.json lacks
+// rows the shim advertises to Claude Code, so sidequest dispatch (which reads
+// the catalog) would not see them. Rows the catalog keeps that the shim no
+// longer lists are not named: mergeSubsetCatalog keeps those on purpose.
+function catalogDriftNote(catalog, liveModels, { cliPath = CLI_PATH } = {}) {
+  if (!Array.isArray(catalog?.models) || !Array.isArray(liveModels)) return '';
+  const listed = catalogModelIds(catalog);
+  const missing = [...new Set(liveModels
+    .map((model) => model?.id)
+    .filter((id) => typeof id === 'string' && modelCatalogDetails(id) != null && !listed.has(id)))];
+  if (!missing.length) return '';
+  const shown = missing.slice(0, 5).join(', ') + (missing.length > 5 ? `, and ${missing.length - 5} more` : '');
+  return `; OUT OF DATE: missing ${missing.length} model${missing.length === 1 ? '' : 's'} the shim advertises (${shown}), so sidequest dispatch cannot see them; run \`node "${cliPath}" catalog --refresh\``;
+}
+
 function mergeSubsetCatalog(existing, catalog) {
   if (catalogSchemaVersion(existing) !== CATALOG_SCHEMA_VERSION || !Array.isArray(existing.models)) return catalog;
 
@@ -2074,11 +2093,13 @@ function writeCatalogFile(catalogPath, catalog) {
   return nextCatalog;
 }
 
-async function fetchShimModels() {
+// `fresh` asks the shim to re-read its rosters before answering (SQ-522);
+// without it the shim may answer from a list up to a minute old.
+async function fetchShimModels({ fresh = false } = {}) {
   // the shim's own refreshModels() can still be mid-flight right after
   // /healthz starts answering; retry once, short, before giving up
   for (let attempt = 0; attempt < 2; attempt++) {
-    const response = await fetchUrl(`http://127.0.0.1:${SHIM_PORT}/v1/models`, { timeout: 3000 });
+    const response = await fetchUrl(`http://127.0.0.1:${SHIM_PORT}/v1/models${fresh ? '?refresh=1' : ''}`, { timeout: 3000 });
     if (response.status !== 200) throw new Error(`shim /v1/models returned ${response.status}`);
     const models = (JSON.parse(response.body.toString()).data || []).filter((model) => model && typeof model.id === 'string');
     if (models.length || attempt === 1) return models;
@@ -2106,11 +2127,12 @@ function cacheAgeLabel(fetchedAt) {
   return `${Math.max(0, Math.floor((Date.now() - fetchedAt) / 1000))}s old`;
 }
 
-async function reportGatewayDiscoveryCache() {
+// `fetched` is a /v1/models list doctor already has, so it is not fetched twice.
+async function reportGatewayDiscoveryCache({ fetched } = {}) {
   const cache = readGatewayDiscoveryCache();
   const cachedModels = gatewayDiscoveryModels(cache?.models);
   let liveModels = null;
-  try { liveModels = gatewayDiscoveryModels(await fetchShimModels()); } catch {}
+  try { liveModels = gatewayDiscoveryModels(fetched || await fetchShimModels()); } catch {}
   const expectedBaseUrl = discoveryCacheBaseUrl();
   const matchesLiveList = liveModels && cache?.baseUrl === expectedBaseUrl
     && sameGatewayDiscoveryModels(cache.models, liveModels);
@@ -2122,8 +2144,15 @@ async function reportGatewayDiscoveryCache() {
 }
 
 async function writeCatalog() {
-  const shimModels = await fetchShimModels();
+  // SQ-522: the fresh list, never the shim's stale-first answer, so a
+  // `copilot-models refresh` that changed the listable rows reaches
+  // catalog.json now rather than at the next ensure.
+  const shimModels = await fetchShimModels({ fresh: true });
   writeGatewayDiscoveryCache(shimModels);
+  // SQ-522: buildCatalog re-derives each row's client id (and its [1m]
+  // marker) from the Copilot windows registered in THIS process; register them
+  // first, or every copilot row falls to the 128k default and loses its [1m].
+  listCopilotModels();
   const ids = shimModels.map((model) => model.id).filter((id) => modelCatalogDetails(id) != null);
   // US-9: written even with no rows at all: an unpinned or mismatched tree
   // still tells sidequest WHY Codex is absent, through providers.codex (ready
@@ -2786,6 +2815,7 @@ module.exports = {
   copilotModelsCommand,
   copilotDoctorLine,
   refreshCatalogAfterCopilot,
+  catalogDriftNote,
   directSetupAccountLines,
   writeCatalog,
   catalogReadiness,
