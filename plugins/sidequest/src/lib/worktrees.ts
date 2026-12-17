@@ -215,6 +215,37 @@ async function provisionWorktree(repository: string, worktree: string, config: {
   return runWorktreeSetup(setup, worktree, timeoutMs);
 }
 
+// SQ-529: the synchronous form of provisionWorktree, for the board's own throwaway trees (the
+// wave gate tree and the scratch checkout a recorded delivery is verified in). Every tree the
+// board runs a verifier in gets the same worktreeDependencyPaths and worktreeSetup a dispatch
+// worktree gets. A bad dependency path throws, as in provisionWorktree; a failed or timed-out
+// setup returns the failure so the caller can refuse as an environment problem.
+function provisionWorktreeSync(repository: string, worktree: string, config: { worktreeDependencyPaths?: { path: string; mode: string }[]; worktreeSetup?: string | null }, options: { setupTimeoutMs?: number } = {}): WorktreeProvisioningFailure | null {
+  for (const dependency of config.worktreeDependencyPaths || []) {
+    provisionDependencyDirectory(repository, worktree, dependency);
+  }
+  const setup = String(config.worktreeSetup || '').trim();
+  if (!setup) return null;
+  const configuredTimeoutMs = Number(options.setupTimeoutMs);
+  const timeoutMs = Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0
+    ? Math.floor(configuredTimeoutMs)
+    : undefined;
+  const result = spawnSync(setup, { cwd: worktree, shell: true, encoding: 'utf8', timeout: timeoutMs, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+  const stderrTail = String(result.stderr || '').trim().slice(-1_000);
+  if (result.error) {
+    const timedOut = (result.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
+    return {
+      command: setup,
+      reason: timedOut && timeoutMs ? `timed out after ${timeoutMs}ms` : String(result.error.message || result.error),
+      stderrTail,
+    };
+  }
+  if (result.status !== 0) {
+    return { command: setup, reason: `exited with status ${result.status ?? 'unknown'}`, stderrTail };
+  }
+  return null;
+}
+
 function gitBashPath(value: string): string {
   const drive = process.platform === 'win32' ? /^\/([a-zA-Z])(?=\/|$)/.exec(value) : null;
   return drive ? `${drive[1]}:${value.slice(2)}` : value;
@@ -2018,4 +2049,4 @@ async function sweep(repo: string, tickets: any[], options: any = {}): Promise<a
   };
 }
 
-module.exports = { DEFAULT_MIN_AGE_MS, DEFAULT_NOT_INTEGRATED_SALVAGE_AGE_MS, DEFAULT_RECOVERY_RETENTION_AGE_MS, DEFAULT_RECOVERY_RETENTION_MAX_PER_AGENT, gitBashPath, canonicalPath, liveSweepSessionPaths, worktreeRoot, legacyWorktreeRoot, agentWorktreePath, agentWorktreeCandidates, resolvedAgentWorktree, namedWorktreePath, agentWorktreeRoots, parseWorktreeList, isAgentWorktree, ignoredPathsMissingFromWorktree, provisionDependencyDirectory, provisionWorktree, preferredWorktreeIntegrationTarget, classifyWorktree, advanceIntegrationBranch, reclaimUnclaimedDispatchWorktree, quarantineCandidate, directoryChainWithoutSymlinks, storageStatus, sweep };
+module.exports = { DEFAULT_MIN_AGE_MS, DEFAULT_NOT_INTEGRATED_SALVAGE_AGE_MS, DEFAULT_RECOVERY_RETENTION_AGE_MS, DEFAULT_RECOVERY_RETENTION_MAX_PER_AGENT, gitBashPath, canonicalPath, liveSweepSessionPaths, worktreeRoot, legacyWorktreeRoot, agentWorktreePath, agentWorktreeCandidates, resolvedAgentWorktree, namedWorktreePath, agentWorktreeRoots, parseWorktreeList, isAgentWorktree, ignoredPathsMissingFromWorktree, provisionDependencyDirectory, provisionWorktree, provisionWorktreeSync, preferredWorktreeIntegrationTarget, classifyWorktree, advanceIntegrationBranch, reclaimUnclaimedDispatchWorktree, quarantineCandidate, directoryChainWithoutSymlinks, storageStatus, sweep };
