@@ -90,7 +90,18 @@ function ticketRank(ticket: Ticket, released: Release): number {
   return 0;
 }
 
-function desiredFor(tickets: readonly Ticket[], released: ReadonlyMap<string, Release> | Record<string, Release> | undefined, currentLabels: readonly string[]): { state: string; labels: string[]; releasedVersion: string | null } {
+/**
+ * A done ticket that made no repository change (SQ-526 `no_repository_change`)
+ * never ships in a release, so it can neither close its issue nor hold it open:
+ * the operator closes the issue by hand, and a closed issue is its expected end
+ * state (SQ-527). Such tickets drop out of the state decision. When every linked
+ * ticket is one, the issue keeps whatever state it has and carries no status
+ * label, so the audit never proposes reopening or auto-closing it.
+ */
+function desiredFor(allTickets: readonly Ticket[], released: ReadonlyMap<string, Release> | Record<string, Release> | undefined, current: Issue, noRepositoryChange: ReadonlySet<string>): { state: string; labels: string[]; releasedVersion: string | null } {
+  const currentLabels = current.labels;
+  const tickets = allTickets.filter((ticket) => !(ticket.status === 'done' && noRepositoryChange.has(ticket.id)));
+  if (!tickets.length) return { state: current.state, labels: currentLabels.filter((label) => !label.startsWith('status:')), releasedVersion: null };
   const releases = tickets.map((ticket) => releaseFor(released, ticket.id));
   const allReleased = releases.length > 0 && releases.every(Boolean);
   const rank = Math.min(...tickets.map((ticket, index) => ticketRank(ticket, releases[index] || null)));
@@ -109,7 +120,8 @@ function releaseComment(ticketIds: readonly string[], refs: readonly string[], v
 }
 
 /** Produces a report-only plan. It never executes a mutating GitHub command. */
-export function planGithub({ links, tickets, released, gh, repo: projectRepo }: Readonly<{ links: readonly Link[]; tickets: readonly Ticket[]; released?: ReadonlyMap<string, Release> | Record<string, Release>; gh: GitHubExecutor; repo?: string }>): GitHubPlan {
+export function planGithub({ links, tickets, released, noRepositoryChange, gh, repo: projectRepo }: Readonly<{ links: readonly Link[]; tickets: readonly Ticket[]; released?: ReadonlyMap<string, Release> | Record<string, Release>; noRepositoryChange?: Iterable<string>; gh: GitHubExecutor; repo?: string }>): GitHubPlan {
+  const settled = new Set<string>(noRepositoryChange || []);
   const ticketById = new Map(tickets.map((ticket) => [ticket.id, ticket]));
   const linksByIssue = new Map<string, Link[]>();
   for (const link of links) {
@@ -146,12 +158,12 @@ export function planGithub({ links, tickets, released, gh, repo: projectRepo }: 
       const linkedTickets = [...new Map(linked.map((link) => [link.ticketId, ticketById.get(link.ticketId)!])).values()];
       const ticketIds = linkedTickets.map((ticket) => ticket.id).sort();
       const refs = linkedTickets.map((ticket) => ticket.ref).sort();
-      const desired = desiredFor(linkedTickets, released, issue.labels);
+      const desired = desiredFor(linkedTickets, released, issue, settled);
       const actions: IssueAction[] = [];
       for (const label of desired.labels.filter((label) => !issue.labels.includes(label))) actions.push(Object.freeze({ type: 'addLabel', label }));
       for (const label of issue.labels.filter((label) => label.startsWith('status:') && !desired.labels.includes(label))) actions.push(Object.freeze({ type: 'removeLabel', label }));
-      if (desired.state === 'CLOSED') {
-        const comment = releaseComment(ticketIds, refs, desired.releasedVersion!);
+      if (desired.state === 'CLOSED' && desired.releasedVersion) {
+        const comment = releaseComment(ticketIds, refs, desired.releasedVersion);
         if (!commentsContain(gh, repo, issue.number, comment.marker)) actions.push(Object.freeze({ type: 'comment', ...comment }));
         if (issue.state !== desired.state) actions.push(Object.freeze({ type: 'close' }));
       }

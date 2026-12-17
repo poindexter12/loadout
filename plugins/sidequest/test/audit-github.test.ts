@@ -150,6 +150,24 @@ test('offline planning and applying are warning/no-op and never throw', () => {
   assert.deepEqual(applyGithub(plan, fakeGh({})), []);
 });
 
+test('a no-change done ticket neither reopens nor closes its linked issue, and drops stale status labels (SQ-527)', () => {
+  const closed = planGithub({ links: linked, tickets: done, released: {}, noRepositoryChange: ['tk_one'], gh: fakeGh({ [list]: [{ number: 12, state: 'CLOSED', labels: [] }] }) });
+  assert.deepEqual(closed.linkedDrift, []);
+  const open = planGithub({ links: linked, tickets: done, released: {}, noRepositoryChange: ['tk_one'], gh: fakeGh({ [list]: [{ number: 12, state: 'OPEN', labels: [] }] }) });
+  assert.deepEqual(open.linkedDrift, []);
+  const stale = planGithub({ links: linked, tickets: done, released: {}, noRepositoryChange: ['tk_one'], gh: fakeGh({ [list]: [{ number: 12, state: 'CLOSED', labels: [{ name: 'status:in-progress' }] }] }) });
+  assert.deepEqual(stale.linkedDrift[0].actions, [{ type: 'removeLabel', label: 'status:in-progress' }]);
+});
+
+test('a no-change ticket sharing an issue defers to the other linked tickets (SQ-527)', () => {
+  const links = [...linked, { ticketId: 'tk_two', ref: 'SQ-85', provider: 'github', repo: 'owner/repo', number: 12 }];
+  const active = planGithub({ links, tickets: [...done, { id: 'tk_two', ref: 'SQ-85', status: 'doing' }], released: {}, noRepositoryChange: ['tk_one'], gh: fakeGh({ [list]: [{ number: 12, state: 'CLOSED', labels: [] }] }) });
+  assert.deepEqual(active.linkedDrift[0].actions, [{ type: 'addLabel', label: 'status:in-progress' }, { type: 'reopen' }]);
+  const shipped = planGithub({ links, tickets: [...done, { id: 'tk_two', ref: 'SQ-85', status: 'done' }], released: { tk_two: { version: 'v4.31.0' } }, noRepositoryChange: ['tk_one'], gh: fakeGh({ [list]: [{ number: 12, state: 'OPEN', labels: [] }], [comments]: [] }) });
+  assert.deepEqual(shipped.linkedDrift[0].actions.map((action: any) => action.type), ['comment', 'close']);
+  assert.match((shipped.linkedDrift[0].actions[0] as any).body, /Fixed in v4\.31\.0/);
+});
+
 // --- Issue mirror (SQ-98) ---------------------------------------------------
 
 const {

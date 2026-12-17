@@ -212,3 +212,53 @@ test('audit warns in plain words that a no-change ticket leaves its linked issue
   );
   assert.equal(report.warnings.some((warning: string) => /cannot be determined/.test(warning)), false);
 });
+
+// SQ-527: the operator closes a no-change ticket's issue by hand, as the SQ-526
+// warning says. The audit (and cut.mjs's `audit --apply` after a push) must not
+// then propose reopening it.
+function spikeAudit(issueState: 'OPEN' | 'CLOSED', apply = false) {
+  const { git } = localGit();
+  const spike = activeTicket({ id: 'tk_204', ref: 'SQ-204', status: 'done', dispatch: { readonly: true } });
+  const links = [{ ticketId: 'tk_204', ref: 'SQ-204', provider: 'github', repo: 'owner/repo', number: 21 }];
+  const ghCalls: string[] = [];
+  const gh = (_program: string, args: string[]) => {
+    ghCalls.push(args.join(' '));
+    if (args[0] === 'issue' && args[1] === 'list') return JSON.stringify([{ number: 21, state: issueState, labels: [], title: 'spike' }]);
+    throw new Error(`unexpected gh ${args.join(' ')}`);
+  };
+  return { report: auditReport({ tickets: [spike], links, git, gh, repo: 'owner/repo' }, apply), ghCalls };
+}
+
+test('a done no-change ticket whose linked issue was closed by hand gets no drift proposal (no reopen)', () => {
+  const { report } = spikeAudit('CLOSED');
+  assert.deepEqual(report.linkedDrift, [], JSON.stringify(report.linkedDrift));
+
+  const applied = spikeAudit('CLOSED', true);
+  assert.deepEqual(applied.report.applied, []);
+  assert.equal(applied.ghCalls.some((call) => /^issue (reopen|close|edit|comment)/.test(call)), false, applied.ghCalls.join('\n'));
+});
+
+test('a done no-change ticket whose linked issue is still open gets only the hand-close warning, never an auto-close', () => {
+  const { report } = spikeAudit('OPEN');
+  assert.deepEqual(report.linkedDrift, [], JSON.stringify(report.linkedDrift));
+  assert.ok(report.warnings.includes('SQ-204: made no repository change, so no release closes its linked issue; close #21 by hand if the work is finished.'));
+
+  const applied = spikeAudit('OPEN', true);
+  assert.deepEqual(applied.report.applied, []);
+  assert.equal(applied.ghCalls.some((call) => /^issue (reopen|close|edit|comment)/.test(call)), false, applied.ghCalls.join('\n'));
+});
+
+test('a delivered but unreleased done ticket still proposes reopening its closed linked issue', () => {
+  const { git } = localGit({ tags: '' });
+  const delivered = activeTicket({ id: 'tk_300', ref: 'SQ-300', status: 'done', submission: localModeSubmission({ resultingHead: 'abc1234' }) });
+  const links = [{ ticketId: 'tk_300', ref: 'SQ-300', provider: 'github', repo: 'owner/repo', number: 30 }];
+  const gh = (_program: string, args: string[]) => {
+    if (args[0] === 'issue' && args[1] === 'list') return JSON.stringify([{ number: 30, state: 'CLOSED', labels: [], title: 'fix' }]);
+    throw new Error(`unexpected gh ${args.join(' ')}`);
+  };
+
+  const report = auditReport({ tickets: [delivered], links, git, gh, repo: 'owner/repo' });
+
+  assert.equal(report.linkedDrift.length, 1);
+  assert.deepEqual(report.linkedDrift[0].actions, [{ type: 'addLabel', label: 'status:in-testing' }, { type: 'reopen' }]);
+});
