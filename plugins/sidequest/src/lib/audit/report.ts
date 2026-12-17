@@ -92,6 +92,7 @@ function auditReport(input: AuditInput, apply = false): AuditReport {
 
   const linkedTicketIds = new Set(input.links.filter((link) => link.provider === 'github').map((link) => link.ticketId));
   const released = new Map<string, { version: string }>();
+  const noRepositoryChange = new Set<string>();
   const releaseByCommit = new Map<string, any>();
   for (const ticket of tickets) {
     if (ticket.status !== 'done' || !linkedTicketIds.has(String(ticket.id))) continue;
@@ -102,6 +103,7 @@ function auditReport(input: AuditInput, apply = false): AuditReport {
     if (commit) releaseByCommit.set(commit, result);
     if (result && result.version && ticket.id) released.set(String(ticket.id), { version: `v${result.version}` });
     else if (result?.reason === 'no_repository_change' && ticket.ref) {
+      noRepositoryChange.add(String(ticket.id));
       const issues = input.links
         .filter((link) => link.provider === 'github' && link.ticketId === String(ticket.id))
         .map((link) => `#${link.number}`);
@@ -118,7 +120,7 @@ function auditReport(input: AuditInput, apply = false): AuditReport {
     evidenceUnavailable = true;
     warnings.push(`GitHub project remote unavailable; untracked issue scan skipped: ${evidenceError(input.git, 'origin remote unavailable')}.`);
   }
-  const plan = planGithub({ links: input.links, tickets, released, gh: input.gh, ...(input.repo ? { repo: input.repo } : {}) });
+  const plan = planGithub({ links: input.links, tickets, released, noRepositoryChange, gh: input.gh, ...(input.repo ? { repo: input.repo } : {}) });
   if (plan.evidenceUnavailable) evidenceUnavailable = true;
   warnings.push(...plan.warnings);
   const applied = apply ? [...applyGithub(plan, input.gh)] : [];
