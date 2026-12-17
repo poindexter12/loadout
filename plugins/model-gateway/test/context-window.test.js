@@ -1359,7 +1359,8 @@ test('semver helpers compare numerically, and the proxy version floor is gone (S
 // backend window is under 200000 would overflow upstream before Claude Code
 // compacted. Such rows are never advertised: they are absent from the shim's
 // id list and the doctor window table, and doctor and `copilot-models refresh`
-// name them. The 400k row keeps its `[1m]` alias and backend window.
+// name them. The 400k row keeps its backend window; SQ-523 dropped its `[1m]`
+// alias, so its client window is 200000.
 test('SQ-521: Copilot rows under the 200k client window stay out of the advertised ids and the doctor table, and doctor names them', async (t) => {
   const { writeAccountPin } = require(path.join(__dirname, '..', 'lib', 'account-pin.js'));
   const { refreshCopilotModels } = require(path.join(__dirname, '..', 'lib', 'copilot-catalog.js'));
@@ -1409,25 +1410,92 @@ test('SQ-521: Copilot rows under the 200k client window stay out of the advertis
   assert.match(written[0], /^copilot models: 1 listed for window-octo \(3 in /, written.join('\n'));
   assert.ok(written[0].includes('; 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000))'), written[0]);
 
-  // The shim advertises only the 400k row, with its [1m] alias unchanged.
+  // The shim advertises only the 400k row, with no [1m] alias (SQ-523).
   const liveIds = copilotCatalogRoster({ stateDir }).ids.map((id) => gatewayModel(id, 'copilot').id);
-  assert.deepEqual(liveIds, ['copilot-gpt-5.4[1m]']);
+  assert.deepEqual(liveIds, ['copilot-gpt-5.4']);
   assert.deepEqual(gatewayModel('copilot-gpt-5.4', 'copilot'), {
-    id: 'copilot-gpt-5.4[1m]', display_name: 'Copilot · gpt-5.4', type: 'model', max_input_tokens: 400000,
+    id: 'copilot-gpt-5.4', display_name: 'Copilot · gpt-5.4', type: 'model', max_input_tokens: 400000,
   });
 
   // The doctor window table never shows a Copilot row whose client window
   // exceeds its backend window below the 200k floor.
   const copilotRows = modelWindowPolicyRows(liveIds).filter((policyRow) => policyRow.backend === 'copilot');
   assert.deepEqual(copilotRows.map((policyRow) => [policyRow.backendId, policyRow.pickerId, policyRow.backendWindow]), [
-    ['gpt-5.4', 'copilot-gpt-5.4[1m]', 400000],
+    ['gpt-5.4', 'copilot-gpt-5.4', 400000],
   ]);
   for (const policyRow of copilotRows) {
-    if (!policyRow.pickerId.endsWith('[1m]')) assert.ok(policyRow.clientWindow <= policyRow.backendWindow, JSON.stringify(policyRow));
+    assert.ok(policyRow.clientWindow <= policyRow.backendWindow, JSON.stringify(policyRow));
   }
 
   // doctor's Copilot line counts the listed row and names the hidden ones.
   const line = await copilotDoctorLine({ stateDir, fetchImpl });
   assert.equal(line, 'copilot: window-octo (individual), 1 models; 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000)');
   assert.equal(line.includes(githubToken) || line.includes('sq521-bearer'), false);
+});
+// SQ-523: Claude Code gives an id ending in `[1m]` a 1000000-token client
+// window and, with no autoCompactWindow cap, compacts about 33k below it.
+// Copilot has no synthetic-413 sentry, so a 264k or 400k seat row carrying
+// `[1m]` let a session grow past the real window before Claude Code compacted.
+// Such rows now keep the plain id and its 200000 client window; a row at 1M
+// keeps `[1m]`. Codex rows keep the `> 200000` rule behind their sentry.
+test('SQ-523: Copilot seat rows under 1M never advertise a client window above their backend window; the 1M row keeps [1m]', async (t) => {
+  const { writeAccountPin } = require(path.join(__dirname, '..', 'lib', 'account-pin.js'));
+  const { refreshCopilotModels } = require(path.join(__dirname, '..', 'lib', 'copilot-catalog.js'));
+  const { copilotCatalogRoster, gatewayModel } = require(path.join(__dirname, '..', 'lib', 'catalog.js'));
+  const { modelWindowPolicyRows } = require(COMMANDS);
+  const { CLIENT_LONG_CONTEXT_WINDOW, gatewayClientModelId, registerCopilotCacheModels, resolveGatewayModelPolicy } = require(RUNTIME);
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sq523-copilot-window-'));
+  t.after(() => {
+    registerCopilotCacheModels([]);
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+  writeAccountPin({
+    stateDir,
+    provider: 'copilot',
+    record: { provider: 'copilot', host: 'github.com', githubLogin: 'window-octo', githubUserId: 5230, pinnedAt: '2026-12-17T00:00:00.000Z' },
+  });
+  const row = (id, window) => ({
+    id, name: id, vendor: 'test', capabilities: { type: 'chat', limits: { max_context_window_tokens: window, max_output_tokens: 4096 }, supports: { tool_calls: true } },
+  });
+  const seat = { data: [row('claude-fable-5.1', 264000), row('gpt-5.4', 400000), row('gemini-4-hydrogen', 1000000)] };
+  const fetchImpl = async (url) => (new URL(url).pathname === '/models'
+    ? new Response(JSON.stringify(seat), { status: 200, headers: { 'content-type': 'application/json' } })
+    : new Response('{}', { status: 404 }));
+  await refreshCopilotModels({
+    stateDir, fetchImpl, now: Date.now(),
+    session: { bearer: 'tid=sq523-bearer', apiBase: 'https://api.individual.githubcopilot.test', githubLogin: 'window-octo', expiresAt: Date.now() + 3600000 },
+  });
+
+  const liveIds = copilotCatalogRoster({ stateDir }).ids.map((id) => gatewayModel(id, 'copilot').id).sort();
+  assert.deepEqual(liveIds, ['copilot-claude-fable-5.1', 'copilot-gemini-4-hydrogen[1m]', 'copilot-gpt-5.4']);
+  assert.equal(CLIENT_LONG_CONTEXT_WINDOW, 1000000);
+  assert.equal(gatewayClientModelId('copilot-claude-fable-5.1'), 'copilot-claude-fable-5.1');
+  assert.equal(gatewayClientModelId('copilot-gpt-5.4'), 'copilot-gpt-5.4');
+  assert.equal(gatewayClientModelId('copilot-gemini-4-hydrogen'), 'copilot-gemini-4-hydrogen[1m]');
+  // A [1m] id the client already saved still routes to the same upstream row.
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.4[1m]').backendId, 'gpt-5.4');
+  assert.equal(resolveGatewayModelPolicy('copilot-gpt-5.4[1m]').pickerAlias, 'copilot-gpt-5.4');
+
+  // The doctor window table derives the client window from the id the way
+  // Claude Code does: 1000000 with [1m], otherwise 200000.
+  const rows = Object.fromEntries(modelWindowPolicyRows(liveIds)
+    .filter((policyRow) => policyRow.backend === 'copilot')
+    .map((policyRow) => [policyRow.backendId, policyRow]));
+  assert.deepEqual(Object.keys(rows).sort(), ['claude-fable-5.1', 'gemini-4-hydrogen', 'gpt-5.4']);
+  for (const id of ['claude-fable-5.1', 'gpt-5.4']) {
+    assert.equal(rows[id].clientWindow, 200000, id);
+    assert.ok(rows[id].clientWindow <= rows[id].backendWindow, JSON.stringify(rows[id]));
+    // Uncapped, Claude Code compacts about 33k below the client window, which
+    // is below the real window.
+    assert.ok(rows[id].clientWindow - 33000 < rows[id].backendWindow, JSON.stringify(rows[id]));
+  }
+  assert.equal(rows['claude-fable-5.1'].backendWindow, 264000);
+  assert.equal(rows['gpt-5.4'].backendWindow, 400000);
+  assert.deepEqual([rows['gemini-4-hydrogen'].pickerId, rows['gemini-4-hydrogen'].clientWindow, rows['gemini-4-hydrogen'].backendWindow],
+    ['copilot-gemini-4-hydrogen[1m]', 1000000, 1000000]);
+
+  // Codex rows are unchanged: their sentry compacts below the backend window,
+  // so a 400k cached Codex row still gets [1m].
+  assert.equal(gatewayClientModelId('gpt-5.2'), 'claude-gpt-5.2[1m]');
+  assert.equal(gatewayClientModelId('claude-grok-4.5'), 'claude-grok-4.5[1m]');
 });
