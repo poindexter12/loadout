@@ -83,7 +83,10 @@ function auditReport(input, apply = false) {
     const result = commit && releaseByCommit.has(commit) ? releaseByCommit.get(commit) : releasedIn(ticket, input.git);
     if (commit) releaseByCommit.set(commit, result);
     if (result && result.version && ticket.id) released.set(String(ticket.id), { version: `v${result.version}` });
-    else if (result?.reason === "delivery_commit_unavailable" && ticket.ref) warnings.push(`${ticket.ref}: delivery commit unavailable; release status cannot be determined.`);
+    else if (result?.reason === "no_repository_change" && ticket.ref) {
+      const issues = input.links.filter((link) => link.provider === "github" && link.ticketId === String(ticket.id)).map((link) => `#${link.number}`);
+      warnings.push(`${ticket.ref}: made no repository change, so no release closes its linked issue; close ${issues.join(", ") || "it"} by hand if the work is finished.`);
+    } else if (result?.reason === "delivery_commit_unavailable" && ticket.ref) warnings.push(`${ticket.ref}: delivery commit unavailable; release status cannot be determined.`);
     else if (result?.reason === "git_evidence_unavailable") {
       evidenceUnavailable = true;
       warnings.push(`${ticket.ref}: git evidence unavailable; release status cannot be determined: ${evidenceError(input.git, "git command failed")}.`);

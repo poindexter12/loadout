@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-const { findLandedFixes, releasedIn } = require('../lib/audit/local');
+const { deliveryCommit, findLandedFixes, releasedIn } = require('../lib/audit/local');
+const { auditReport } = require('../lib/audit/report');
 
 function log(records: Array<{ sha: string; date: string; subject: string; body?: string }>) {
   return records.map((record) => `${record.sha}\x1f${record.date}\x1f${record.subject}\x1f${record.body || ''}\x1e`).join('');
@@ -120,8 +121,9 @@ test('releasedIn returns the earliest containing tag with one bounded lookup', (
 
 test('releasedIn explains a done ticket without a recoverable delivery commit', () => {
   const { git, calls } = localGit();
+  const submittedOnly = activeTicket({ status: 'done', submission: { commit: 'abc1234', commits: ['abc1234'] } });
 
-  assert.deepEqual(releasedIn(activeTicket({ status: 'done' }), git), {
+  assert.deepEqual(releasedIn(submittedOnly, git), {
     version: null,
     tag: null,
     reason: 'delivery_commit_unavailable',
@@ -137,4 +139,76 @@ test('releasedIn returns null rather than throwing when tag lookup fails', () =>
     tag: null,
     reason: 'git_evidence_unavailable',
   });
+});
+
+// SQ-526: a local-mode integration (the SQ-281 shape) recorded its landing only
+// as integration.resultingHead / pinnedCommit under a successful outcome.
+function localModeSubmission(integration: Record<string, unknown>) {
+  return {
+    commit: 'pin0001',
+    commits: ['pin0001'],
+    integratedAt: '2026-10-13T00:30:17.843Z',
+    integration: { mode: 'merge', targetBranch: 'main', outcome: 'verified', ...integration },
+  };
+}
+
+test('releasedIn reports the release of a local-mode integration recorded only as resultingHead', () => {
+  const { git, calls } = localGit({ tags: 'v4.29.0\nv4.30.0\n' });
+  const ticket = activeTicket({ status: 'done', submission: localModeSubmission({ resultingHead: 'abc1234' }) });
+
+  assert.equal(deliveryCommit(ticket), 'abc1234');
+  assert.deepEqual(releasedIn(ticket, git), { version: '4.29.0', tag: 'v4.29.0' });
+  assert.deepEqual(calls.filter((args) => args[0] === 'tag'), [['tag', '--contains', 'abc1234', '--list', 'v*', '--sort=creatordate']]);
+});
+
+test('deliveryCommit prefers resultingHead, then pinnedCommit, for a delivered integration', () => {
+  assert.equal(deliveryCommit({ submission: localModeSubmission({ pinnedCommit: 'pin0001', resultingHead: 'head001' }) }), 'head001');
+  assert.equal(deliveryCommit({ submission: localModeSubmission({ pinnedCommit: 'pin0002' }) }), 'pin0002');
+  assert.equal(deliveryCommit({ submission: localModeSubmission({ outcome: 'delivered', resultingHead: 'head002' }) }), 'head002');
+  assert.equal(
+    deliveryCommit({ submission: localModeSubmission({ deliveryCommit: 'dlv0001', resultingHead: 'head003' }) }),
+    'dlv0001',
+    'a recorded deliveryCommit still wins over the local-mode fallback',
+  );
+});
+
+test('deliveryCommit falls back to the last submitted commit of an integrated submission', () => {
+  const submission = { commit: 'c2', commits: ['c1', 'c2'], integratedAt: '2026-10-13T00:30:17.843Z' };
+  assert.equal(deliveryCommit({ submission }), 'c2');
+});
+
+test('deliveryCommit returns null for a submission that was never integrated', () => {
+  assert.equal(deliveryCommit({ submission: { commit: 'c1', commits: ['c1'] } }), null);
+  for (const outcome of ['failed', 'abandoned', 'superseded', 'pending', 'awaiting-merge']) {
+    const submission = { commit: 'c1', commits: ['c1'], integratedAt: '2026-10-13T00:30:17.843Z', integration: { outcome, pinnedCommit: 'c1', resultingHead: 'h1' } };
+    assert.equal(deliveryCommit({ submission }), null, `outcome ${outcome} is not a delivery`);
+  }
+});
+
+test('releasedIn says a read-only or submission-less done ticket made no repository change', () => {
+  const { git, calls } = localGit();
+  const noChange = { version: null, tag: null, reason: 'no_repository_change' };
+
+  assert.deepEqual(releasedIn(activeTicket({ status: 'done', dispatch: { readonly: true } }), git), noChange);
+  assert.deepEqual(releasedIn(activeTicket({ status: 'done', readonlyOverride: true }), git), noChange);
+  assert.deepEqual(releasedIn(activeTicket({ status: 'done' }), git), noChange);
+  assert.deepEqual(calls, []);
+});
+
+test('audit warns in plain words that a no-change ticket leaves its linked issue open', () => {
+  const { git } = localGit();
+  const spike = activeTicket({ id: 'tk_204', ref: 'SQ-204', status: 'done', dispatch: { readonly: true } });
+  const links = [{ ticketId: 'tk_204', ref: 'SQ-204', provider: 'github', repo: 'owner/repo', number: 21 }];
+  const gh = (_program: string, args: string[]) => {
+    if (args[0] === 'issue' && args[1] === 'list') return JSON.stringify([{ number: 21, state: 'OPEN', labels: [], title: 'spike' }]);
+    throw new Error(`unexpected gh ${args.join(' ')}`);
+  };
+
+  const report = auditReport({ tickets: [spike], links, git, gh, repo: 'owner/repo' });
+
+  assert.ok(
+    report.warnings.includes('SQ-204: made no repository change, so no release closes its linked issue; close #21 by hand if the work is finished.'),
+    report.warnings.join('\n'),
+  );
+  assert.equal(report.warnings.some((warning: string) => /cannot be determined/.test(warning)), false);
 });
