@@ -1980,9 +1980,20 @@ function runWorker() {
 
     if (req.method === 'GET' && pathOnly === '/v1/models') {
       counters.models++;
+      const serve = () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ data: modelCache.data, has_more: false }));
+      };
+      // SQ-522: `?refresh=1` re-reads the rosters before answering. The CLI's
+      // catalog writer asks for it: a stale answer right after
+      // `copilot-models refresh` left catalog.json short of rows the shim
+      // advertised a minute later. Claude Code's own fetch stays stale-first.
+      if (/(?:^|&)refresh=1(?:&|$)/.test(req.url.split('?')[1] || '')) {
+        refreshModels().catch(() => { /* serve whatever is cached */ }).then(serve);
+        return;
+      }
       if (Date.now() - modelCache.at > 60000) refreshModels(); // serve stale, refresh behind
-      res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ data: modelCache.data, has_more: false }));
+      return serve();
     }
 
     if (req.method === 'HEAD') { res.writeHead(200); return res.end(); }

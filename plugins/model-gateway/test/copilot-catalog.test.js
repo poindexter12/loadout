@@ -523,3 +523,134 @@ test('SQ-521: a seat whose every usable row is under the floor lists nothing and
     'The pinned Copilot account (work-octo) lists no models: 2 hidden (context window under the 200000-token client window): gpt-3.5-turbo (16384), gpt-4o (128000). Claude Code would overflow them before it auto-compacts.',
   );
 });
+
+// SQ-522: catalog.json (what sidequest dispatch reads) must list every Copilot
+// row the shim advertises to Claude Code. The live check showed doctor's
+// `models advertised to Claude Code: 39` and `copilot: ..., 39 models` next to
+// `catalog: 36 models`. Cause: writeCatalog builds catalog.json from the
+// running shim's /v1/models, which serves its in-memory list stale for up to
+// 60s and only refreshes behind the response. A `copilot-models refresh` (or
+// login) that changes the listable rows, here three opted-in policy rows, then
+// rewrote catalog.json from the pre-refresh list. The fixture seat below is a
+// spawned shim in a sandbox home with a pin and copilot-models.json only:
+// listing needs no network, and nothing reaches GitHub or Copilot.
+const SQ522_ACCOUNT = { githubLogin: 'catalog-octo', githubUserId: 5222 };
+function sq522Seat({ optedIn }) {
+  const row = (id, name, contextWindow, gated) => ({
+    id, name, vendor: 'Fixture', endpoints: ['chat'], contextWindow, maxOutput: 16000, tools: true, vision: false,
+    policyState: gated && !optedIn ? 'disabled' : 'enabled',
+  });
+  return [
+    row('claude-sonnet-4.5', 'Claude Sonnet 4.5', 200000, false),
+    row('gpt-5.2', 'GPT-5.2', 400000, false),
+    row('gemini-2.5-pro', 'Gemini 2.5 Pro', 1000000, false),
+    row('claude-opus-4.1', 'Claude Opus 4.1', 200000, true),
+    row('gpt-5.2-codex', 'GPT-5.2-Codex', 400000, true),
+    row('grok-code-fast-1', 'Grok Code Fast 1', 256000, true),
+  ];
+}
+
+function sq522Write(stateDir, models) {
+  fs.writeFileSync(
+    path.join(stateDir, 'copilot-models.json'),
+    `${JSON.stringify({ fetchedAt: Date.now(), githubLogin: SQ522_ACCOUNT.githubLogin, models }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+}
+
+function sq522Get(port, pathname) {
+  return new Promise((resolve, reject) => {
+    const req = require('node:http').get({ host: '127.0.0.1', port, path: pathname, timeout: 5000 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode, body }));
+    });
+    req.on('timeout', () => req.destroy(new Error(`GET ${pathname} timed out`)));
+    req.on('error', reject);
+  });
+}
+
+function sq522Cli(environment, port, argv) {
+  return new Promise((resolve, reject) => {
+    const child = require('node:child_process').spawn(
+      process.execPath,
+      [path.join(__dirname, '..', 'bin', 'model-gateway.js'), ...argv],
+      { env: { ...environment, CODEX_GATEWAY_PORT: String(port), CODEX_GATEWAY_WORKER_PORT: String(port) }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('exit', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test('SQ-522: catalog.json lists every Copilot row the shim advertises after the seat\'s listable rows change', async (t) => {
+  const { gatewayTestEnvironment, startGateway } = require('./support.js');
+  const environment = gatewayTestEnvironment(t);
+  const stateDir = path.join(environment.HOME, '.claude', 'model-gateway');
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  pinTo(stateDir, SQ522_ACCOUNT);
+  sq522Write(stateDir, sq522Seat({ optedIn: false }));
+  t.after(() => registerCopilotCacheModels([]));
+
+  const { port } = await startGateway(t, 'serve-shim', environment, { codexAccount: false });
+  // Let the shim's boot refresh finish, so its list is the pre-opt-in one.
+  const copilotRows = (body) => JSON.parse(body).data.map((row) => row.id).filter((id) => id.startsWith('copilot-')).sort();
+  const before = ['copilot-claude-sonnet-4.5', 'copilot-gemini-2.5-pro[1m]', 'copilot-gpt-5.2[1m]'];
+  const deadline = Date.now() + 10000;
+  let served;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    served = copilotRows((await sq522Get(port, '/v1/models')).body);
+  } while (JSON.stringify(served) !== JSON.stringify(before) && Date.now() < deadline);
+  assert.deepEqual(served, before);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  // The three policy rows are opted in, as `copilot-models refresh` writes it.
+  sq522Write(stateDir, sq522Seat({ optedIn: true }));
+  const expected = [
+    'copilot-claude-opus-4.1', 'copilot-claude-sonnet-4.5', 'copilot-gemini-2.5-pro[1m]',
+    'copilot-gpt-5.2-codex[1m]', 'copilot-gpt-5.2[1m]', 'copilot-grok-code-fast-1[1m]',
+  ];
+  // doctor's `copilot: <login> (<seat>), N models` count.
+  assert.equal(listCopilotModels({ stateDir }).length, expected.length);
+
+  const written = await sq522Cli(environment, port, ['catalog', '--refresh', '--json']);
+  assert.equal(written.code, 0, written.stderr);
+  const catalog = JSON.parse(written.stdout.trim().split('\n').pop());
+  const onDisk = JSON.parse(fs.readFileSync(path.join(stateDir, 'catalog.json'), 'utf8'));
+  const catalogRows = (doc) => doc.models.filter((row) => row.provider === 'copilot').map((row) => row.id).sort();
+  // The catalog carries all six ids, [1m] markers included, and the shim
+  // advertises the same six, so dispatch sees exactly what Claude Code sees.
+  assert.deepEqual(catalogRows(onDisk), expected);
+  assert.deepEqual(catalogRows(catalog), expected);
+  const advertised = copilotRows((await sq522Get(port, '/v1/models')).body);
+  assert.deepEqual(advertised, catalogRows(onDisk));
+  assert.equal(JSON.parse((await sq522Get(port, '/healthz')).body).models, onDisk.models.length);
+  assert.equal(
+    onDisk.models.find((row) => row.id === 'copilot-gpt-5.2-codex[1m]')?.label,
+    'Copilot · GPT-5.2-Codex',
+  );
+});
+
+test('SQ-522: doctor names the advertised rows catalog.json is missing, and says nothing when they agree', () => {
+  const { catalogDriftNote } = require('../lib/commands.js');
+  const catalog = { models: [{ id: 'copilot-claude-sonnet-4.5' }, { id: 'copilot-gpt-5.2' }, { id: 'copilot-retired-row' }] };
+  const live = [
+    { id: 'copilot-claude-sonnet-4.5' }, { id: 'copilot-gpt-5.2[1m]' }, { id: 'copilot-claude-opus-4.1' },
+    // The dispatch row and native Anthropic ids never go in catalog.json.
+    { id: 'claude-codex-auto' }, { id: 'claude-opus-5[1m]' },
+  ];
+  assert.equal(
+    catalogDriftNote(catalog, live, { cliPath: '/cli.js' }),
+    '; OUT OF DATE: missing 2 models the shim advertises (copilot-gpt-5.2[1m], copilot-claude-opus-4.1), so sidequest dispatch cannot see them; run `node "/cli.js" catalog --refresh`',
+  );
+  // A row the catalog keeps after the shim dropped it is mergeSubsetCatalog's
+  // deliberate preservation, not drift.
+  assert.equal(catalogDriftNote(catalog, live.slice(0, 1)), '');
+  assert.equal(catalogDriftNote(catalog, null), '');
+  assert.equal(catalogDriftNote(null, live), '');
+});
