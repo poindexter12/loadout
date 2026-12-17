@@ -309,6 +309,17 @@ const COPILOT_DEFAULT_WINDOW = 128000;
 // keeps it in the cache but does not list it. A row with no recorded window
 // would fall to COPILOT_DEFAULT_WINDOW, which is below this floor too.
 const COPILOT_ADVERTISED_WINDOW_FLOOR = CODEX_UNKNOWN_MODEL_WINDOW;
+// SQ-523: the client window Claude Code gives an id ending in `[1m]`. It
+// auto-compacts about 33k below it unless an explicit autoCompactWindow caps it
+// lower. A `copilot-*` row gets `[1m]` only when its backend window is at least
+// this big. A 264k or 400k row with `[1m]` would let a session without a
+// compact cap grow past the real window, and Copilot has no synthetic-413
+// sentry to compact it first. Such a row keeps the plain id and its 200000
+// client window, which compacts at about 167k, below every listed row's
+// backend window (the floor above hides anything smaller). Codex rows keep the
+// `> 200000` rule: their sentry compacts 40k below the backend window. The
+// static Grok row is not changed here (see the US-11 story log for SQ-523).
+const CLIENT_LONG_CONTEXT_WINDOW = 1000000;
 let copilotCacheModels = new Map();
 
 function registerCopilotCacheModels(models) {
@@ -343,7 +354,7 @@ function copilotPolicy(id) {
     measurement: cached?.contextWindow
       ? 'unmeasured; window from the pinned GitHub login\'s copilot-models.json'
       : 'unmeasured default for Copilot rows absent from copilot-models.json',
-    pickerAlias: window > CODEX_UNKNOWN_MODEL_WINDOW
+    pickerAlias: window >= CLIENT_LONG_CONTEXT_WINDOW
       ? `${COPILOT_PREFIX}${upstreamId}[1m]`
       : `${COPILOT_PREFIX}${upstreamId}`,
     advertisedWindow: window,
@@ -595,7 +606,7 @@ module.exports = {
   PROJECT_WIRING_REGISTRY_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_FAILURE_PATH, SHIM_PORT, SOCKET_PATH, STATE,
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
-  COPILOT_ADVERTISED_WINDOW_FLOOR, COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
+  CLIENT_LONG_CONTEXT_WINDOW, COPILOT_ADVERTISED_WINDOW_FLOOR, COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
   registerCopilotCacheModels,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,

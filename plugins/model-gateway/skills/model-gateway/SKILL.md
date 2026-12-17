@@ -205,8 +205,12 @@ Other commands:
   another account: the user logs in again as the pinned account, or `--replace` if they say so). `doctor`
   never starts a device flow, and the Copilot line never changes its exit code.
 
-Model ids are `copilot-<upstream id>`, with a `[1m]` alias when the cached window is over 200k (the suffix
-is stripped before routing). The list is the seat's own: a model whose Copilot policy is not `enabled` is
+Model ids are `copilot-<upstream id>`, with a `[1m]` alias only when the cached window is at least 1000000
+(the suffix is stripped before routing). This is not the Codex rule (`[1m]` over 200k): `[1m]` gives Claude
+Code a 1M client window, uncapped compaction near 967k, and Copilot has no synthetic-413 sentry, so a 264k to
+400k row (for example `copilot-gpt-5.4`, `copilot-claude-opus-5.5`) keeps the plain id and its 200000 client
+window, compacting near 167k, below its real window. A `[1m]` id saved before this rule still routes, but
+the session keeps the 1M client window until the user re-selects the plain id. The list is the seat's own: a model whose Copilot policy is not `enabled` is
 kept in the cache but not listed until the user opts in on GitHub and runs `copilot-models refresh`, and a
 cache fetched for a different login than the pin lists nothing. A model whose context window is under
 200000 (the client window Claude Code gives an id without `[1m]`), or that reports no window, is also kept in

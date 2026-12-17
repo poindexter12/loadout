@@ -288,7 +288,10 @@ test('the shim lists only the pinned login\'s listable Copilot rows and answers 
   const gateway = await copilotGateway(t);
   const models = JSON.parse((await request(gateway.port, 'GET', '/v1/models')).body).data.map((model) => model.id);
   assert.ok(models.includes('copilot-claude-sonnet-4.5'), `${models}`);
-  assert.ok(models.includes('copilot-gpt-5.2[1m]'), `a cached window over 200k keeps the [1m] picker suffix: ${models}`);
+  // SQ-523: a 400k window is under the 1M client window [1m] would claim, so
+  // the row is advertised without the suffix.
+  assert.ok(models.includes('copilot-gpt-5.2'), `a cached 400k window gets no [1m] picker suffix: ${models}`);
+  assert.equal(models.includes('copilot-gpt-5.2[1m]'), false, `${models}`);
   // SQ-521: gpt-4.1's 128k window is under the 200k client window Claude Code
   // gives an un-suffixed id, so it is cached but not advertised. Typed by hand
   // it still routes (every request below uses it).
@@ -654,7 +657,8 @@ test('Claude Code discovery keeps every copilot-* row, not only the ones naming 
       { id: 'copilot-claude-sonnet-4.5' },
       { id: 'gpt-4o' },
     ]).map(({ id }) => id);
-    assert.deepEqual(kept, ['copilot-gpt-5.2[1m]', 'copilot-gemini-3-pro[1m]', 'copilot-claude-sonnet-4.5']);
+    // SQ-523: a 400k row's stale [1m] id is rewritten to the plain id; the 1M row keeps [1m].
+    assert.deepEqual(kept, ['copilot-gpt-5.2', 'copilot-gemini-3-pro[1m]', 'copilot-claude-sonnet-4.5']);
   } finally {
     runtime.registerCopilotCacheModels([]);
   }
