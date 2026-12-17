@@ -219,7 +219,10 @@ function ticketRank(ticket, released) {
   if (ticket.status === "doing" || ticket.status === "awaiting-user" || ticket.status === "awaiting-oracle") return 1;
   return 0;
 }
-function desiredFor(tickets, released, currentLabels) {
+function desiredFor(allTickets, released, current, noRepositoryChange) {
+  const currentLabels = current.labels;
+  const tickets = allTickets.filter((ticket) => !(ticket.status === "done" && noRepositoryChange.has(ticket.id)));
+  if (!tickets.length) return { state: current.state, labels: currentLabels.filter((label) => !label.startsWith("status:")), releasedVersion: null };
   const releases = tickets.map((ticket) => releaseFor(released, ticket.id));
   const allReleased = releases.length > 0 && releases.every(Boolean);
   const rank = Math.min(...tickets.map((ticket, index) => ticketRank(ticket, releases[index] || null)));
@@ -237,7 +240,8 @@ function releaseComment(ticketIds, refs, version) {
 ${marker}`
   };
 }
-function planGithub({ links, tickets, released, gh, repo: projectRepo }) {
+function planGithub({ links, tickets, released, noRepositoryChange, gh, repo: projectRepo }) {
+  const settled = new Set(noRepositoryChange || []);
   const ticketById = new Map(tickets.map((ticket) => [ticket.id, ticket]));
   const linksByIssue = /* @__PURE__ */ new Map();
   for (const link of links) {
@@ -273,11 +277,11 @@ function planGithub({ links, tickets, released, gh, repo: projectRepo }) {
       const linkedTickets = [...new Map(linked.map((link) => [link.ticketId, ticketById.get(link.ticketId)])).values()];
       const ticketIds = linkedTickets.map((ticket) => ticket.id).sort();
       const refs = linkedTickets.map((ticket) => ticket.ref).sort();
-      const desired = desiredFor(linkedTickets, released, issue.labels);
+      const desired = desiredFor(linkedTickets, released, issue, settled);
       const actions = [];
       for (const label of desired.labels.filter((label2) => !issue.labels.includes(label2))) actions.push(Object.freeze({ type: "addLabel", label }));
       for (const label of issue.labels.filter((label2) => label2.startsWith("status:") && !desired.labels.includes(label2))) actions.push(Object.freeze({ type: "removeLabel", label }));
-      if (desired.state === "CLOSED") {
+      if (desired.state === "CLOSED" && desired.releasedVersion) {
         const comment = releaseComment(ticketIds, refs, desired.releasedVersion);
         if (!commentsContain(gh, repo, issue.number, comment.marker)) actions.push(Object.freeze({ type: "comment", ...comment }));
         if (issue.state !== desired.state) actions.push(Object.freeze({ type: "close" }));
@@ -625,6 +629,7 @@ var require_report = __commonJS({
       }
       const linkedTicketIds = new Set(input.links.filter((link) => link.provider === "github").map((link) => link.ticketId));
       const released = /* @__PURE__ */ new Map();
+      const noRepositoryChange = /* @__PURE__ */ new Set();
       const releaseByCommit = /* @__PURE__ */ new Map();
       for (const ticket of tickets) {
         if (ticket.status !== "done" || !linkedTicketIds.has(String(ticket.id))) continue;
@@ -633,6 +638,7 @@ var require_report = __commonJS({
         if (commit) releaseByCommit.set(commit, result);
         if (result && result.version && ticket.id) released.set(String(ticket.id), { version: `v${result.version}` });
         else if (result?.reason === "no_repository_change" && ticket.ref) {
+          noRepositoryChange.add(String(ticket.id));
           const issues = input.links.filter((link) => link.provider === "github" && link.ticketId === String(ticket.id)).map((link) => `#${link.number}`);
           warnings.push(`${ticket.ref}: made no repository change, so no release closes its linked issue; close ${issues.join(", ") || "it"} by hand if the work is finished.`);
         } else if (result?.reason === "delivery_commit_unavailable" && ticket.ref) warnings.push(`${ticket.ref}: delivery commit unavailable; release status cannot be determined.`);
@@ -645,7 +651,7 @@ var require_report = __commonJS({
         evidenceUnavailable = true;
         warnings.push(`GitHub project remote unavailable; untracked issue scan skipped: ${evidenceError(input.git, "origin remote unavailable")}.`);
       }
-      const plan = planGithub2({ links: input.links, tickets, released, gh: input.gh, ...input.repo ? { repo: input.repo } : {} });
+      const plan = planGithub2({ links: input.links, tickets, released, noRepositoryChange, gh: input.gh, ...input.repo ? { repo: input.repo } : {} });
       if (plan.evidenceUnavailable) evidenceUnavailable = true;
       warnings.push(...plan.warnings);
       const applied = apply ? [...applyGithub2(plan, input.gh)] : [];

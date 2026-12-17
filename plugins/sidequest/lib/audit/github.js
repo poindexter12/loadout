@@ -81,7 +81,10 @@ function ticketRank(ticket, released) {
   if (ticket.status === "doing" || ticket.status === "awaiting-user" || ticket.status === "awaiting-oracle") return 1;
   return 0;
 }
-function desiredFor(tickets, released, currentLabels) {
+function desiredFor(allTickets, released, current, noRepositoryChange) {
+  const currentLabels = current.labels;
+  const tickets = allTickets.filter((ticket) => !(ticket.status === "done" && noRepositoryChange.has(ticket.id)));
+  if (!tickets.length) return { state: current.state, labels: currentLabels.filter((label) => !label.startsWith("status:")), releasedVersion: null };
   const releases = tickets.map((ticket) => releaseFor(released, ticket.id));
   const allReleased = releases.length > 0 && releases.every(Boolean);
   const rank = Math.min(...tickets.map((ticket, index) => ticketRank(ticket, releases[index] || null)));
@@ -99,7 +102,8 @@ function releaseComment(ticketIds, refs, version) {
 ${marker}`
   };
 }
-function planGithub({ links, tickets, released, gh, repo: projectRepo }) {
+function planGithub({ links, tickets, released, noRepositoryChange, gh, repo: projectRepo }) {
+  const settled = new Set(noRepositoryChange || []);
   const ticketById = new Map(tickets.map((ticket) => [ticket.id, ticket]));
   const linksByIssue = /* @__PURE__ */ new Map();
   for (const link of links) {
@@ -135,11 +139,11 @@ function planGithub({ links, tickets, released, gh, repo: projectRepo }) {
       const linkedTickets = [...new Map(linked.map((link) => [link.ticketId, ticketById.get(link.ticketId)])).values()];
       const ticketIds = linkedTickets.map((ticket) => ticket.id).sort();
       const refs = linkedTickets.map((ticket) => ticket.ref).sort();
-      const desired = desiredFor(linkedTickets, released, issue.labels);
+      const desired = desiredFor(linkedTickets, released, issue, settled);
       const actions = [];
       for (const label of desired.labels.filter((label2) => !issue.labels.includes(label2))) actions.push(Object.freeze({ type: "addLabel", label }));
       for (const label of issue.labels.filter((label2) => label2.startsWith("status:") && !desired.labels.includes(label2))) actions.push(Object.freeze({ type: "removeLabel", label }));
-      if (desired.state === "CLOSED") {
+      if (desired.state === "CLOSED" && desired.releasedVersion) {
         const comment = releaseComment(ticketIds, refs, desired.releasedVersion);
         if (!commentsContain(gh, repo, issue.number, comment.marker)) actions.push(Object.freeze({ type: "comment", ...comment }));
         if (issue.state !== desired.state) actions.push(Object.freeze({ type: "close" }));
