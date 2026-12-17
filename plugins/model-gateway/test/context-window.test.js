@@ -205,10 +205,10 @@ test('Codex discovery advertises client 1M aliases and forwards backend base ids
   assert.equal(codexModels['claude-gpt-5.6-sol[1m]'], 920000);
   assert.equal(codexModels['claude-gpt-5.6-luna[1m]'], 920000);
   assert.equal(codexModels['claude-gpt-6-astra[1m]'], 920000);
-  assert.ok(models.data.some(({ id }) => id === 'claude-grok-4.5[1m]'));
-  const { resolveGatewayModelPolicy } = require(RUNTIME);
+  assert.ok(models.data.some(({ id }) => id === 'claude-grok-4.5'));
+  const { resolveGatewayModelPolicy, longContextAliasAllowed } = require(RUNTIME);
   assert.equal(models.data.every(({ id }) => (
-    id.endsWith('[1m]') === (resolveGatewayModelPolicy(id).backendWindow > 200000)
+    id.endsWith('[1m]') === longContextAliasAllowed(resolveGatewayModelPolicy(id))
   )), true);
 
   await request(shimPort, 'POST', '/v1/messages', JSON.stringify({
@@ -226,11 +226,14 @@ test('window policy marks measured rows and advertises unmeasured Codex defaults
   for (const policy of Object.values(MODEL_WINDOW_POLICY)) {
     // Template-only default rows ('default', 'geminiDefault') carry a
     // pickerAliasTemplate instead of a concrete pickerAlias; the rendered
-    // alias must still mark [1m] exactly when the window exceeds 200k.
+    // alias must still mark [1m] exactly when the window exceeds 200k and
+    // either a synthetic-413 sentry guards it or the backend window covers
+    // the 1M client window [1m] gives (SQ-524).
     const alias = policy.pickerAlias ?? policy.pickerAliasTemplate.replace('{backendId}', policy.backendId);
-    assert.equal(alias.endsWith('[1m]'), policy.backendWindow > 200000);
+    assert.equal(alias.endsWith('[1m]'), policy.backendWindow > 200000
+      && (policy.sentry === 'codex-synthetic-413' || policy.backendWindow >= 1000000), policy.backendId);
   }
-  assert.equal(MODEL_WINDOW_POLICY['grok-4.5'].pickerAlias, 'claude-grok-4.5[1m]');
+  assert.equal(MODEL_WINDOW_POLICY['grok-4.5'].pickerAlias, 'claude-grok-4.5');
   assert.match(MODEL_WINDOW_POLICY.default.measurement, /^unmeasured/);
   assert.deepEqual(resolveGatewayModelPolicy('gpt-5.2'), {
     ...MODEL_WINDOW_POLICY.default,
@@ -1196,7 +1199,7 @@ test('doctor policy table includes gateway and native model rows', () => {
   assert.equal(result.status, 0, result.stderr);
   const rows = JSON.parse(result.stdout);
 
-  assert.equal(rows.some((row) => row.backendId === 'grok-4.5' && row.pickerId === 'claude-grok-4.5[1m]'), true);
+  assert.equal(rows.some((row) => row.backendId === 'grok-4.5' && row.pickerId === 'claude-grok-4.5'), true);
   assert.equal(rows.some((row) => row.backendId === 'claude-opus-5' && row.sentry === 'none'), true);
   assert.equal(rows.some((row) => row.backendId === 'claude-sonnet-5' && row.sentry === 'none'), true);
   assert.equal(rows.some((row) => row.backendId === 'claude-fable-5-1' && row.sentry === 'none'), true);
@@ -1213,11 +1216,14 @@ test('doctor detects live shim ids that differ from the policy aliases', () => {
   const matching = doctorWithStubShim([...expectedIds, 'claude-gemini-3-pro']);
   const staleIds = expectedIds.map((id) => id.replace('[1m]', ''));
   const stale = doctorWithStubShim(staleIds);
+  // Rows published without [1m] (Grok since SQ-524) are the same in both sets.
+  const longIds = expectedIds.filter((id) => id.endsWith('[1m]'));
+  assert.ok(longIds.length > 0);
 
   assert.equal(matching.status, 0, matching.stderr);
   assert.match(matching.stdout, /live shim model ids: PASS \(match the installed policy\)/);
   assert.equal(stale.status, 1);
-  assert.ok(stale.stderr.includes(`missing: ${expectedIds.join(', ')}; extra: ${staleIds.join(', ')}`), stale.stderr);
+  assert.ok(stale.stderr.includes(`missing: ${longIds.join(', ')}; extra: ${longIds.map((id) => id.replace('[1m]', '')).join(', ')}`), stale.stderr);
   assert.match(stale.stderr, /Restart the shim through the normal ensure\/setup path, then restart Claude Code sessions so the picker re-discovers\./);
 });
 
@@ -1497,5 +1503,30 @@ test('SQ-523: Copilot seat rows under 1M never advertise a client window above t
   // Codex rows are unchanged: their sentry compacts below the backend window,
   // so a 400k cached Codex row still gets [1m].
   assert.equal(gatewayClientModelId('gpt-5.2'), 'claude-gpt-5.2[1m]');
-  assert.equal(gatewayClientModelId('claude-grok-4.5'), 'claude-grok-4.5[1m]');
+});
+
+// SQ-524: the static Grok row had the SQ-523 arithmetic. A 500k backend with
+// no sentry under a [1m] id got a 1M client window, so an uncapped session
+// compacted near 967k and overflowed Grok first. It now gets the plain id and
+// a 200k client window that compacts below the backend window.
+test('the Grok row keeps a client window it cannot overflow', () => {
+  const { modelWindowPolicyRows } = require(COMMANDS);
+  const { gatewayClientModelId, resolveGatewayModelPolicy, longContextAliasAllowed } = require(RUNTIME);
+  assert.equal(gatewayClientModelId('claude-grok-4.5'), 'claude-grok-4.5');
+  assert.equal(gatewayClientModelId('claude-grok-4.5[1m]'), 'claude-grok-4.5');
+  // The pre-SQ-524 id still resolves to the same backend row.
+  assert.equal(resolveGatewayModelPolicy('claude-grok-4.5[1m]').backendId, 'grok-4.5');
+  assert.equal(resolveGatewayModelPolicy('claude-grok-4.5[1m]').backend, 'grok');
+  assert.equal(longContextAliasAllowed(resolveGatewayModelPolicy('claude-grok-4.5')), false);
+  // The rule itself: a sentry-less row needs a 1M backend for [1m]; a Codex row
+  // keeps [1m] above 200k because its sentry compacts first.
+  assert.equal(longContextAliasAllowed({ sentry: 'none', advertisedWindow: 1000000 }), true);
+  assert.equal(longContextAliasAllowed({ sentry: 'none', advertisedWindow: 999999 }), false);
+  assert.equal(longContextAliasAllowed({ sentry: 'codex-synthetic-413', advertisedWindow: 400000 }), true);
+  assert.equal(longContextAliasAllowed({ sentry: 'codex-synthetic-413', advertisedWindow: 200000 }), false);
+
+  const row = modelWindowPolicyRows().find((policyRow) => policyRow.backendId === 'grok-4.5');
+  assert.equal(row.pickerId, 'claude-grok-4.5');
+  assert.equal(row.clientWindow, 200000);
+  assert.ok(row.clientWindow - 33000 < row.backendWindow, JSON.stringify(row));
 });

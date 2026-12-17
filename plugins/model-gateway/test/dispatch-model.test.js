@@ -538,7 +538,7 @@ test('buildCatalog publishes the v4 provider-generic model contract', () => {
     },
     {
       slug: 'grok-4-5',
-      id: 'claude-grok-4.5[1m]',
+      id: 'claude-grok-4.5',
       label: 'Grok 4.5',
       provider: 'grok',
     },
@@ -629,7 +629,7 @@ test('writeCatalogFile preserves provider readiness for subset-retained models',
 
     const written = gw.writeCatalogFile(file, subset);
 
-    assert.deepEqual(written.models.map((model) => model.id), ['claude-gpt-5.6-terra[1m]', 'claude-grok-4.5[1m]']);
+    assert.deepEqual(written.models.map((model) => model.id), ['claude-gpt-5.6-terra[1m]', 'claude-grok-4.5']);
     assert.deepEqual(written.providers, readiness);
     assert.deepEqual(written.codexReadiness, written.providers.codex);
   } finally {
@@ -894,7 +894,7 @@ test('the shim keeps Claude ids on the Anthropic path and claims both id forms f
 
   const models = JSON.parse((await request(shimPort, '/v1/models')).body).data.map(({ id }) => id);
   assert.ok(models.includes('claude-gpt-5.6-luna[1m]'), `advertised: ${models.join(', ')}`);
-  assert.ok(models.includes('claude-grok-4.5[1m]'), `advertised: ${models.join(', ')}`);
+  assert.ok(models.includes('claude-grok-4.5'), `advertised: ${models.join(', ')}`);
   assert.ok(models.every((id) => id.startsWith('claude-')), 'discovery drops ids that do not start with claude');
 
   for (const model of ['claude-gpt-5.6-luna', 'claude-codex-gpt-5.6-luna', 'claude-opus-5[1m]', 'claude-sonnet-4-5', 'claude-haiku-4-5']) {
@@ -907,7 +907,7 @@ test('the shim keeps Claude ids on the Anthropic path and claims both id forms f
 });
 
 // SQ-17 made the boot catalog carry the Grok defaults so the picker did not
-// lose claude-grok-*[1m] for the first seconds after a restart. SQ-19 then
+// lose claude-grok-* for the first seconds after a restart. SQ-19 then
 // gated those rows on Grok CLI auth, because without it every request for them
 // dies at readGrokAuth and the picker shows a permanently dead row. The SQ-17
 // assertion therefore became conditional rather than absolute: Grok is still
@@ -956,7 +956,7 @@ for (const { name, seedAuth, advertised } of [
     await waitForHealthz(shimPort);
 
     const models = JSON.parse((await request(shimPort, '/v1/models')).body).data.map(({ id }) => id);
-    assert.equal(models.includes('claude-grok-4.5[1m]'), advertised, `advertised: ${models.join(', ')}`);
+    assert.equal(models.includes('claude-grok-4.5'), advertised, `advertised: ${models.join(', ')}`);
     // The pinned account's Codex rows are in the boot catalog from the start
     // (SQ-493: there is no static Codex default any more), so their presence
     // proves this is the boot catalog and not an empty or half-built list.
@@ -1002,6 +1002,6 @@ for (const { name, seedAuth, advertised } of [
     }
     assert.ok(models.some((id) => id.startsWith('claude-gemini-3-pro')), `refresh never landed; advertised: ${models.join(', ')}`);
     assert.ok(models.includes('claude-gpt-6.3-astra[1m]'), `advertised: ${models.join(', ')}`);
-    assert.equal(models.includes('claude-grok-4.5[1m]'), advertised, `advertised: ${models.join(', ')}`);
+    assert.equal(models.includes('claude-grok-4.5'), advertised, `advertised: ${models.join(', ')}`);
   });
 }

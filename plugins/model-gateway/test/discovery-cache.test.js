@@ -250,7 +250,7 @@ test('refreshModels writes the configured gateway discovery cache', async (testC
     'claude-gpt-6-astra[1m]',
     'claude-gpt-6-astra-fast[1m]',
     'claude-gpt-6-astra-ultrafast[1m]',
-    'claude-grok-4.5[1m]',
+    'claude-grok-4.5',
   ]);
   assert.deepEqual(discoveryCache.models[0], { id: 'claude-gpt-6-astra[1m]', display_name: 'GPT-6-astra (Codex)' });
 });

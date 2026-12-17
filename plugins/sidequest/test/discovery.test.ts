@@ -312,7 +312,7 @@ test('HTTP rows derive the slugs catalog.json publishes', async () => {
   const server = await startModelServer({
     data: [
       { type: 'model', id: 'claude-gpt-5.6-terra[1m]', display_name: 'GPT-5.6 Terra (Codex)' },
-      { type: 'model', id: 'claude-grok-4.5[1m]', display_name: 'Grok 4.5' },
+      { type: 'model', id: 'claude-grok-4.5', display_name: 'Grok 4.5' },
       { type: 'model', id: 'claude-gemini-3-pro', display_name: 'Gemini 3 Pro' },
     ],
   });
@@ -322,7 +322,7 @@ test('HTTP rows derive the slugs catalog.json publishes', async () => {
         discovery.discoverExternalModels().map((m) => [m.slug, m.id, m.label, m.provider, m.source]),
         [
           ['codex-gpt-5-6-terra', 'claude-gpt-5.6-terra[1m]', 'GPT-5.6 Terra (Codex)', 'codex', 'anthropic-base-url'],
-          ['grok-4-5', 'claude-grok-4.5[1m]', 'Grok 4.5', 'grok', 'anthropic-base-url'],
+          ['grok-4-5', 'claude-grok-4.5', 'Grok 4.5', 'grok', 'anthropic-base-url'],
           ['antigravity-gemini-3-pro', 'claude-gemini-3-pro', 'Gemini 3 Pro', 'antigravity', 'anthropic-base-url'],
         ],
       );

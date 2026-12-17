@@ -209,12 +209,18 @@ const MODEL_WINDOW_POLICY = Object.freeze({
     advertisedWindow: 920000,
     sentry: 'codex-synthetic-413',
   }),
+  // SQ-524: no `[1m]`. That suffix gives Claude Code a 1M client window, and
+  // an uncapped session compacts near 967k, past this 500k backend window,
+  // with no sentry to compact it first. The plain id gets the 200k client
+  // window and compacts near 167k. A saved `claude-grok-4.5[1m]` still routes
+  // (the suffix is stripped), and a Grok context overflow comes back as a 413
+  // "prompt is too long" so Claude Code compacts instead of failing.
   'grok-4.5': Object.freeze({
     backend: 'grok',
     backendId: 'grok-4.5',
     backendWindow: 500000,
     measurement: 'measured 2026-09-05 from grok-backend.js GROK_MODELS',
-    pickerAlias: 'claude-grok-4.5[1m]',
+    pickerAlias: 'claude-grok-4.5',
     advertisedWindow: 500000,
     sentry: 'none',
   }),
@@ -317,9 +323,20 @@ const COPILOT_ADVERTISED_WINDOW_FLOOR = CODEX_UNKNOWN_MODEL_WINDOW;
 // sentry to compact it first. Such a row keeps the plain id and its 200000
 // client window, which compacts at about 167k, below every listed row's
 // backend window (the floor above hides anything smaller). Codex rows keep the
-// `> 200000` rule: their sentry compacts 40k below the backend window. The
-// static Grok row is not changed here (see the US-11 story log for SQ-523).
+// `> 200000` rule: their sentry compacts 40k below the backend window. SQ-524
+// applies the same rule to every other gateway row (see longContextAliasAllowed).
 const CLIENT_LONG_CONTEXT_WINDOW = 1000000;
+
+// SQ-524: whether a gateway row may carry the `[1m]` picker alias. Only a row
+// whose backend has the synthetic-413 sentry (Codex) can take a 1M client
+// window over a smaller backend window, because the sentry compacts it first.
+// Any other row needs a backend window of at least the 1M client window, or
+// an uncapped session would grow past the real window before Claude Code
+// compacts. Every row also needs more than the 200k unknown-model window.
+function longContextAliasAllowed(policy, window = policy?.advertisedWindow) {
+  if (!policy || !(window > CODEX_UNKNOWN_MODEL_WINDOW)) return false;
+  return policy.sentry === 'codex-synthetic-413' || window >= CLIENT_LONG_CONTEXT_WINDOW;
+}
 let copilotCacheModels = new Map();
 
 function registerCopilotCacheModels(models) {
@@ -445,7 +462,7 @@ function gatewayClientModelId(id) {
   // Copilot ids keep their own `copilot-` prefix: the `claude-` fallback below
   // would turn a 128k Copilot row into an id no Copilot rule recognises.
   if (policy.backend === 'copilot') return policy.pickerAlias;
-  return gatewayAdvertisedWindow(id) > CODEX_UNKNOWN_MODEL_WINDOW
+  return longContextAliasAllowed(policy, gatewayAdvertisedWindow(id))
     ? policy.pickerAlias
     : `${PREFIX}${policy.backendId}`;
 }
@@ -607,7 +624,7 @@ module.exports = {
   STATIC_ENV_BLOCK, TRACE_HEADERS, WIRING_CONFIG_PATH, CLI_PATH, CLAUDE_CONFIG_DIR, mkdirs,
   CODEX_TIER_SUFFIX_RE, CODEX_ULTRAFAST_MODELS, codexTierVariants, registerCodexCacheWindows,
   CLIENT_LONG_CONTEXT_WINDOW, COPILOT_ADVERTISED_WINDOW_FLOOR, COPILOT_DEFAULT_WINDOW, COPILOT_PREFIX, COPILOT_TEST_HOSTS_ENV, copilotCachedModel, copilotTestSessionOptions,
-  registerCopilotCacheModels,
+  registerCopilotCacheModels, longContextAliasAllowed,
   codexAccountSetCommand, suggestedCodexHome,
   canReplaceInstalledCliPath, codexClientModelId, codexContextWindow, codexContextWindowModelId,
   gatewayAdvertisedWindow, gatewayBackendModelId, gatewayClientModelId, gatewayDiscoveryModels,
