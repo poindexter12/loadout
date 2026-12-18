@@ -603,11 +603,16 @@ function buildRouteTelemetry(req) {
   };
 }
 
+// elapsedMs() is the request's age since its headers arrived, whether or not
+// OTLP route telemetry is enabled: the Codex route-log entry (SQ-514) records
+// it as latencyMs.
 function createRouteTelemetry(req) {
+  const arrived = process.hrtime.bigint();
+  const elapsedMs = () => Math.round(Number(process.hrtime.bigint() - arrived) / 1000000);
   try {
-    return buildRouteTelemetry(req);
+    return { ...buildRouteTelemetry(req), elapsedMs };
   } catch {
-    return { setRoute() {}, finish() {} };
+    return { setRoute() {}, finish() {}, elapsedMs };
   }
 }
 
@@ -796,6 +801,10 @@ function runWorker() {
   // canonical header or metadata fallback.
   function requestRouteLog(req, backend, model, pathOnly, via = null, effort = null, identity = null, markersLength = null, inheritedFromAgentId = null) {
     if (!REQUEST_ROUTE_LOG) return;
+    writeRequestRouteEntry(requestRouteEntry(req, backend, model, pathOnly, via, effort, identity, markersLength, inheritedFromAgentId));
+  }
+
+  function requestRouteEntry(req, backend, model, pathOnly, via = null, effort = null, identity = null, markersLength = null, inheritedFromAgentId = null) {
     const sessionId = identity?.sessionId || requestSessionId(req);
     const entry = {
       at: new Date().toISOString(),
@@ -811,7 +820,51 @@ function runWorker() {
       ...(identity?.sessionSource ? { sessionSource: identity.sessionSource } : {}),
       ...(Number.isInteger(markersLength) ? { markersLength } : {}),
     };
-    writeRequestRouteEntry(entry);
+    return entry;
+  }
+
+  // SQ-514: a routed Codex request is route-logged once its outcome is known,
+  // so the audit trail says which model and which account served it. The entry
+  // is the usual one (its `at` is still the request's arrival) plus `status`
+  // (the HTTP status the client got, 499 when the client went away first),
+  // `latencyMs` (request arrival to that outcome) and `accountEmail` (the
+  // pinned Codex account's email, once forwardCodexDirect has read the pin).
+  // Never the account id and never a token. It is written from the route's
+  // telemetry finish(), which every Codex outcome calls exactly once, and
+  // codex-backend calls it before ending the response, so the entry is on disk
+  // before the client sees the last byte. A path that never reaches finish()
+  // (a throw the routing catch turns into a 500) still gets its entry when the
+  // response closes, with the status the client was sent.
+  function codexRouteLog(req, res, routeTelemetry, entryArgs) {
+    let accountEmail = null;
+    let written = false;
+    const entry = REQUEST_ROUTE_LOG ? requestRouteEntry(req, ...entryArgs) : null;
+    const write = (statusCode) => {
+      if (!entry || written) return;
+      written = true;
+      const latencyMs = routeTelemetry.elapsedMs?.();
+      writeRequestRouteEntry({
+        ...entry,
+        ...(Number.isInteger(statusCode) ? { status: statusCode } : {}),
+        ...(Number.isInteger(latencyMs) ? { latencyMs } : {}),
+        ...(accountEmail ? { accountEmail } : {}),
+      });
+    };
+    if (entry) res.once('close', () => write(res.headersSent ? res.statusCode : 499));
+    const telemetry = {
+      ...routeTelemetry,
+      setRoute: (route) => routeTelemetry.setRoute(route),
+      finish(statusCode, statusOverride = null) {
+        write(statusCode);
+        return routeTelemetry.finish(statusCode, statusOverride);
+      },
+    };
+    return {
+      telemetry,
+      setAccount(account) {
+        accountEmail = typeof account?.email === 'string' && account.email ? account.email : null;
+      },
+    };
   }
 
   function codexSessionId(req) {
@@ -868,7 +921,10 @@ function runWorker() {
     });
   }
 
-  function fireContextSentry(res, sessionId, model) {
+  // onFire(413) runs after the headers are written and before the body ends,
+  // so the caller's telemetry and route-log entry land before the client
+  // sees the response complete.
+  function fireContextSentry(res, sessionId, model, onFire = null) {
     if (!sentryPolicyFor(model)) return false;
     const state = sentrySession(sessionId, model);
     const compactTrigger = sentryModel(model).compactTrigger;
@@ -880,6 +936,7 @@ function runWorker() {
       'content-type': 'application/json',
       'content-length': Buffer.byteLength(body),
     });
+    onFire?.(413);
     res.end(body);
     return true;
   }
@@ -1474,7 +1531,7 @@ function runWorker() {
   // /v1/messages, and /v1/messages/count_tokens, which Codex has no endpoint for
   // and which is answered locally (codexBackend.estimateInputTokens: UTF-8 bytes
   // / 3 plus a flat 2000 per image, deliberately high).
-  function forwardCodexDirect({ req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry, usageCapture }) {
+  function forwardCodexDirect({ req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry, usageCapture, onAccount = null }) {
     const writeJson = (status, payload, label) => {
       const body = JSON.stringify(payload);
       routeTelemetry.finish(status, label);
@@ -1503,6 +1560,9 @@ function runWorker() {
       });
       return writeJson(401, { type: 'error', error: { type: 'authentication_error', message: `model-gateway: ${refusal}` } }, 'authentication_error');
     }
+    // The pin names the account this request will use; its email (never its
+    // id) goes into the route-log entry (SQ-514).
+    onAccount?.(account);
     const sentryModelId = parsed.model;
     const observeSentry = Boolean(sessionId) && Boolean(sentryPolicyFor(sentryModelId));
     const observer = usageCapture || observeSentry
@@ -1757,9 +1817,12 @@ function runWorker() {
             parsed.tools = sanitizeToolSchemas(parsed.tools);
             counters.codex++;
             const effectiveEffort = typeof parsed.output_config?.effort === 'string' ? parsed.output_config.effort : requestedEffort;
-            requestRouteLog(req, 'codex', parsed.model, pathOnly, dispatchVia, effectiveEffort,
-              dispatchIdentity, dispatchMarkersLength, dispatchInheritedFromAgentId);
-            routeTelemetry.setRoute({
+            const codexLog = codexRouteLog(req, res, routeTelemetry, [
+              'codex', parsed.model, pathOnly, dispatchVia, effectiveEffort,
+              dispatchIdentity, dispatchMarkersLength, dispatchInheritedFromAgentId,
+            ]);
+            const codexTelemetry = codexLog.telemetry;
+            codexTelemetry.setRoute({
               selectedModel: advertisedModel,
               effectiveModel: parsed.model,
               backend: 'codex',
@@ -1769,8 +1832,7 @@ function runWorker() {
             });
             const requestBodySessionId = requestSessionId(req);
             const sessionId = codexSessionId(req);
-            if (pathOnly === '/v1/messages' && fireContextSentry(res, sessionId, parsed.model)) {
-              routeTelemetry.finish(413);
+            if (pathOnly === '/v1/messages' && fireContextSentry(res, sessionId, parsed.model, (status) => codexTelemetry.finish(status))) {
               return;
             }
             const forwardedBody = JSON.stringify(parsed);
@@ -1789,7 +1851,9 @@ function runWorker() {
                 },
               })
               : null;
-            return forwardCodexDirect({ req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry, usageCapture });
+            return forwardCodexDirect({
+              req, res, pathOnly, parsed, advertisedModel, sessionId, routeTelemetry: codexTelemetry, usageCapture, onAccount: codexLog.setAccount,
+            });
         },
       },
       grok: {
