@@ -147,6 +147,40 @@ test('translates Responses completions and stream events to Anthropic messages',
   assert.match(frames.join(''), /"type":"message_stop"/);
 });
 
+// SQ-524: Grok has no synthetic-413 sentry, so its own context-overflow
+// errors must reach Claude Code as "prompt is too long" to trigger a compact.
+test('maps Grok context-overflow errors to a request_too_large prompt-too-long error', () => {
+  const xaiBody = { code: 'Client specified an invalid argument', error: "This model's maximum prompt length is 500000 but the request contains 612345 tokens." };
+  const overflow = grok.grokUpstreamError(400, xaiBody, 'grok-4.5');
+  assert.equal(overflow.status, 413);
+  assert.equal(overflow.body.error.type, 'request_too_large');
+  assert.match(overflow.body.error.message, /^prompt is too long: the input exceeds grok-4\.5's context window on Grok/);
+  assert.match(overflow.body.error.message, /612345 tokens/);
+  assert.equal(grok.grokUpstreamError(400, { error: { code: 'context_length_exceeded', message: 'too big' } }, 'grok-4.5').status, 413);
+  assert.equal(grok.grokUpstreamError(413, null, 'grok-4.5').status, 413);
+
+  // Other failures keep their status, type, and detail.
+  assert.deepEqual(grok.grokUpstreamError(500, { error: { message: 'boom' } }, 'grok-4.5'), {
+    status: 500, body: { type: 'error', error: { type: 'api_error', message: 'model-gateway: boom' } },
+  });
+  assert.deepEqual(grok.grokUpstreamError(401, { error: 'expired' }, 'grok-4.5').body.error, { type: 'authentication_error', message: 'model-gateway: expired' });
+  assert.equal(grok.grokUpstreamError(429, { error: { code: 'rate_limit_exceeded', message: 'slow down' } }, 'grok-4.5').status, 429);
+  assert.equal(grok.grokUpstreamError(502, null, 'grok-4.5').body.error.message, 'model-gateway: Grok upstream returned 502');
+
+  const frames = [];
+  const stream = grok.createGrokSseTransformer((frame) => frames.push(frame), 'claude-grok-4.5');
+  stream.event({ type: 'response.failed', response: { error: { code: 'context_length_exceeded', message: 'prompt exceeds the context window' } } });
+  const failed = JSON.parse(frames.join('').split('data: ')[1]);
+  assert.equal(failed.error.type, 'request_too_large');
+  assert.match(failed.error.message, /^prompt is too long: /);
+
+  frames.length = 0;
+  const other = grok.createGrokSseTransformer((frame) => frames.push(frame), 'claude-grok-4.5');
+  other.event({ type: 'error', message: 'upstream hiccup' });
+  const generic = JSON.parse(frames.join('').split('data: ')[1]);
+  assert.deepEqual(generic.error, { type: 'api_error', message: 'model-gateway: Grok upstream failed: upstream hiccup' });
+});
+
 test('translates Anthropic web search server tools and Grok web search calls', () => {
   const request = grok.translateRequest({
     tools: [
@@ -280,7 +314,11 @@ test('streams text and tool blocks in either order', () => {
   }
 });
 
-test('the shim lists and routes Grok 1M picker aliases', async (t) => {
+// SQ-524: the row is listed without [1m] (a 500k backend under a 1M client
+// window would overflow before an uncapped session compacts), a saved [1m] id
+// still routes, and an upstream context overflow comes back as a 413 that
+// Claude Code compacts on.
+test('the shim lists Grok without [1m], routes the legacy alias, and maps overflow to 413', async (t) => {
   const http = require('node:http');
   const { spawn } = require('node:child_process');
   const cli = path.join(__dirname, '..', 'bin', 'model-gateway.js');
@@ -324,7 +362,18 @@ test('the shim lists and routes Grok 1M picker aliases', async (t) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {
-      observed.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      observed.push({ headers: req.headers, body });
+      if (JSON.stringify(body.input).includes('overflow-fixture')) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'Client specified an invalid argument', error: "This model's maximum prompt length is 500000 but the request contains 612345 tokens." }));
+        return;
+      }
+      if (JSON.stringify(body.input).includes('server-fault-fixture')) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'internal fixture fault' } }));
+        return;
+      }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ id: 'resp_fixture', output: [{ type: 'message', content: [{ type: 'output_text', text: 'hello' }] }], usage: { input_tokens: 3, output_tokens: 2 } }));
     });
@@ -350,11 +399,30 @@ test('the shim lists and routes Grok 1M picker aliases', async (t) => {
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  assert.deepEqual(models.data.filter((model) => model.id.startsWith('claude-grok-')).map((model) => model.id), ['claude-grok-4.5[1m]']);
-  const response = await request(shimPort, JSON.stringify({ model: 'claude-grok-4.5[1m]', max_tokens: 10, output_config: { effort: 'high' }, messages: [{ role: 'user', content: 'hello' }] }));
+  assert.deepEqual(models.data.filter((model) => model.id.startsWith('claude-grok-')).map((model) => [model.id, model.max_input_tokens]), [['claude-grok-4.5', 500000]]);
+  const response = await request(shimPort, JSON.stringify({ model: 'claude-grok-4.5', max_tokens: 10, output_config: { effort: 'high' }, messages: [{ role: 'user', content: 'hello' }] }));
   assert.equal(response.status, 200);
   assert.equal(JSON.parse(response.body).content[0].text, 'hello');
   assert.equal(observed[0].headers['x-grok-model-override'], 'grok-4.5');
   assert.equal(observed[0].headers['x-grok-client-version'], '0.2.112');
   assert.deepEqual(observed[0].body.reasoning, { effort: 'high' });
+
+  // A session that saved the pre-SQ-524 [1m] id still routes to grok-4.5.
+  const legacy = await request(shimPort, JSON.stringify({ model: 'claude-grok-4.5[1m]', max_tokens: 10, messages: [{ role: 'user', content: 'hello' }] }));
+  assert.equal(legacy.status, 200);
+  assert.equal(observed[1].headers['x-grok-model-override'], 'grok-4.5');
+  assert.equal(observed[1].body.model, 'grok-4.5');
+
+  const overflow = await request(shimPort, JSON.stringify({ model: 'claude-grok-4.5[1m]', max_tokens: 10, messages: [{ role: 'user', content: 'overflow-fixture' }] }));
+  assert.equal(overflow.status, 413);
+  const overflowError = JSON.parse(overflow.body);
+  assert.equal(overflowError.type, 'error');
+  assert.equal(overflowError.error.type, 'request_too_large');
+  assert.match(overflowError.error.message, /^prompt is too long: /);
+  assert.match(overflowError.error.message, /maximum prompt length is 500000/);
+
+  // Any other upstream failure keeps its status and api_error type.
+  const fault = await request(shimPort, JSON.stringify({ model: 'claude-grok-4.5', max_tokens: 10, messages: [{ role: 'user', content: 'server-fault-fixture' }] }));
+  assert.equal(fault.status, 500);
+  assert.deepEqual(JSON.parse(fault.body).error, { type: 'api_error', message: 'model-gateway: internal fixture fault' });
 });

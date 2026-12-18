@@ -1421,13 +1421,13 @@ function runWorker() {
         const chunks = [];
         upstream.on('data', (chunk) => chunks.push(chunk));
         upstream.on('end', () => {
-          let detail = `Grok upstream returned ${upstream.statusCode}`;
-          try {
-            const parsed = JSON.parse(Buffer.concat(chunks).toString());
-            detail = parsed?.error?.message || (typeof parsed?.error === 'string' ? parsed.error : detail);
-          } catch {}
-          const errorBody = JSON.stringify({ type: 'error', error: { type: upstream.statusCode === 401 ? 'authentication_error' : 'api_error', message: `model-gateway: ${detail}` } });
-          clientRes.writeHead(upstream.statusCode, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(errorBody) });
+          let parsed = null;
+          try { parsed = JSON.parse(Buffer.concat(chunks).toString()); } catch {}
+          // SQ-524: a context overflow comes back as a 413 "prompt is too
+          // long" so Claude Code compacts and retries; Grok has no sentry.
+          const failure = grokBackend.grokUpstreamError(upstream.statusCode, parsed, model);
+          const errorBody = JSON.stringify(failure.body);
+          clientRes.writeHead(failure.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(errorBody) });
           clientRes.end(errorBody);
         });
         return;
