@@ -233,7 +233,12 @@ test('emits a linked metadata-only route span and strips trace and auth before C
     path: '/v1/messages',
     effort: 'high',
     sessionId: 'session-telemetry-1',
+    // SQ-514: written once the outcome is known, naming the account by email.
+    status: 200,
+    latencyMs: routeEntry.latencyMs,
+    accountEmail: 'fixture-codex@example.test',
   });
+  assert.ok(Number.isInteger(routeEntry.latencyMs) && routeEntry.latencyMs >= 0, `latencyMs: ${routeEntry.latencyMs}`);
   assert.match(routeEntry.at, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(logText.includes('secret'), false);
   assert.equal(fs.statSync(routeLog).mode & 0o777, 0o600);

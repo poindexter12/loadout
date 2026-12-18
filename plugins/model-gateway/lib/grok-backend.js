@@ -13,6 +13,55 @@ const GROK_MODELS = [
   { id: 'grok-4.5', context: 500000, reasoning: true },
 ];
 
+// SQ-524: a Grok context overflow, recognised the way copilot-backend.js
+// recognises Copilot's (CONTEXT_CODES/CONTEXT_TEXT), plus the "maximum prompt
+// length" wording xAI uses. Grok has no synthetic-413 sentry, so this mapping
+// is what turns an over-long session into a Claude Code reactive compact
+// instead of a hard failure.
+const GROK_CONTEXT_CODES = /context_length_exceeded|context_window_exceeded|max_prompt_tokens|prompt_too_long|tokens_limit_reached/i;
+const GROK_CONTEXT_TEXT = /prompt is too long|context (?:window|length)|maximum (?:prompt|context) length|prompt token count|maximum context|exceeds the (?:context|token) limit/i;
+
+function grokErrorFields(source) {
+  const nested = source?.response?.error && typeof source.response.error === 'object'
+    ? source.response.error
+    : source?.error && typeof source.error === 'object' ? source.error : source;
+  const pick = (value) => (typeof value === 'string' && value ? value : null);
+  return {
+    code: pick(nested?.code) || pick(nested?.type) || pick(source?.code),
+    message: pick(nested?.message) || pick(source?.error) || pick(source?.message),
+  };
+}
+
+// `source` is a parsed HTTP error body or an in-stream `error` /
+// `response.failed` event; `status` the HTTP status when there is one.
+function grokContextOverflow(source, status = null) {
+  if (status === 413) return true;
+  const { code, message } = grokErrorFields(source);
+  return (code !== null && GROK_CONTEXT_CODES.test(code)) || (message !== null && GROK_CONTEXT_TEXT.test(message));
+}
+
+function grokContextOverflowError(model, detail) {
+  return {
+    type: 'error',
+    error: {
+      type: 'request_too_large',
+      message: `prompt is too long: the input exceeds ${model}'s context window on Grok; compact and retry. (Grok: ${detail || 'context length exceeded'})`,
+    },
+  };
+}
+
+// The Anthropic-shaped answer to a non-2xx Grok response. A context overflow
+// becomes a 413 `request_too_large` whose message starts "prompt is too long",
+// which Claude Code compacts and retries on.
+function grokUpstreamError(status, parsed, model) {
+  const detail = grokErrorFields(parsed).message || `Grok upstream returned ${status}`;
+  if (grokContextOverflow(parsed, status)) return { status: 413, body: grokContextOverflowError(model, detail) };
+  return {
+    status,
+    body: { type: 'error', error: { type: status === 401 ? 'authentication_error' : 'api_error', message: `model-gateway: ${detail}` } },
+  };
+}
+
 function grokDirectory(home = os.homedir()) {
   return process.env.CODEX_GATEWAY_GROK_HOME || path.join(home, '.grok');
 }
@@ -383,7 +432,11 @@ function createGrokSseTransformer(write, model) {
         return stop(response?.usage, responseContent(response).some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn');
       }
       if (event?.type === 'error' || event?.type === 'response.failed') {
-        const message = event?.error?.message || response?.error?.message || 'Grok response failed';
+        const message = grokErrorFields(event).message || 'Grok response failed';
+        if (grokContextOverflow(event)) {
+          write(sseFrame(grokContextOverflowError(model, message)));
+          return;
+        }
         write(sseFrame({ type: 'error', error: { type: 'api_error', message: `model-gateway: Grok upstream failed: ${message}` } }));
       }
     },
@@ -464,7 +517,9 @@ module.exports = {
   anthropicUsage,
   createGrokSseTransformer,
   grokAccessToken,
+  grokContextOverflow,
   grokHeaders,
+  grokUpstreamError,
   grokModelFromPicker,
   grokModelsFromCache,
   grokModelIdsFromCache,
