@@ -272,11 +272,13 @@ another account: a 401 `authentication_error` whose `code` is the auth code (`no
 
 Request-route logging is enabled by default. It writes metadata-only JSONL records to
 `$CLAUDE_CONFIG_DIR/model-gateway/logs/request-routes.jsonl`: timestamp, backend, model, request path, route and
-effort when present, safe session and agent correlation ids, and dispatch-marker length when present. It
-never writes request bodies, prompts, messages, tools, authentication, or arbitrary headers. Honor a user
-request to disable it by setting `CODEX_GATEWAY_REQUEST_LOG=0` before the shim starts, then restart the shim
-through `setup` or `ensure`. The value is read when the shim process starts, so `/reload-plugins` does not
-change an already-running shim. `CODEX_GATEWAY_REQUEST_LOG_PATH` changes the file location.
+effort when present, safe session and agent correlation ids, dispatch-marker length when present, and
+session-source when available. Successful Codex calls are logged with `status`, `latencyMs`, and
+`accountEmail` as well. Account ids and tokens are never written. It never writes request bodies, prompts,
+messages, tools, authentication, or arbitrary headers. Honor a user request to disable it by setting
+`CODEX_GATEWAY_REQUEST_LOG=0` before the shim starts, then restart the shim through `setup` or `ensure`.
+The value is read when the shim process starts, so `/reload-plugins` does not change an already-running shim.
+`CODEX_GATEWAY_REQUEST_LOG_PATH` changes the file location.
 
 Usage observability also writes one high-water JSON file per valid session under
 `$CLAUDE_CONFIG_DIR/model-gateway/request-body/`. The filename is derived from the session id. Its contents are the
