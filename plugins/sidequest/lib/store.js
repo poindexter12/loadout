@@ -821,6 +821,13 @@ function isTestSidePath(file) {
   const normalized = String(file || "").replace(/\\/g, "/").toLowerCase();
   return /(^|\/)(?:test|tests|__tests__)(?:\/|$)/.test(normalized) || /(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/.test(normalized);
 }
+function isReleaseMetadataPath(file) {
+  const normalized = String(file || "").replace(/\\/g, "/");
+  return /^\.release\/unreleased\/[^/]+\.md$/.test(normalized);
+}
+function isNegativeControlSubjectPath(file) {
+  return !isTestSidePath(file) && !isReleaseMetadataPath(file);
+}
 const NEGATIVE_CONTROL_CLAUSE_BOUNDARY = /[.;:!?](?=\s|$)|[()[\]—–]|\s-\s|(?<![\w-])(?:but|however|although|though|whereas|because|since|due\s+to|caused\s+by|which|so|then)(?![\w-])/gi;
 const NEGATIVE_CONTROL_NEGATION_CUE = /(?<![\w-])(?:none|no|not|never|without|neither|nor|rather\s+than|instead\s+of)(?![\w-])|n['’]?t(?![\w-])/i;
 function negativeControlFailureKindNegated(text, matchIndex) {
@@ -1134,7 +1141,7 @@ function negativeControlResult(ticket, expectedTestNames = []) {
       continue;
     }
     if (!markerLine) continue;
-    const waived = markerLine.match(/^\[sidequest:negative-control\]\s+waived\s+(.+)/);
+    const waived = markerLine.match(/^\[sidequest:negative-control\]\s+waived(?:\s*:\s*|\s+)(.+)/);
     const waiverReason = waived?.[1]?.trim();
     if (waiverReason) return waiverReason.length >= 20 ? { kind: "waived" } : { kind: "short_waiver" };
     const failed = markerLine.match(/^\[sidequest:negative-control\]\s+target=(.+);\s*assertion=(.+);\s*(.+?)\s+failed=(\d+)/);
@@ -1207,7 +1214,7 @@ function negativeControlRefusal(ticket, result) {
   return {
     ok: false,
     reason: "negative_control_required",
-    message: `${ticket.ref} completion refused: changed scoped paths include both test-side and non-test-side files, but the claim holder has not recorded a negative control. ${recipe}`
+    message: `${ticket.ref} completion refused: changed scoped paths include both test-side and non-test-side files (release fragments under .release/unreleased/ do not count as non-test), but the claim holder has not recorded a negative control. ${recipe}`
   };
 }
 function foreignCommitPaths(slug, ticket, root) {
@@ -1288,7 +1295,7 @@ function completionTreeCheck(slug, ticket, opts) {
       message: `${ticket.ref} completion refused: its declared write scope has an empty diff since dispatch base. Declared files: ${declaredFiles.join(", ")}. If this run intentionally made no repository change, report [sidequest:verify-complete] no-op: <evidence>; verification outcomes use [sidequest:verify-complete] <passed|failed_suite|toolchain_missing|could_not_run|timeout|manual|attestation|skipped|failed_check>: <evidence>.`
     };
   }
-  if (changedPaths.some(isTestSidePath) && changedPaths.some((file) => !isTestSidePath(file))) {
+  if (changedPaths.some(isTestSidePath) && changedPaths.some(isNegativeControlSubjectPath)) {
     const negativeControl = negativeControlResult(ticket, changedTestNames(delta, changedPaths));
     if (negativeControl.kind !== "failed" && negativeControl.kind !== "waived") return negativeControlRefusal(ticket, negativeControl);
   }

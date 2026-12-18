@@ -766,6 +766,21 @@ function isTestSidePath(file?: any) {
     || /(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/.test(normalized);
 }
 
+// Release metadata is changelog prose the release tooling consumes and no test
+// reads, so reverting it cannot make a changed test fail. SQ-494 was test-only,
+// the release-fragment gate made it add .release/unreleased/SQ-494.md, and that
+// fragment alone then counted as the non-test side and demanded a negative
+// control nothing could run (SQ-496).
+function isReleaseMetadataPath(file?: any) {
+  const normalized = String(file || '').replace(/\\/g, '/');
+  return /^\.release\/unreleased\/[^/]+\.md$/.test(normalized);
+}
+
+// The code a negative control reverts: neither a test nor release metadata.
+function isNegativeControlSubjectPath(file?: any) {
+  return !isTestSidePath(file) && !isReleaseMetadataPath(file);
+}
+
 // A clause ends at sentence punctuation followed by whitespace, a bracket, a
 // dash, or a contrastive/causal connective. Commas and "or" do not end it, so
 // a negation reaches every item of a negated list ("not TypeError,
@@ -1154,7 +1169,10 @@ function negativeControlResult(ticket?: any, expectedTestNames: string[] = []) {
       continue;
     }
     if (!markerLine) continue;
-    const waived = markerLine.match(/^\[sidequest:negative-control\]\s+waived\s+(.+)/);
+    // "waived <reason>" and "waived: <reason>" are the same statement. SQ-494's
+    // "waived: ..." line fell through to malformed_marker because only
+    // whitespace was accepted after the keyword (SQ-496).
+    const waived = markerLine.match(/^\[sidequest:negative-control\]\s+waived(?:\s*:\s*|\s+)(.+)/);
     const waiverReason = waived?.[1]?.trim();
     if (waiverReason) return waiverReason.length >= 20 ? { kind: 'waived' } : { kind: 'short_waiver' };
     // Greedy `.+` for target/assertion backtracks to the LAST "; assertion="
@@ -1234,7 +1252,7 @@ function negativeControlRefusal(ticket?: any, result?: any) {
   return {
     ok: false,
     reason: 'negative_control_required',
-    message: `${ticket.ref} completion refused: changed scoped paths include both test-side and non-test-side files, but the claim holder has not recorded a negative control. ${recipe}`,
+    message: `${ticket.ref} completion refused: changed scoped paths include both test-side and non-test-side files (release fragments under .release/unreleased/ do not count as non-test), but the claim holder has not recorded a negative control. ${recipe}`,
   };
 }
 
@@ -1334,7 +1352,7 @@ function completionTreeCheck(slug?: any, ticket?: any, opts?: any) {
       message: `${ticket.ref} completion refused: its declared write scope has an empty diff since dispatch base. Declared files: ${declaredFiles.join(', ')}. If this run intentionally made no repository change, report [sidequest:verify-complete] no-op: <evidence>; verification outcomes use [sidequest:verify-complete] <passed|failed_suite|toolchain_missing|could_not_run|timeout|manual|attestation|skipped|failed_check>: <evidence>.`,
     };
   }
-  if (changedPaths.some(isTestSidePath) && changedPaths.some((file: string) => !isTestSidePath(file))) {
+  if (changedPaths.some(isTestSidePath) && changedPaths.some(isNegativeControlSubjectPath)) {
     const negativeControl = negativeControlResult(ticket, changedTestNames(delta, changedPaths));
     if (negativeControl.kind !== 'failed' && negativeControl.kind !== 'waived') return negativeControlRefusal(ticket, negativeControl);
   }
