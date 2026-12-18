@@ -569,11 +569,15 @@ function ticketWorktreeSync(ticket, projectPath) {
   const continuation = dispatch?.continuation;
   const checkpointBase = String(continuation?.baseCommit || "").trim();
   const checkpoint = continuation?.mode === "retained_worktree_resume" && checkpointBase && continuation.commit;
+  const ticketRef = String(ticket?.ref || "").trim();
+  const pinnedRef = ticketRef ? `refs/sidequest/${ticketRef}` : "refs/sidequest/<ref>";
+  const rebasedPinNote = `After a clean rebase, ${pinnedRef} still names the pre-rebase checkpoint; leave it alone. Run the pinned verify-capture wrapper on the rebased HEAD and submit that HEAD: submit repins ${pinnedRef} to it because it carries the checkpoint's changes unchanged and has a passed capture. Commits you add on top are followed the same way.`;
   if (checkpoint) {
     return [
       `Worktree synchronization (run before work): check \`git merge-base --is-ancestor ${commit} HEAD\`.`,
       `If it fails, run \`git fetch ${quotedShellArgument(root)} ${quotedShellArgument(branch)}\` then \`git rebase --onto ${commit} ${checkpointBase}\`.`,
-      "If the rebase conflicts, stop and report the conflict. Do not reset the retained checkpoint or resolve toward either side."
+      "If the rebase conflicts, stop and report the conflict. Do not reset the retained checkpoint or resolve toward either side.",
+      rebasedPinNote
     ].join(" ");
   }
   if (continuation?.mode === "dirty_worktree_resume") {
@@ -588,7 +592,8 @@ function ticketWorktreeSync(ticket, projectPath) {
       `If it fails, preserve before moving: commit every retained change on this worktree's own branch with \`git add -A && git commit\`, confirm \`git status --porcelain\` is empty and \`git show --stat HEAD\` lists every file you expected, then run \`git fetch ${quotedShellArgument(root)} ${quotedShellArgument(branch)}\` and \`git rebase --onto ${commit} ${checkpointBase}\`.`,
       "Never check out or discard over the retained changes, and never use `git stash`: the stash stack is shared across worktrees and concurrent sessions on this machine, so a pop can take an entry that is not yours.",
       "Rebase, never merge. Cutting a release deletes the `.release/unreleased/*.md` fragments it consumed, and merging an older base forward resurrects them, which re-ships changelog entries for already-released work.",
-      "If the commit, the rebase, or either verification fails, stop and report it rather than moving the base with unpreserved work in the tree."
+      "If the commit, the rebase, or either verification fails, stop and report it rather than moving the base with unpreserved work in the tree.",
+      `If ${pinnedRef} exists, a clean rebase leaves it on the pre-rebase commit; leave it alone. Capture the rebased HEAD and submit it, and submit repins ${pinnedRef} to it when it carries that commit's changes unchanged or descends from it.`
     ].join(" ");
   }
   return [
@@ -1585,6 +1590,7 @@ module.exports = {
   bundledExecutorSources,
   ticketCommentsPacket,
   ticketAssetsPacket,
+  ticketWorktreeSync,
   routeMarker,
   ticketRouteMarker,
   workflowRecipe,

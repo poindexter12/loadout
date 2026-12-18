@@ -641,7 +641,11 @@ export function scopedWorkPending(cwd: string, files: unknown, options?: unknown
 // concurrent writer makes it fail instead of being overwritten. A missing ref,
 // an unresolvable commit, a ref already at the candidate, or a refused
 // approval leaves the ref untouched for submissionRange to judge as before.
-export function repinSubmissionRef(cwd: string, gitRef: unknown, commit: unknown, approve: (tip: string) => unknown) {
+//
+// SQ-520: `approve` also receives the commit the ref names now, and may return a record with a
+// `basis` (waiver, descendant, rebased) that labels the reflog entry and, only then, comes back
+// on the result as `approval`, so the caller can say why the ref moved.
+export function repinSubmissionRef(cwd: string, gitRef: unknown, commit: unknown, approve: (tip: string, refTip: string) => unknown) {
   const ref = String(gitRef || '').trim();
   if (!ref) return { ok: true as const, moved: false as const };
   const tip = resolvedCommit(cwd, commit);
@@ -649,10 +653,55 @@ export function repinSubmissionRef(cwd: string, gitRef: unknown, commit: unknown
   const refValue = gitResult(cwd, ['rev-parse', '--verify', '--quiet', ref]);
   const refTip = resolvedCommit(cwd, ref);
   if (!refValue.ok || !refTip.ok || refTip.value === tip.value) return { ok: true as const, moved: false as const };
-  if (!approve(tip.value)) return { ok: true as const, moved: false as const };
-  const updated = gitResult(cwd, ['update-ref', '-m', `sidequest: repin ${ref} to waived candidate`, ref, tip.value, refValue.value]);
-  if (!updated.ok) return { ok: false as const, reason: 'git_error', message: updated.message, gitRef: ref, from: refTip.value, to: tip.value };
-  return { ok: true as const, moved: true as const, gitRef: ref, from: refTip.value, to: tip.value };
+  const approval = approve(tip.value, refTip.value);
+  if (!approval) return { ok: true as const, moved: false as const };
+  const basis = isRecord(approval) && typeof approval.basis === 'string' && approval.basis ? approval.basis : null;
+  const labelled = basis ? { approval } : {};
+  const label = !basis || basis === 'waiver' ? 'waived candidate' : `${basis} verified candidate`;
+  const updated = gitResult(cwd, ['update-ref', '-m', `sidequest: repin ${ref} to ${label}`, ref, tip.value, refValue.value]);
+  if (!updated.ok) return { ok: false as const, reason: 'git_error', message: updated.message, gitRef: ref, from: refTip.value, to: tip.value, ...labelled };
+  return { ok: true as const, moved: true as const, gitRef: ref, from: refTip.value, to: tip.value, ...labelled };
+}
+
+// SQ-520: how `candidate` succeeds the commit a ticket ref names, or null when it does not.
+// `descendant`: the executor committed past the pinned commit (SQ-500). `rebased`: the candidate
+// carries the pinned commit's changes onto a newer base, which is what a continuation's briefing
+// sync does to a retained checkpoint (SQ-519). Each commit's base is its merge-base with
+// `upstream`, the integration line both were cut from. The pinned changes are replayed onto the
+// candidate's base with merge-tree and must produce exactly the tree of the candidate or of one of
+// its first-parent ancestors above that base (a rebased checkpoint with commits on top); when that
+// replay cannot run, equal stable patch-ids of the two base..tip diffs are accepted instead. A
+// rewrite that changed the content (conflict resolution, new edits) is neither, and stays a
+// tip_mismatch. Read-only: nothing is written but merge-tree's own tree objects.
+export function submissionRefSuccession(cwd: string, refTip: unknown, candidate: unknown, upstream?: unknown): { relation: 'descendant' | 'rebased' } | null {
+  const pinned = resolvedCommit(cwd, refTip);
+  const tip = resolvedCommit(cwd, candidate);
+  if (!pinned.ok || !tip.ok || pinned.value === tip.value) return null;
+  if (isAncestor(cwd, pinned.value, tip.value)) return { relation: 'descendant' };
+  const upstreamName = String(upstream || '').trim();
+  if (!upstreamName) return null;
+  const line = resolvedCommit(cwd, upstreamName);
+  if (!line.ok) return null;
+  const oldBase = gitResult(cwd, ['merge-base', line.value, pinned.value]);
+  const newBase = gitResult(cwd, ['merge-base', line.value, tip.value]);
+  if (!oldBase.ok || !newBase.ok || !oldBase.value || !newBase.value) return null;
+  // The pinned commit must carry work of its own, and the candidate must sit on the newer base.
+  if (oldBase.value === pinned.value || newBase.value === tip.value) return null;
+  if (!isAncestor(cwd, oldBase.value, newBase.value)) return null;
+  const replayed = gitResult(cwd, ['merge-tree', '--write-tree', `--merge-base=${oldBase.value}`, newBase.value, pinned.value]);
+  // Any first-parent commit from the new base up to the candidate may be the rebased pin, so
+  // commits added on top of a rebased checkpoint are followed as well.
+  const trees = gitResult(cwd, ['log', '--first-parent', '--format=%T', `${newBase.value}..${tip.value}`]);
+  if (replayed.ok && trees.ok) {
+    const replayedTree = replayed.value.split(/\r?\n/)[0]?.trim();
+    return replayedTree && trees.value.split(/\r?\n/).map((line) => line.trim()).includes(replayedTree) ? { relation: 'rebased' } : null;
+  }
+  const pinnedPatch = patchIds(cwd, ['diff', '--no-ext-diff', '--binary', oldBase.value, pinned.value]);
+  const candidatePatch = patchIds(cwd, ['diff', '--no-ext-diff', '--binary', newBase.value, tip.value]);
+  if (!pinnedPatch.ok || !candidatePatch.ok) return null;
+  const pinnedId = pinnedPatch.value.split(/\s+/)[0];
+  const candidateId = candidatePatch.value.split(/\s+/)[0];
+  return pinnedId && pinnedId === candidateId ? { relation: 'rebased' } : null;
 }
 
 export function submissionRange(cwd: string, options: unknown) {

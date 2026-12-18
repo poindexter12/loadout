@@ -188,6 +188,33 @@ function waivedSubmissionCandidate(ticket: any, by: unknown, commit: unknown) {
   return result?.status === 'skipped' && result.waiver ? result.waiver : null;
 }
 
+// SQ-520: the passed capture that admits exactly `commit` at submit, or null. The ticket ref
+// lags the verified candidate in two ordinary ways: a continuation's briefing sync rebases the
+// retained checkpoint the ref names (SQ-519), and an executor commits past the pinned commit
+// (SQ-500, muximus SQ-184). Neither has a board commit left to repin through, so submit repins
+// the ref when the candidate carries a passed capture of the pinned command for the live
+// dispatch attempt and also succeeds the pinned commit in Git (commitScope decides that half).
+// The same holder rules as a waiver apply, and only an exact capture of this candidate counts:
+// a release-fragment carry never moves the ref.
+function verifiedSubmissionCandidate(ticket: any, by: unknown, commit: unknown) {
+  const submitter = String(by || '').trim();
+  if (!ticket || !submitter || String(ticket.claim?.by || '').trim() !== submitter || pendingSubmission(ticket)) return null;
+  const candidate = String(commit || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{40,64}$/.test(candidate)) return null;
+  const requirement = pinnedVerificationRequirement(ticket);
+  if (!requirement?.command || requirement.kind === 'attestation' || requirement.kind === 'manual') return null;
+  const verification = commandVerificationResult(requirement, requirement.command, recordedVerificationCaptures(ticket), ticket.ref, { source: 'git', value: candidate }, String(ticket.dispatchNonce || ''));
+  const result = verification?.result;
+  if (result?.status !== 'passed') return null;
+  const capture = recordedVerificationCaptures(ticket).find((entry: any) => entry?.status === 'passed'
+    && entry?.ticket === ticket.ref
+    && entry?.command === requirement.command
+    && String(entry?.dispatchNonce || '') === String(ticket.dispatchNonce || '')
+    && entry?.candidate?.source === 'git'
+    && String(entry?.candidate?.value || '').toLowerCase() === candidate);
+  return { capture: capture?.id ? String(capture.id) : null, logPath: result.logPath || null };
+}
+
 function createSubmissions(dependencies: any) {
   const { EXECUTOR_VERIFY_MAX, INTEGRATION_VERIFY_OUTPUT_TAIL_BYTES, MANUAL_VERIFY_PREFIX, acquireLock, addComment, appendReworkEvent, artifactWorkingState, autoReleasedClaimMessage, attestationErrors, boardConfig, boundedExcerptForSubmission, commitScope, completionTreeCheck, coerceStatus, createComment, crypto, dirtyPathKey, dispatchState, executionScope, ensureDir, execFileSync, fs, getTicket, integrationTarget, integrationTargetCommit, listTickets, manualVerify, normalizeDeliveryMode, normalizeIntegrationBranch, normalizeIntegrationVerifyTimeoutMs, nullableText, path, prepareComment, projectDir, putTicket, queueEventNotification, readMeta, recordedReviewPass, recordLifecycleAttempt, releaseLock, resolveDeliveryConfig, setDispatchTerminal, spawnSync, stampDispatchEvent, ticketLockPath, transaction, unregisterClaim, verifyCommandErrors, verifyCommandError, withTicketLock, transitionAttempt, attemptDiagnostic } = dependencies;
   const boundedExcerpt = boundedExcerptForSubmission;
@@ -5596,4 +5623,4 @@ function submissionsPayload(slug?: any) {
 // tests: they are pure text builders, and the text they return is exactly what
 // `gh pr create` is handed. integrationGitError is exported for the same reason:
 // it is the pure formatter behind every integration git refusal message.
-module.exports = { createSubmissions, githubText, wavePullRequestText, integrationGitError, waivedSubmissionCandidate };
+module.exports = { createSubmissions, githubText, wavePullRequestText, integrationGitError, waivedSubmissionCandidate, verifiedSubmissionCandidate };
