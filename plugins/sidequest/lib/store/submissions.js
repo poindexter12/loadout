@@ -116,6 +116,19 @@ function waivedSubmissionCandidate(ticket, by, commit) {
   const result = verification?.result;
   return result?.status === "skipped" && result.waiver ? result.waiver : null;
 }
+function verifiedSubmissionCandidate(ticket, by, commit) {
+  const submitter = String(by || "").trim();
+  if (!ticket || !submitter || String(ticket.claim?.by || "").trim() !== submitter || pendingSubmission(ticket)) return null;
+  const candidate = String(commit || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{40,64}$/.test(candidate)) return null;
+  const requirement = pinnedVerificationRequirement(ticket);
+  if (!requirement?.command || requirement.kind === "attestation" || requirement.kind === "manual") return null;
+  const verification = commandVerificationResult(requirement, requirement.command, recordedVerificationCaptures(ticket), ticket.ref, { source: "git", value: candidate }, String(ticket.dispatchNonce || ""));
+  const result = verification?.result;
+  if (result?.status !== "passed") return null;
+  const capture = recordedVerificationCaptures(ticket).find((entry) => entry?.status === "passed" && entry?.ticket === ticket.ref && entry?.command === requirement.command && String(entry?.dispatchNonce || "") === String(ticket.dispatchNonce || "") && entry?.candidate?.source === "git" && String(entry?.candidate?.value || "").toLowerCase() === candidate);
+  return { capture: capture?.id ? String(capture.id) : null, logPath: result.logPath || null };
+}
 function createSubmissions(dependencies) {
   const { EXECUTOR_VERIFY_MAX, INTEGRATION_VERIFY_OUTPUT_TAIL_BYTES, MANUAL_VERIFY_PREFIX, acquireLock, addComment, appendReworkEvent, artifactWorkingState, autoReleasedClaimMessage, attestationErrors, boardConfig, boundedExcerptForSubmission, commitScope, completionTreeCheck, coerceStatus, createComment, crypto, dirtyPathKey, dispatchState, executionScope, ensureDir, execFileSync, fs, getTicket, integrationTarget, integrationTargetCommit, listTickets, manualVerify, normalizeDeliveryMode, normalizeIntegrationBranch, normalizeIntegrationVerifyTimeoutMs, nullableText, path, prepareComment, projectDir, putTicket, queueEventNotification, readMeta, recordedReviewPass, recordLifecycleAttempt, releaseLock, resolveDeliveryConfig, setDispatchTerminal, spawnSync, stampDispatchEvent, ticketLockPath, transaction, unregisterClaim, verifyCommandErrors, verifyCommandError, withTicketLock, transitionAttempt, attemptDiagnostic } = dependencies;
   const boundedExcerpt = boundedExcerptForSubmission;
@@ -4594,4 +4607,4 @@ ${verify.outputTail}` : null
   }
   return { DEFAULT_CHECKPOINT_TTL_MIN, MAX_CHECKPOINT_TTL_MIN, REJECTION_REVIEW_MAX, REJECTION_REASON_MAX, checkpointTtlMs, checkpointProjection, oracleProjection, checkpointTicket, submissionReadiness, submissionProjection, pendingSubmission, submissionUsesGit, workingTreeVerification, verifyIntegration, validateIntegrationSubmission, recordDeliveredSubmission, recordAbandonedSubmission, integrateSubmission, integrateSubmissionWave, closeSubmissionAsSuperseded, submissionOwnershipFailure, submitTicket, recordVerificationCapture, recordSubmissionRejection, reconcileSubmissionRejections, reworkSubmission, clearSubmission, assembleSubmissionWave, recordSubmissionWaveDelivery, markWaveAwaitingMerge, findAwaitingMergeWaves, readWavePr, setGitHubPrPort, submissionsPayload };
 }
-module.exports = { createSubmissions, githubText, wavePullRequestText, integrationGitError, waivedSubmissionCandidate };
+module.exports = { createSubmissions, githubText, wavePullRequestText, integrationGitError, waivedSubmissionCandidate, verifiedSubmissionCandidate };

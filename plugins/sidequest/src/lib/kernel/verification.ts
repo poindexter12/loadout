@@ -422,7 +422,20 @@ export function commandVerificationResult(requirement: VerificationRequirement, 
         });
       }
     }
-    const message = `No completed passed verification capture exists for ${ticket}, dispatch attempt ${dispatchNonce || '<none>'}, ${candidate.source}:${candidate.value}, and declared command ${JSON.stringify(command)}. Run ${JSON.stringify(command)} through the dispatched verify-capture wrapper again after finalizing that candidate, then resubmit. An earlier capture carries forward only when that capture's commit is an ancestor of the candidate and the diff between them touches nothing outside .release/unreleased/, so commit the release fragment as its own commit after a green capture rather than with other changes.${verifyCaptureRecoveryGuidance(command, ticket, project)}${captureWaiverGuidance(ticket, eligible, rejected)}`;
+    // SQ-520 (from SQ-500): an executor that committed past the pinned commit captured the newer
+    // commit, then submitted the pinned one and was told only to capture again. Name the passed
+    // capture this attempt already holds, and that submitting its commit repins the ticket ref.
+    const passedElsewhere = captures.filter((capture) => capture.ticket === ticket
+      && capture.command === command
+      && capture.dispatchNonce === dispatchNonce
+      && capture.status === 'passed'
+      && capture.candidate.source === candidate.source
+      && capture.candidate.value !== candidate.value);
+    const latestPassed = passedElsewhere[passedElsewhere.length - 1];
+    const passedElsewhereGuidance = latestPassed
+      ? ` This dispatch attempt already holds passed capture ${latestPassed.id} of ${latestPassed.candidate.source}:${latestPassed.candidate.value}. If that commit is your final candidate, submit it instead: submit repins refs/sidequest/${ticket} to it when it descends from the pinned commit or is a content-identical rebase of it.`
+      : '';
+    const message = `No completed passed verification capture exists for ${ticket}, dispatch attempt ${dispatchNonce || '<none>'}, ${candidate.source}:${candidate.value}, and declared command ${JSON.stringify(command)}.${passedElsewhereGuidance} Run ${JSON.stringify(command)} through the dispatched verify-capture wrapper again after finalizing that candidate, then resubmit. An earlier capture carries forward only when that capture's commit is an ancestor of the candidate and the diff between them touches nothing outside .release/unreleased/, so commit the release fragment as its own commit after a green capture rather than with other changes.${verifyCaptureRecoveryGuidance(command, ticket, project)}${captureWaiverGuidance(ticket, eligible, rejected)}`;
     return Object.freeze({
       result: Object.freeze({ kind: requirement.kind, status: 'failed_check' as const, evidence: message, command, failureIdentities: Object.freeze(['verification:capture-required']) }),
       expectedEvidence: null,
