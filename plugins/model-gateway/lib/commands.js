@@ -2114,7 +2114,19 @@ function discoveryCacheBaseUrl() {
   return baseUrl === DEFAULT_BASE_URL ? DEFAULT_BASE_URL : null;
 }
 
+// SQ-534: every Copilot client id this process derives (the discovery cache's
+// rows and their [1m] markers, catalog.json's rows) comes from the Copilot
+// windows registered in THIS process. The shim registers them when it lists;
+// ensure, doctor and the CLI start with an empty registry, so without this
+// every copilot row falls to the 128k default and a 1M row loses its [1m].
+// listCopilotModels reads the pinned login's $STATE/copilot-models.json from
+// disk and registers its routable rows; it makes no network call.
+function registerCopilotWindows() {
+  listCopilotModels();
+}
+
 function writeGatewayDiscoveryCache(models) {
+  registerCopilotWindows();
   const result = syncGatewayDiscoveryCache({ models, baseUrl: discoveryCacheBaseUrl() });
   if (result.state === 'wrote') log(`discovery cache: wrote ${result.modelCount} models`);
   else if (result.state === 'unchanged') log('discovery cache: unchanged');
@@ -2128,7 +2140,11 @@ function cacheAgeLabel(fetchedAt) {
 }
 
 // `fetched` is a /v1/models list doctor already has, so it is not fetched twice.
+// The live list is normalized in this process, so register the Copilot windows
+// first (SQ-534); otherwise a cache missing its [1m] markers compares equal to
+// a live list that lost them the same way, and doctor reports "matches".
 async function reportGatewayDiscoveryCache({ fetched } = {}) {
+  registerCopilotWindows();
   const cache = readGatewayDiscoveryCache();
   const cachedModels = gatewayDiscoveryModels(cache?.models);
   let liveModels = null;
@@ -2148,11 +2164,11 @@ async function writeCatalog() {
   // `copilot-models refresh` that changed the listable rows reaches
   // catalog.json now rather than at the next ensure.
   const shimModels = await fetchShimModels({ fresh: true });
+  // SQ-522/SQ-534: the discovery cache and buildCatalog both re-derive each
+  // row's client id (and its [1m] marker) from the Copilot windows registered
+  // in THIS process, so register them before either is written.
+  registerCopilotWindows();
   writeGatewayDiscoveryCache(shimModels);
-  // SQ-522: buildCatalog re-derives each row's client id (and its [1m]
-  // marker) from the Copilot windows registered in THIS process; register them
-  // first, or every copilot row falls to the 128k default and loses its [1m].
-  listCopilotModels();
   const ids = shimModels.map((model) => model.id).filter((id) => modelCatalogDetails(id) != null);
   // US-9: written even with no rows at all: an unpinned or mismatched tree
   // still tells sidequest WHY Codex is absent, through providers.codex (ready
@@ -2762,6 +2778,8 @@ module.exports = {
   writeEnv,
   migrateLegacyProjectSettings,
   effectiveBaseUrl,
+  writeGatewayDiscoveryCache,
+  reportGatewayDiscoveryCache,
   sessionStartWiringNotice,
   disabledSetupMessage,
   gatewayPluginEnablement,

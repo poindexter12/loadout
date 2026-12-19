@@ -307,3 +307,119 @@ test('ensure writes the discovery cache before reporting an unpinned Codex accou
 // not pre-empt the auth error, and it is load-sensitive in the other
 // direction, because a host slow enough to make ownership unconfirmable will
 // fail this test on the status assertion first.
+
+// SQ-534: ensure, doctor and the CLI write and compare the discovery cache in
+// their own process, whose Copilot window registry starts empty. Each case
+// runs a fresh child (CLAUDE_CONFIG_DIR, STATE and DEFAULT_BASE_URL are
+// require-time constants) over a temp home whose $STATE holds a pinned login
+// and a seeded copilot-models.json. Nothing reaches GitHub or Copilot: the
+// window registration reads that file, and the live list is passed in.
+const SQ534_PORT = '27334';
+const SQ534_BASE_URL = `http://127.0.0.1:${SQ534_PORT}`;
+const SQ534_LOGIN = { githubLogin: 'sq534-octo', githubUserId: 5340 };
+
+function sq534Home(testContext) {
+  const { writeAccountPin } = require('../lib/account-pin.js');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'model-gateway-discovery-sq534-'));
+  testContext.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const stateDir = path.join(home, '.claude', 'model-gateway');
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeAccountPin({
+    stateDir,
+    provider: 'copilot',
+    record: { provider: 'copilot', host: 'github.com', ...SQ534_LOGIN, pinnedAt: '2026-12-19T00:00:00.000Z' },
+  });
+  const row = (id, name, contextWindow) => ({
+    id, name, vendor: 'Fixture', endpoints: ['chat'], contextWindow, maxOutput: 16000, tools: true, vision: false, policyState: 'enabled',
+  });
+  fs.writeFileSync(path.join(stateDir, 'copilot-models.json'), `${JSON.stringify({
+    fetchedAt: Date.now(),
+    githubLogin: SQ534_LOGIN.githubLogin,
+    models: [
+      row('gemini-2.5-pro', 'Gemini 2.5 Pro', 1000000),
+      row('gpt-5.2', 'GPT-5.2', 400000),
+      row('grok-code-fast-1', 'Grok Code Fast 1', 264000),
+    ],
+  }, null, 2)}\n`, { mode: 0o600 });
+  return { home, cache: path.join(home, '.claude', 'cache', 'gateway-models.json') };
+}
+
+// The /v1/models list a shim with those windows registered serves: the 1M row
+// carries [1m], the 400k and 264k rows do not (SQ-523), and the Codex and
+// native Anthropic rows are whatever the shim says.
+const SQ534_LIVE = [
+  { id: 'claude-gpt-6-astra[1m]', display_name: 'GPT-6-astra (Codex)' },
+  { id: 'claude-opus-5[1m]', display_name: 'Claude Opus 5' },
+  { id: 'copilot-gemini-2.5-pro[1m]', display_name: 'Copilot · Gemini 2.5 Pro' },
+  { id: 'copilot-gpt-5.2', display_name: 'Copilot · GPT-5.2' },
+  { id: 'copilot-grok-code-fast-1', display_name: 'Copilot · Grok Code Fast 1' },
+];
+
+function sq534Run(home, body) {
+  const commandsPath = path.join(__dirname, '..', 'lib', 'commands.js');
+  const result = spawnGatewayProcessSync(process.execPath, ['-e', [
+    `const commands = require(${JSON.stringify(commandsPath)});`,
+    `const live = ${JSON.stringify(SQ534_LIVE)};`,
+    `(async () => { ${body} })().catch((error) => { console.error(error.stack); process.exit(1); });`,
+  ].join('\n')], {
+    encoding: 'utf8',
+    env: { HOME: home, USERPROFILE: home },
+    isolatedOverrides: {
+      CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
+      CODEX_GATEWAY_PORT: SQ534_PORT,
+      ANTHROPIC_BASE_URL: SQ534_BASE_URL,
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+test('SQ-534: the discovery cache keeps each Copilot row\'s [1m] marker from the seeded window, and non-Copilot ids byte for byte', (testContext) => {
+  const { home, cache } = sq534Home(testContext);
+  const stdout = sq534Run(home, 'commands.writeGatewayDiscoveryCache(live);');
+  assert.match(stdout, /discovery cache: wrote 5 models/);
+  const written = JSON.parse(fs.readFileSync(cache, 'utf8'));
+  assert.equal(written.baseUrl, SQ534_BASE_URL);
+  // Every row as the live list has it: copilot-gemini-2.5-pro (1M window)
+  // keeps [1m]; copilot-gpt-5.2 (400k) and copilot-grok-code-fast-1 (264k)
+  // stay plain; the Codex and native rows are untouched.
+  assert.deepEqual(written.models, SQ534_LIVE);
+});
+
+test('SQ-534: a Copilot row between 264k and 400k is written without [1m] even when the list it came from carried one', (testContext) => {
+  const { home, cache } = sq534Home(testContext);
+  // A list (an older shim's) that marked the 264k and 400k rows [1m]: the
+  // cache re-derives the marker from the registered window and drops it.
+  sq534Run(home, [
+    'commands.writeGatewayDiscoveryCache(live.map((model) => (',
+    "  /^copilot-(gpt-5\\.2|grok-code-fast-1)$/.test(model.id) ? { ...model, id: `${model.id}[1m]` } : model",
+    ')));',
+  ].join('\n'));
+  const ids = JSON.parse(fs.readFileSync(cache, 'utf8')).models.map((model) => model.id);
+  assert.ok(ids.includes('copilot-gpt-5.2'), ids.join(', '));
+  assert.ok(ids.includes('copilot-grok-code-fast-1'), ids.join(', '));
+  assert.ok(ids.includes('copilot-gemini-2.5-pro[1m]'), ids.join(', '));
+  assert.equal(ids.some((id) => /^copilot-(gpt-5\.2|grok-code-fast-1)\[1m\]$/.test(id)), false, ids.join(', '));
+});
+
+test('SQ-534: doctor reports "matches live list" for a cache that agrees and "stale" for one missing a Copilot [1m]', (testContext) => {
+  const { home, cache } = sq534Home(testContext);
+  const matches = sq534Run(home, [
+    'commands.writeGatewayDiscoveryCache(live);',
+    'await commands.reportGatewayDiscoveryCache({ fetched: live });',
+  ].join('\n'));
+  assert.match(matches, /discovery cache: .*gateway-models\.json; \d+s old, 5 models; matches live list/);
+
+  // The cache an empty-registry write left behind (the pre-SQ-534 bug): the
+  // 1M row without its [1m]. doctor must call it stale, not "matches".
+  fs.writeFileSync(cache, `${JSON.stringify({
+    baseUrl: SQ534_BASE_URL,
+    fetchedAt: Date.now(),
+    models: SQ534_LIVE.map((model) => (
+      model.id === 'copilot-gemini-2.5-pro[1m]' ? { ...model, id: 'copilot-gemini-2.5-pro' } : model
+    )),
+  }, null, 2)}\n`);
+  const stale = sq534Run(home, 'await commands.reportGatewayDiscoveryCache({ fetched: live });');
+  assert.match(stale, /discovery cache: .*gateway-models\.json; \d+s old, 5 models; stale/);
+  assert.doesNotMatch(stale, /matches live list/);
+});
