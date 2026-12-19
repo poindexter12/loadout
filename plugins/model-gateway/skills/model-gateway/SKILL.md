@@ -51,8 +51,10 @@ reach the model alone. Anything routine stays out of it, and the hook always exi
 run `ensure` yourself when you need an exit code or a current answer. The hook returns at once: it hands the
 registry breadcrumb and `ensure --quiet` to one detached background process (skipped while another `ensure`
 holds its lock), so the line you see is the status that previous check recorded for this project, marked with
-its check time. A project with no recorded status falls back to `ensure.lastResult.json`, and only when that
-was a failure or "not set up". `setup` is one-shot and idempotent: it starts everything and checks the
+its check time. A status recorded by another plugin version, or before a project or config-dir settings file last
+changed, is not repeated: you get one "settings or the plugin changed since the last status check" line instead,
+so do not diagnose from it; run `doctor` or `ensure` for the current state. A project with no current recorded
+status falls back to `ensure.lastResult.json`, and only when that was a failure or "not set up". `setup` is one-shot and idempotent: it starts everything and checks the
 pinned Codex account. Re-running it later is also the upgrade path. After an update from a proxy-based
 version it stops the claude-code-proxy that tree's old gateway started (only through the gateway's own pid
 record and binary path, never by port, so another tool's proxy such as muximus's keeps running), removes
