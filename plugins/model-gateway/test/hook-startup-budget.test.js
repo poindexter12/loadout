@@ -62,6 +62,7 @@ const { spawnSync } = require('node:child_process');
 const { spawnGatewayProcessSync } = require('./support.js');
 
 const HOOK_SCRIPT = path.join(__dirname, '..', 'hooks', 'session-start.js');
+const MANIFEST_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '.claude-plugin', 'plugin.json'), 'utf8')).version;
 const sessionStart = () => require(HOOK_SCRIPT);
 
 function scratch(t) {
@@ -155,6 +156,7 @@ test('recorded project context is replayed; ensure.lastResult.json covers a proj
   fs.mkdirSync(path.dirname(hook.contextPath(state, project)), { recursive: true });
   fs.writeFileSync(hook.contextPath(state, project), JSON.stringify({
     schemaVersion: hook.CONTEXT_SCHEMA_VERSION,
+    pluginVersion: MANIFEST_VERSION,
     project,
     at: '2026-12-14T11:00:00.000Z',
     output: { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: recordedText }, systemMessage: recordedText },
@@ -212,6 +214,7 @@ test('the detached child writes the registry breadcrumb and records ensure\'s se
   const state = path.join(home, '.claude', 'model-gateway');
   const record = JSON.parse(fs.readFileSync(hook.contextPath(state, project), 'utf8'));
   assert.equal(record.schemaVersion, hook.CONTEXT_SCHEMA_VERSION);
+  assert.equal(record.pluginVersion, MANIFEST_VERSION, 'the child stamps the running plugin version (SQ-533)');
   assert.equal(record.project, fs.realpathSync(project));
   // What ensure reported for this never-set-up tree. Since the direct Codex
   // backend (US-9) there is no proxy binary marking a tree "set up", so ensure
@@ -222,4 +225,105 @@ test('the detached child writes the registry breadcrumb and records ensure\'s se
   const replayed = hook.sessionStartOutput({ state, projectDir: project });
   assert.ok(replayed.hookSpecificOutput.additionalContext.includes(record.output.hookSpecificOutput.additionalContext));
   assert.equal(fs.existsSync(path.join(state, 'ensure.lock')), false, 'ensure released its own lock');
+});
+
+// ---------------------------------------------------------------------------
+// SQ-533: a recorded status is only as current as its inputs. On 2026-12-19 a
+// 0.57.1 record of "project not wired" was replayed by a 0.57.2 session, after
+// the project's settings.local.json had been wired, as if it were current.
+
+test.describe('SessionStart drops a recorded status its inputs have since changed', () => {
+  const RECORDED_AT = '2026-12-19T14:41:00.000Z';
+  const recordedText = 'Claude Code is not wired to model-gateway, so your ChatGPT/Codex models are missing from /model.';
+  const recordedOutput = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: recordedText }, systemMessage: recordedText };
+  const replayedToday = {
+    hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `model-gateway status as of ${RECORDED_AT} (rechecking in the background):\n${recordedText}` },
+    systemMessage: recordedText,
+  };
+
+  function staleFixture(t, { pluginVersion = MANIFEST_VERSION } = {}) {
+    const { directory, state, project } = scratch(t);
+    const hook = sessionStart();
+    const record = { schemaVersion: hook.CONTEXT_SCHEMA_VERSION, project, at: RECORDED_AT, output: recordedOutput };
+    if (pluginVersion !== null) record.pluginVersion = pluginVersion;
+    fs.mkdirSync(path.dirname(hook.contextPath(state, project)), { recursive: true });
+    fs.writeFileSync(hook.contextPath(state, project), JSON.stringify(record));
+    // The state dir is <config dir>/model-gateway, so its parent is the config dir.
+    const configDir = path.dirname(state);
+    const settings = {
+      projectLocal: path.join(project, '.claude', 'settings.local.json'),
+      project: path.join(project, '.claude', 'settings.json'),
+      config: path.join(configDir, 'settings.json'),
+    };
+    const writeSettings = (file, isoTime) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{}\n');
+      const seconds = Date.parse(isoTime) / 1000;
+      fs.utimesSync(file, seconds, seconds);
+    };
+    const output = (extra = {}) => hook.sessionStartOutput({ state, projectDir: project, ...extra });
+    return { directory, state, project, configDir, settings, writeSettings, output, hook };
+  }
+
+  test('a record older than a newer settings.local.json is not printed', (t) => {
+    const { settings, writeSettings, output } = staleFixture(t);
+    writeSettings(settings.projectLocal, '2026-12-19T14:44:00.000Z');
+    const result = output();
+    assert.doesNotMatch(JSON.stringify(result), /not wired/, 'the pre-wiring warning is not replayed as current status');
+    assert.equal(result.systemMessage, undefined, 'the stale warning does not reach the user either');
+    assert.match(result.hookSpecificOutput.additionalContext, /changed since the last status check/);
+    assert.match(result.hookSpecificOutput.additionalContext, /model-gateway doctor/);
+  });
+
+  test('a record older than an edit to the project or config dir settings.json is not printed', (t) => {
+    for (const which of ['project', 'config']) {
+      const { settings, writeSettings, output } = staleFixture(t);
+      writeSettings(settings[which], '2026-12-19T14:44:00.000Z');
+      assert.doesNotMatch(JSON.stringify(output()), /not wired/, `a newer ${which} settings.json makes the record stale`);
+    }
+  });
+
+  test('a record from another plugin version is not printed', (t) => {
+    const { output } = staleFixture(t, { pluginVersion: '0.0.1-other' });
+    const result = output();
+    assert.doesNotMatch(JSON.stringify(result), /not wired/);
+    assert.equal(result.systemMessage, undefined);
+    assert.match(result.hookSpecificOutput.additionalContext, /changed since the last status check/);
+  });
+
+  test('a record with no plugin version is not printed', (t) => {
+    const { output } = staleFixture(t, { pluginVersion: null });
+    assert.doesNotMatch(JSON.stringify(output()), /not wired/, 'a record from before the version stamp cannot be trusted');
+  });
+
+  test('a fresh record with the matching version and older settings files is printed exactly as today', (t) => {
+    const { settings, writeSettings, output } = staleFixture(t);
+    for (const file of Object.values(settings)) writeSettings(file, '2026-12-19T14:30:00.000Z');
+    assert.deepEqual(output(), replayedToday);
+  });
+
+  test('a missing settings file does not invalidate the record', (t) => {
+    const { settings, output } = staleFixture(t);
+    for (const file of Object.values(settings)) assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(output(), replayedToday);
+  });
+
+  test('a stale record counts as missing for the ensure.lastResult.json failure notice', (t) => {
+    const { state, settings, writeSettings, output } = staleFixture(t);
+    fs.writeFileSync(path.join(state, 'ensure.lastResult.json'), JSON.stringify({ ok: false, message: 'model-gateway could not start: proxy exited', at: '2026-12-19T14:00:00.000Z' }));
+    assert.doesNotMatch(JSON.stringify(output()), /proxy exited/, 'a failure older than a current record stays superseded');
+
+    writeSettings(settings.projectLocal, '2026-12-19T14:44:00.000Z');
+    const result = output();
+    assert.match(result.hookSpecificOutput.additionalContext, /proxy exited/, 'with the record stale, the failure is reported as for a project with no record');
+    assert.equal(result.systemMessage, 'model-gateway could not start: proxy exited');
+    assert.doesNotMatch(JSON.stringify(result), /not wired/);
+  });
+
+  test('a stale record that recorded nothing adds no line', (t) => {
+    const { state, project, hook, settings, writeSettings, output } = staleFixture(t);
+    fs.writeFileSync(hook.contextPath(state, project), JSON.stringify({ schemaVersion: hook.CONTEXT_SCHEMA_VERSION, pluginVersion: MANIFEST_VERSION, project, at: RECORDED_AT, output: {} }));
+    writeSettings(settings.projectLocal, '2026-12-19T14:44:00.000Z');
+    assert.deepEqual(output(), {}, 'a healthy record going stale is not worth a line');
+  });
 });

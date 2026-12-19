@@ -17,7 +17,11 @@
 // state dir, and the next SessionStart in that project emits it, labelled with
 // when it was checked. For a project with no record yet, the synchronous path
 // falls back to ensure.lastResult.json, which ensure itself writes, and reports
-// a failed or not-set-up outcome. Nothing on the synchronous path probes a port
+// a failed or not-set-up outcome. A record written by another plugin version, or
+// older than an edit to the project's or the config dir's settings files, is
+// stale (SQ-533): it is not replayed, a one-line "changed since the last check"
+// notice stands in for it, and it counts as missing for the ensure.lastResult
+// fallback. Nothing on the synchronous path probes a port
 // or starts a process other than the detached child.
 //
 // Single flight reuses ensure's own lock (state/ensure.lock): while a live,
@@ -97,23 +101,77 @@ function lastResultNotice(lastResult) {
   return null;
 }
 
+// The version of the plugin this hook ships in. The detached child stamps it
+// into the record, and the hook drops a record another version wrote (SQ-533).
+const PLUGIN_MANIFEST = path.join(__dirname, '..', '.claude-plugin', 'plugin.json');
+let cachedPluginVersion;
+function pluginVersion() {
+  if (cachedPluginVersion === undefined) {
+    const version = readJson(PLUGIN_MANIFEST)?.version;
+    cachedPluginVersion = typeof version === 'string' && version ? version : null;
+  }
+  return cachedPluginVersion;
+}
+
+// The settings files whose edits can change what ensure reports for a project.
+// configDir is the tree stateDir() lives in.
+function wiringSettingsFiles(projectDir, configDir) {
+  return [
+    path.join(projectDir, '.claude', 'settings.local.json'),
+    path.join(projectDir, '.claude', 'settings.json'),
+    path.join(configDir, 'settings.json'),
+  ];
+}
+
+// SQ-533: a record is only as current as its inputs. It is stale when the
+// plugin version that wrote it is missing or differs from this one, when its
+// timestamp is unreadable, or when a wiring settings file was modified after it
+// was taken. mtimes only: nothing is parsed, and a missing file is no change.
+const STALE_RECORD_NOTICE = 'model-gateway: settings or the plugin changed since the last status check; a fresh check is running in the background (model-gateway doctor shows the current state).';
+function recordIsStale(record, { projectDir, configDir, version = pluginVersion() }) {
+  if (!record.pluginVersion || record.pluginVersion !== version) return true;
+  const recordedAt = Date.parse(record.at);
+  if (!Number.isFinite(recordedAt)) return true;
+  return wiringSettingsFiles(projectDir, configDir).some((file) => {
+    let stat;
+    try { stat = fs.statSync(file); } catch { return false; }
+    // record.at has millisecond precision; a write in that same millisecond is
+    // one the record already saw.
+    return Math.floor(stat.mtimeMs) > recordedAt;
+  });
+}
+
 // Builds the hook's stdout object from recorded state only. Never probes.
-function sessionStartOutput({ state = stateDir(), projectDir = process.cwd() } = {}) {
-  const record = readJson(contextPath(state, projectDir));
+function sessionStartOutput({
+  state = stateDir(),
+  projectDir = process.cwd(),
+  configDir = path.dirname(state),
+  version = pluginVersion(),
+} = {}) {
+  const stored = readJson(contextPath(state, projectDir));
   const lastResult = readJson(path.join(state, 'ensure.lastResult.json'));
   const lines = [];
   let systemMessage = null;
 
-  const recorded = record && record.schemaVersion === CONTEXT_SCHEMA_VERSION && record.output && typeof record.output === 'object'
-    ? record.output : null;
+  const valid = stored && stored.schemaVersion === CONTEXT_SCHEMA_VERSION && stored.output && typeof stored.output === 'object';
+  const stale = Boolean(valid) && recordIsStale(stored, { projectDir, configDir, version });
+  // A stale record is treated exactly like a missing one from here on.
+  const record = valid && !stale ? stored : null;
+  const recorded = record ? record.output : null;
   const recordedContext = recorded?.hookSpecificOutput?.additionalContext;
   if (typeof recordedContext === 'string' && recordedContext) {
     lines.push(`model-gateway status as of ${record.at} (rechecking in the background):`, recordedContext);
   }
   if (typeof recorded?.systemMessage === 'string' && recorded.systemMessage) systemMessage = recorded.systemMessage;
+  if (stale) {
+    const old = stored.output;
+    const hadText = (typeof old.hookSpecificOutput?.additionalContext === 'string' && old.hookSpecificOutput.additionalContext)
+      || (typeof old.systemMessage === 'string' && old.systemMessage);
+    if (hadText) lines.push(STALE_RECORD_NOTICE);
+  }
 
   // ensure.lastResult.json is account-wide. Report it when this project has no
-  // record, or when it failed after this project's record was taken.
+  // current record, or when it failed after this project's record was taken.
   const notice = lastResultNotice(lastResult);
   const newer = !record || !(Date.parse(record.at) >= Date.parse(lastResult?.at));
   if (notice && newer && !lines.some((line) => line.includes(notice))) {
@@ -182,6 +240,7 @@ function runDetachedChild({ state = stateDir(), projectDir = process.cwd() } = {
     try {
       writeAtomically(contextPath(state, projectDir), {
         schemaVersion: CONTEXT_SCHEMA_VERSION,
+        pluginVersion: pluginVersion(),
         project: canonicalProject(projectDir),
         at: new Date().toISOString(),
         output,
@@ -207,7 +266,10 @@ module.exports = {
   contextPath,
   ensureInFlight,
   lastResultNotice,
+  pluginVersion,
+  recordIsStale,
   runDetachedChild,
+  STALE_RECORD_NOTICE,
   runSessionStart,
   sessionStartOutput,
   spawnDetachedChild,
