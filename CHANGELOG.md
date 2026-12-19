@@ -8,6 +8,17 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.33.0 (2026-12-19)
+
+### model-gateway 0.57.2 → 0.57.3
+
+#### Fixes
+
+- model-gateway: SessionStart no longer replays a recorded status that a settings change or plugin upgrade has since made wrong (SQ-533)
+  The SessionStart hook used to replay the last recorded ensure status for a project whenever its schema matched, so a 'not wired' warning recorded before the project was wired, or by an older plugin version, reached the next session as current status. The detached check now stamps the plugin version into the record, and the hook drops a record from another version or one older than the mtime of the project's .claude/settings.local.json or .claude/settings.json or the config dir's settings.json. A dropped record is replaced by one neutral line saying a fresh check is running, and it counts as missing for the ensure.lastResult.json failure fallback.
+- model-gateway: the /model discovery cache keeps each Copilot row's [1m] marker when ensure, doctor or the CLI writes it (SQ-534)
+  ensure, doctor and the CLI rewrote Claude Code's discovery cache in their own process before registering the pinned login's Copilot windows, so every `copilot-*` row fell to the 128k default and a 1M-window row lost its `[1m]` marker, giving it a 200k client window in `/model`. The cache write and doctor's "matches live list / stale" comparison now register the windows from `$STATE/copilot-models.json` first (a local file read, no network call). doctor no longer reports "matches live list" for a cache that is missing those markers. Codex and native Anthropic ids are unchanged.
+
 ## v4.32.0 (2026-12-18)
 
 ### model-gateway 0.57.1 → 0.57.2
