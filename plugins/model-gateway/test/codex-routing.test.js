@@ -372,3 +372,55 @@ test('SQ-514: an identity-mismatch refusal is route-logged without naming either
   assert.equal(gateway.codexBackend.calls.length, 0);
   assertNoCredentialMaterial(gateway.home, OTHER);
 });
+
+// SQ-513: the shim advertises no Codex id it cannot serve, -ultrafast
+// included. A live review saw `claude -p --model claude-gpt-6-astra-ultrafast[1m]`
+// fail with Claude Code's "issue with the selected model" 404. That request
+// never reached this gateway. The config tree's settings.json pinned
+// ANTHROPIC_BASE_URL to another relay, which beats an exported one, and that
+// relay has no -ultrafast routes. Real `claude -p` (2.1.347) pointed at this
+// shim served every advertised id, both -ultrafast ones included
+// (verification/SQ-513/e2e-base.json). It runs no check of its own on a
+// gateway id. It sends the id as typed, minus a trailing `[1m]`, which becomes
+// the context-1m beta, to POST /v1/messages?beta=true. This test replays that
+// wire form for every advertised row.
+function claudeCodeWireRequest(advertisedId) {
+  const oneMillion = /\[1m\]$/.test(advertisedId);
+  return {
+    model: advertisedId.replace(/\[1m\]$/, ''),
+    headers: {
+      'anthropic-beta': ['claude-code-20250219', ...(oneMillion ? ['context-1m-2025-08-07'] : []), 'interleaved-thinking-2025-05-14'].join(','),
+      'anthropic-version': '2023-06-01',
+    },
+  };
+}
+
+test('SQ-513: every advertised Codex id, -ultrafast included, is served when sent the way Claude Code sends it', async (t) => {
+  const gateway = await shim(t);
+  const advertised = JSON.parse((await request(gateway.port, 'GET', '/v1/models')).body).data
+    .map((model) => model.id)
+    .filter((id) => /^claude-gpt-/.test(id));
+  const ultrafast = advertised.filter((id) => /-ultrafast(?:\[1m\])?$/.test(id));
+  assert.deepEqual(ultrafast, ['claude-gpt-6.1-sol-ultrafast[1m]', 'claude-gpt-6-astra-ultrafast[1m]'],
+    'the fixture cache holds both allowlisted models, so the loop below covers -ultrafast');
+
+  for (const id of advertised) {
+    // The picker form Claude Code accepts for a gateway row: the `claude-`
+    // family prefix, no whitespace, an optional trailing `[1m]` window marker.
+    assert.match(id, /^claude-gpt-[a-z0-9.-]+(?:\[1m\])?$/, `${id} is a picker id Claude Code passes through`);
+    const wire = claudeCodeWireRequest(id);
+    const before = gateway.codexBackend.calls.length;
+    const response = await request(gateway.port, 'POST', '/v1/messages?beta=true', messages({ model: wire.model }), wire.headers);
+
+    assert.equal(response.status, 200, `${id}: ${response.body}`);
+    assert.match(response.body, /event: message_stop/, `${id} streams a complete message`);
+    assert.equal(gateway.codexBackend.calls.length, before + 1, `${id} reaches the Codex backend exactly once`);
+    const sent = JSON.parse(gateway.codexBackend.calls.at(-1).body);
+    const bare = wire.model.slice('claude-'.length);
+    const tier = bare.endsWith('-ultrafast') ? 'ultrafast' : bare.endsWith('-fast') ? 'priority' : undefined;
+    assert.equal(sent.model, bare.replace(/-(?:ultra)?fast$/, ''), `${id} names its base model upstream`);
+    assert.equal(sent.service_tier, tier, `${id} asks for its own service tier`);
+  }
+  assert.equal(gateway.anthropic.calls.length, 0, 'no advertised Codex id falls through to Anthropic');
+  assert.equal(gateway.proxy.calls.length, 0);
+});
