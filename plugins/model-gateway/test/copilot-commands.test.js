@@ -16,6 +16,8 @@ const test = require('node:test');
 const { spawnGatewayProcessSync } = require('./support.js');
 
 const COMMANDS = path.join(__dirname, '..', 'lib', 'commands.js');
+const CATALOG = path.join(__dirname, '..', 'lib', 'catalog.js');
+const MODEL_PROFILES = path.join(__dirname, '..', 'lib', 'model-profiles.js');
 const J = JSON.stringify;
 
 const MARKER = 'SENTINEL';
@@ -114,8 +116,26 @@ function sandbox(t) {
     pinFile: path.join(state, 'copilot-account.json'),
     tokenFile: path.join(state, 'copilot', 'github-token.json'),
     modelsFile: path.join(state, 'copilot-models.json'),
+    profilesFile: path.join(state, 'model-profiles.json'),
     outputs: [],
   };
+}
+
+// Runs `-e <script>` in a child with the sandbox as HOME and CLAUDE_CONFIG_DIR
+// and the shim port closed, which is what every command test here needs.
+function runScript(tree, lines) {
+  const { ANTHROPIC_BASE_URL, ...environment } = process.env;
+  const result = spawnGatewayProcessSync(process.execPath, ['-e', lines.join('\n')], {
+    cwd: tree.project,
+    encoding: 'utf8',
+    timeout: 20000,
+    isolatedOverrides: { CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9', CLAUDE_CONFIG_DIR: tree.configDir },
+    env: { ...environment, HOME: tree.home, USERPROFILE: tree.home },
+  });
+  assert.ifError(result.error);
+  const output = `${result.stdout}${result.stderr}`;
+  tree.outputs.push(output);
+  return { code: result.status, stdout: result.stdout, stderr: result.stderr, output };
 }
 
 function scenario({ users = { [TOKEN_ALICE]: ALICE }, polls = [], exchange, models = MODELS } = {}) {
@@ -349,4 +369,164 @@ test('usage names the copilot commands and the policy table keeps live copilot i
   assert.match(usage, /Copilot backend:/);
   assert.ok(rows.some(([backend, id]) => backend === 'copilot' && id === 'gpt-5'), JSON.stringify(rows));
   assert.ok(rows.some(([backend, id]) => backend === 'copilot' && id === 'claude-sonnet-4.5'), JSON.stringify(rows));
+  // SQ-536: the usage text is agent-facing, so it has to name the shortcut
+  // commands and the two rules a caller cannot discover any other way.
+  assert.ok(usage.includes('alias set <name> <model-id> | alias rm <name> | alias list'), usage);
+  assert.match(usage, /opus, sonnet, haiku, fable, best, default,\s+opusplan/, usage);
+  assert.ok(usage.includes('model-profiles.json'), usage);
+});
+
+// -------------------------------------------------- SQ-536 model shortcuts
+
+// The shim's advertised ids for these tests. `null` models stands for a shim
+// that is not answering at all.
+const ADVERTISED = ['copilot-gpt-5.2', 'claude-gpt-6-astra[1m]'];
+
+function runAlias(tree, argv, models = ADVERTISED) {
+  const fetchModels = models === null
+    ? `async () => { throw new Error('shim /v1/models returned 503'); }`
+    : `async () => ${J(models.map((id) => ({ id })))}`;
+  return runScript(tree, [
+    `const { commands } = require(${J(COMMANDS)});`,
+    `Promise.resolve(commands.alias({ argv: ${J(argv)}, fetchModels: ${fetchModels} }))`,
+    `  .catch((error) => { console.error('model-gateway: ' + error.message); process.exit(1); });`,
+  ]);
+}
+
+test('alias set names a model, alias list shows it, alias rm drops it, and the file is this tree\'s own', (t) => {
+  const tree = sandbox(t);
+
+  const empty = runAlias(tree, ['list']);
+  assert.equal(empty.code, 0, empty.output);
+  assert.ok(empty.stdout.includes(`model shortcuts: none (${tree.profilesFile})`), empty.output);
+
+  // A trailing [1m] is accepted and stored bare: it is a client-side window
+  // marker, not part of the model's identity.
+  const set = runAlias(tree, ['set', 'fast', 'claude-gpt-6-astra[1m]']);
+  assert.equal(set.code, 0, set.output);
+  assert.ok(set.stdout.includes('Saved the model shortcut `fast` -> claude-gpt-6-astra'), set.output);
+  assert.ok(set.stdout.includes('advertises it as `fast[1m]`'), 'the marker comes from the target row');
+  assert.deepEqual(readJson(tree.profilesFile), { aliases: { fast: 'claude-gpt-6-astra' }, profiles: {} });
+  assert.equal(fs.statSync(tree.profilesFile).mode & 0o777, 0o600);
+
+  const second = runAlias(tree, ['set', 'big', 'copilot-gpt-5.2']);
+  assert.equal(second.code, 0, second.output);
+  assert.ok(second.stdout.includes('advertises it as `big`'), 'a row without the marker gives a shortcut without one');
+
+  const listed = runAlias(tree, ['list']);
+  assert.equal(listed.code, 0, listed.output);
+  assert.ok(listed.stdout.includes('model shortcuts: 2 in '), listed.output);
+  assert.match(listed.stdout, /^ {2}fast -> claude-gpt-6-astra$/m, listed.output);
+  assert.match(listed.stdout, /^ {2}big -> copilot-gpt-5\.2$/m, listed.output);
+
+  const removed = runAlias(tree, ['rm', 'big']);
+  assert.equal(removed.code, 0, removed.output);
+  assert.ok(removed.stdout.includes('Removed the model shortcut `big` (was copilot-gpt-5.2)'), removed.output);
+  assert.deepEqual(readJson(tree.profilesFile).aliases, { fast: 'claude-gpt-6-astra' });
+
+  const missing = runAlias(tree, ['rm', 'big']);
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.stderr, /alias rm: this tree has no shortcut named `big`/);
+});
+
+test('alias set refuses a Claude Code built-in, an unusable name, a name that shadows a model, and an unadvertised target', (t) => {
+  const tree = sandbox(t);
+
+  const builtIn = runAlias(tree, ['set', 'opus', 'copilot-gpt-5.2']);
+  assert.notEqual(builtIn.code, 0, builtIn.output);
+  assert.match(builtIn.stderr, /alias set refused: `opus` is one of Claude Code's own model names/);
+  assert.match(builtIn.stderr, /never reach the gateway/, 'the refusal says why, not just that it is refused');
+
+  const plus = runAlias(tree, ['set', 'fast+', 'copilot-gpt-5.2']);
+  assert.notEqual(plus.code, 0);
+  assert.match(plus.stderr, /not a usable shortcut name/);
+  assert.match(plus.stderr, /Claude Code strips `\+`/);
+
+  const shadow = runAlias(tree, ['set', 'copilot-gpt-5.2', 'claude-gpt-6-astra']);
+  assert.notEqual(shadow.code, 0);
+  assert.match(shadow.stderr, /already an advertised gateway model/);
+
+  const dispatch = runAlias(tree, ['set', 'claude-codex-auto', 'copilot-gpt-5.2']);
+  assert.notEqual(dispatch.code, 0);
+  assert.match(dispatch.stderr, /dispatch model id/);
+
+  const unknownTarget = runAlias(tree, ['set', 'fast', 'copilot-gpt-9']);
+  assert.notEqual(unknownTarget.code, 0);
+  assert.match(unknownTarget.stderr, /`copilot-gpt-9` is not a model this gateway advertises/);
+
+  assert.equal(fs.existsSync(tree.profilesFile), false, 'no refusal writes the file');
+
+  const noShim = runAlias(tree, ['set', 'fast', 'copilot-gpt-5.2'], null);
+  assert.notEqual(noShim.code, 0);
+  assert.match(noShim.stderr, /the shim is not answering .*so the target cannot be checked/);
+  assert.match(noShim.stderr, /ensure/);
+  assert.equal(fs.existsSync(tree.profilesFile), false);
+
+  const usage = runAlias(tree, ['show']);
+  assert.notEqual(usage.code, 0);
+  assert.match(usage.stderr, /usage: model-gateway\.js alias set <name> <model-id> \| alias rm <name> \| alias list/);
+});
+
+test('alias list and doctor flag a shortcut whose target is gone, and a symlinked shortcut file is refused', (t) => {
+  const tree = sandbox(t);
+  assert.equal(runAlias(tree, ['set', 'fast', 'copilot-gpt-5.2']).code, 0);
+
+  // The target leaves the roster: the picker row is gone and `/model fast`
+  // would be refused, so both read-only reports have to say so.
+  const stale = runAlias(tree, ['list'], ['claude-gpt-6-astra[1m]']);
+  assert.notEqual(stale.code, 0, stale.output);
+  assert.match(stale.stdout, /fast -> copilot-gpt-5\.2 \(MISSING: that model is not advertised now/);
+  assert.match(stale.stdout, /alias rm fast/);
+
+  const doctorLine = runScript(tree, [
+    `const c = require(${J(COMMANDS)});`,
+    `c.reportModelShortcuts([{ id: 'claude-gpt-6-astra[1m]' }]);`,
+    `c.reportModelShortcuts([{ id: 'copilot-gpt-5.2' }]);`,
+    `c.reportModelShortcuts(null);`,
+  ]);
+  assert.equal(doctorLine.code, 0, doctorLine.output);
+  assert.match(doctorLine.stderr, /WARNING: 1 model shortcut points at a model this gateway no longer advertises \(fast -> copilot-gpt-5\.2\)/);
+  assert.match(doctorLine.stdout, /model shortcuts: 1 in .*: fast -> copilot-gpt-5\.2/);
+  assert.match(doctorLine.stdout, /targets unchecked \(the live model list is unavailable\)/);
+
+  // The file is this tree's own record; a link to another tree's file is
+  // refused rather than followed, by the CLI and by doctor alike.
+  const other = path.join(tree.root, 'other-tree-model-profiles.json');
+  fs.writeFileSync(other, JSON.stringify({ aliases: { stolen: 'copilot-gpt-5.2' }, profiles: {} }));
+  fs.rmSync(tree.profilesFile);
+  fs.symlinkSync(other, tree.profilesFile);
+  const linked = runAlias(tree, ['list']);
+  assert.notEqual(linked.code, 0);
+  assert.match(linked.stderr, /is a symlink, not this tree's own shortcut file/);
+  const linkedDoctor = runScript(tree, [
+    `require(${J(COMMANDS)}).reportModelShortcuts([{ id: 'copilot-gpt-5.2' }]);`,
+  ]);
+  assert.match(linkedDoctor.stdout, /model shortcuts: .* was not read \(symlinked\)/);
+});
+
+// catalog.json is the board's route source and its slugs are pinned in route
+// tables, so a name one tree's user invented must never become one. doctor's
+// live-id comparison has to know about the rows for the opposite reason: they
+// really are served, so they are not "extra".
+test('a shortcut row never enters catalog.json, but doctor expects it in the live model list', (t) => {
+  const tree = sandbox(t);
+  const probe = runScript(tree, [
+    `const c = require(${J(COMMANDS)});`,
+    `const { buildCatalog, modelCatalogDetails } = require(${J(CATALOG)});`,
+    `require(${J(MODEL_PROFILES)}).writeModelProfiles({ aliases: { fast: 'copilot-gpt-5.2' }, profiles: {} });`,
+    `const live = ['copilot-gpt-5.2', 'fast'];`,
+    `const ids = live.filter((id) => modelCatalogDetails(id) != null);`,
+    `process.stdout.write(JSON.stringify({`,
+    `  catalogIds: buildCatalog(ids).models.map((model) => model.id),`,
+    `  aliasDetails: modelCatalogDetails('fast'),`,
+    `  expected: c.expectedShimModelIds(live),`,
+    `  difference: c.modelIdDifference(live),`,
+    `}));`,
+  ]);
+  assert.equal(probe.code, 0, probe.output);
+  const { catalogIds, aliasDetails, expected, difference } = JSON.parse(probe.stdout);
+  assert.deepEqual(catalogIds, ['copilot-gpt-5.2'], 'the shortcut row has no catalog details, so it is dropped');
+  assert.equal(aliasDetails, null);
+  assert.ok(expected.includes('fast'), JSON.stringify(expected));
+  assert.deepEqual(difference, { missing: [], extra: [] }, 'doctor does not call a served shortcut row an extra id');
 });

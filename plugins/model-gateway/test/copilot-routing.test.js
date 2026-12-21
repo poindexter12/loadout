@@ -32,6 +32,9 @@ const MODELS = Object.freeze([
   { id: 'claude-sonnet-4.5', name: 'Claude Sonnet 4.5', vendor: 'Anthropic', endpoints: ['messages', 'chat'], contextWindow: 200000, maxOutput: 32000, tools: true, vision: true, policyState: 'enabled' },
   { id: 'gpt-5.2', name: 'GPT-5.2', vendor: 'OpenAI', endpoints: ['responses'], contextWindow: 400000, maxOutput: 128000, tools: true, vision: true, policyState: null },
   { id: 'gpt-4.1', name: 'GPT-4.1', vendor: 'Azure OpenAI', endpoints: ['chat'], contextWindow: 128000, maxOutput: 16384, tools: true, vision: true, policyState: null },
+  // SQ-536: a listed 1M row, so an advertised id that carries the `[1m]`
+  // picker marker is available to point a shortcut at.
+  { id: 'claude-opus-4.9', name: 'Claude Opus 4.9', vendor: 'Anthropic', endpoints: ['messages'], contextWindow: 1000000, maxOutput: 64000, tools: true, vision: true, policyState: 'enabled' },
   { id: 'gemini-3-pro', name: 'Gemini 3 Pro', vendor: 'Google', endpoints: [], contextWindow: 1000000, maxOutput: 64000, tools: true, vision: true, policyState: 'disabled' },
 ]);
 
@@ -662,6 +665,117 @@ test('Claude Code discovery keeps every copilot-* row, not only the ones naming 
   } finally {
     runtime.registerCopilotCacheModels([]);
   }
+});
+
+// ------------------------------------------------ SQ-536 model shortcuts
+//
+// A user-named shortcut is advertised on /v1/models and resolved on the request
+// path, both against the roster this tree actually serves. The Copilot fixture
+// is the roster used here because it is the one with rows on both sides of the
+// `[1m]` rule (a 400k row without the marker, a 1M row with it).
+
+function writeShortcuts(state, aliases) {
+  writePrivate(path.join(state, 'model-profiles.json'), { aliases, profiles: {} });
+}
+
+test('a shortcut is advertised next to its target, carrying that row\'s window and [1m] marker, and a new one needs no shim restart', async (t) => {
+  const gateway = await copilotGateway(t);
+  writeShortcuts(gateway.state, {
+    fast: 'copilot-gpt-5.2',
+    long: 'copilot-claude-opus-4.9',
+    gone: 'copilot-gpt-9',
+    hidden: 'copilot-gpt-4.1',
+  });
+
+  const rows = JSON.parse((await request(gateway.port, 'GET', '/v1/models')).body).data;
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  assert.ok(byId.has('copilot-gpt-5.2'), `the gateway's own rows are still served: ${[...byId.keys()]}`);
+  // The target has no `[1m]` (400k is under the 1M client window), so neither
+  // has its shortcut, and the row borrows the target's window outright.
+  assert.deepEqual(byId.get('fast'), { id: 'fast', display_name: 'fast → Copilot · GPT-5.2', type: 'model', max_input_tokens: 400000 });
+  assert.equal(byId.has('fast[1m]'), false, `${[...byId.keys()]}`);
+  // The 1M target does carry `[1m]`, so the shortcut is advertised as `long[1m]`.
+  assert.deepEqual(byId.get('long[1m]'), { id: 'long[1m]', display_name: 'long → Copilot · Claude Opus 4.9', type: 'model', max_input_tokens: 1000000 });
+  assert.equal(byId.has('long'), false, `${[...byId.keys()]}`);
+  // A shortcut to a model that does not exist, and one to a row kept in the
+  // cache but below the window floor, are both unadvertised: only a row this
+  // tree serves can be named in the picker.
+  assert.equal([...byId.keys()].some((id) => id.startsWith('gone')), false, `${[...byId.keys()]}`);
+  assert.equal([...byId.keys()].some((id) => id.startsWith('hidden')), false, `${[...byId.keys()]}`);
+
+  // The file is re-read per response, so `alias set` reaches the picker without
+  // restarting the shim.
+  writeShortcuts(gateway.state, { fast: 'copilot-gpt-5.2', added: 'copilot-claude-sonnet-4.5' });
+  const updated = JSON.parse((await request(gateway.port, 'GET', '/v1/models')).body).data.map((row) => row.id);
+  assert.ok(updated.includes('added'), `${updated}`);
+  assert.ok(updated.includes('fast'), `${updated}`);
+  assert.equal(updated.includes('long[1m]'), false, 'a removed shortcut stops being advertised too');
+  assert.equal(gateway.anthropic.calls.length, 0, 'listing models never reaches Anthropic');
+});
+
+test('a request naming a shortcut routes to the real target, and everything after resolution names the target', async (t) => {
+  const gateway = await copilotGateway(t);
+  writeShortcuts(gateway.state, { fast: 'copilot-gpt-5.2' });
+
+  // Claude Code sends `--model fast[1m]` as model `fast` plus the context-1m
+  // beta header, so this is the exact wire form the gateway has to resolve.
+  const response = await request(gateway.port, 'POST', '/v1/messages?beta=true', {
+    model: 'fast',
+    max_tokens: 2048,
+    stream: true,
+    output_config: { effort: 'medium' },
+    messages: [{ role: 'user', content: 'weather in Paris?' }],
+  }, { 'anthropic-beta': 'context-1m-2025-08-07' });
+
+  assert.equal(response.status, 200, response.body);
+  const call = gateway.copilot.calls[0];
+  assert.equal(call.url, '/responses', 'the target\'s endpoint, not a default');
+  assert.equal(JSON.parse(call.body).model, 'gpt-5.2', 'the shortcut never reaches Copilot');
+  const { message, error } = assemble(response.body);
+  assert.equal(error, null);
+  assert.equal(message.model, 'copilot-gpt-5.2', 'the client is told the real target, not the shortcut');
+  const logged = routeLog(gateway.home).filter((entry) => entry.backend === 'copilot');
+  assert.equal(logged.length, 1, JSON.stringify(routeLog(gateway.home)));
+  assert.equal(logged[0].model, 'gpt-5.2', 'the route log records the model that ran');
+  assert.equal(gateway.anthropic.calls.length, 0, 'no Anthropic fallback');
+
+  // A shortcut never captures a real id: the target still works under its own
+  // name, and an unknown name is still a plain Anthropic passthrough.
+  const direct = await request(gateway.port, 'POST', '/v1/messages', {
+    model: 'copilot-gpt-5.2', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(direct.status, 200, direct.body);
+  assert.equal(JSON.parse(gateway.copilot.calls[1].body).model, 'gpt-5.2');
+});
+
+test('a shortcut whose target is no longer advertised is refused by name, never passed through to Anthropic', async (t) => {
+  const gateway = await copilotGateway(t);
+  writeShortcuts(gateway.state, { fast: 'copilot-gpt-9', hidden: 'copilot-gpt-4.1' });
+
+  const refused = await request(gateway.port, 'POST', '/v1/messages', {
+    model: 'fast', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(refused.status, 404, refused.body);
+  const { error } = JSON.parse(refused.body);
+  assert.equal(error.type, 'not_found_error');
+  assert.match(error.message, /shortcut `fast`/, error.message);
+  assert.match(error.message, /copilot-gpt-9/, error.message);
+  assert.match(error.message, /model-gateway alias list/, error.message);
+  assert.match(error.message, /No Anthropic fallback was used/, error.message);
+  assert.equal(gateway.anthropic.calls.length, 0, 'the request is refused, not silently answered by Anthropic');
+  assert.equal(gateway.copilot.calls.length, 0, 'and no Copilot call is made either');
+
+  // A row kept in the cache for its window is not advertised, so a shortcut to
+  // it is refused the same way -- the model is still reachable by its own id.
+  const toHidden = await request(gateway.port, 'POST', '/v1/messages', {
+    model: 'hidden', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.equal(toHidden.status, 404, toHidden.body);
+  assert.match(JSON.parse(toHidden.body).error.message, /shortcut `hidden`/);
+
+  const logged = routeLog(gateway.home).filter((entry) => entry.backend === 'alias');
+  assert.equal(logged.length, 2, JSON.stringify(routeLog(gateway.home)));
+  assert.deepEqual(logged.map((entry) => [entry.model, entry.via]), [['fast', 'alias-unresolved'], ['hidden', 'alias-unresolved']]);
 });
 
 test('the Copilot test-host override reaches loopback only and fails closed', async () => {
