@@ -667,3 +667,119 @@ test('SQ-1901: only states someone must act on become the user line', (t) => {
   assert.equal(output.systemMessage, output.hookSpecificOutput.additionalContext.split('\n').pop());
   assert.equal(output.systemMessage.includes('\n'), false);
 });
+
+// -------------------------------------------------- SQ-537 project profile selection
+//
+// ANTHROPIC_CUSTOM_HEADERS carries the profile a project selects, and it is the
+// user's key too: one line per header. Every case here checks that this plugin
+// writes and removes exactly its own `x-model-gateway-profile` line.
+
+const PROFILE_HEADER = 'x-model-gateway-profile';
+const CUSTOM_HEADERS = 'ANTHROPIC_CUSTOM_HEADERS';
+const USER_HEADER = 'X-Corp-Trace: keep-me';
+
+function writeProfiles(home, profiles) {
+  writeJson(path.join(home, '.claude', 'model-gateway', 'model-profiles.json'), { aliases: {}, profiles });
+}
+
+function projectEnv(project) {
+  return JSON.parse(fs.readFileSync(path.join(project, '.claude', 'settings.local.json'), 'utf8')).env;
+}
+
+function customHeaders(project) {
+  return projectEnv(project)[CUSTOM_HEADERS];
+}
+
+test('env --write-project --profile merges our header line and keeps the user\'s own', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: { allow: ['copilot-*'] } });
+  writeJson(path.join(project, '.claude', 'settings.local.json'), { env: { [CUSTOM_HEADERS]: USER_HEADER } });
+
+  const first = run(home, project, ['env', '--write-project', '--profile', 'web']);
+  assert.equal(first.code, 0, first.output);
+  assert.equal(customHeaders(project), `${USER_HEADER}\n${PROFILE_HEADER}: web`);
+  assert.match(first.output, /selects the model profile `web`/);
+  assert.match(first.output, /still routes when its id is typed/);
+
+  // Re-selecting replaces our line in place rather than appending a second one.
+  writeProfiles(home, { web: { allow: ['copilot-*'] }, lean: { deny: ['*grok*'] } });
+  assert.equal(run(home, project, ['env', '--write-project', '--profile', 'lean']).code, 0);
+  assert.equal(customHeaders(project), `${USER_HEADER}\n${PROFILE_HEADER}: lean`);
+});
+
+test('re-wiring without --profile and env --remove take out only our header line', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: {} });
+  assert.equal(run(home, project, ['env', '--write-project', '--profile', 'web']).code, 0);
+  assert.equal(customHeaders(project), `${PROFILE_HEADER}: web`);
+
+  // Nothing else is in the key, so unselecting deletes it outright.
+  assert.equal(run(home, project, ['env', '--write-project']).code, 0);
+  assert.equal(Object.hasOwn(projectEnv(project), CUSTOM_HEADERS), false, JSON.stringify(projectEnv(project)));
+
+  // With a header of the user's own in it, the key survives both the unselect
+  // and the unwire, carrying every line that is not ours.
+  const settings = JSON.parse(fs.readFileSync(path.join(project, '.claude', 'settings.local.json'), 'utf8'));
+  settings.env[CUSTOM_HEADERS] = `${USER_HEADER}\n${PROFILE_HEADER}: web\nX-Other: two`;
+  writeJson(path.join(project, '.claude', 'settings.local.json'), settings);
+  assert.equal(run(home, project, ['env', '--write-project']).code, 0);
+  assert.equal(customHeaders(project), `${USER_HEADER}\nX-Other: two`);
+
+  assert.equal(run(home, project, ['env', '--remove']).code, 0);
+  assert.equal(customHeaders(project), `${USER_HEADER}\nX-Other: two`, 'unwiring removes our line, never the user\'s headers');
+  assert.equal(Object.hasOwn(projectEnv(project), 'ANTHROPIC_BASE_URL'), false);
+});
+
+test('env --remove deletes a header key that held nothing but our line', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: {} });
+  assert.equal(run(home, project, ['env', '--write-project', '--profile', 'web']).code, 0);
+
+  assert.equal(run(home, project, ['env', '--remove']).code, 0);
+  const settings = JSON.parse(fs.readFileSync(path.join(project, '.claude', 'settings.local.json'), 'utf8'));
+  assert.equal(settings.env, undefined, JSON.stringify(settings));
+});
+
+test('env refuses a profile this tree does not define, and refuses --profile outside a project write', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: {} });
+
+  const unknown = run(home, project, ['env', '--write-project', '--profile', 'nope']);
+  assert.equal(unknown.code, 2, unknown.output);
+  assert.match(unknown.output, /no model profile named `nope`/);
+  assert.match(unknown.output, /profile list/);
+  assert.equal(fs.existsSync(path.join(project, '.claude', 'settings.local.json')), false, 'a refused selection writes nothing');
+
+  for (const [args, expected] of [
+    [['env', '--write-user', '--profile', 'web'], /only applies to --write-project/],
+    [['env', '--remove', '--profile', 'web'], /takes no --profile/],
+    [['env', '--write-project', '--profile'], /takes a profile name/],
+  ]) {
+    const result = run(home, project, args);
+    assert.equal(result.code, 2, `${args.join(' ')}: ${result.output}`);
+    assert.match(result.output, expected);
+  }
+});
+
+test('an automatic re-wire keeps a project\'s profile selection', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: {} });
+  assert.equal(run(home, project, ['env', '--write-project', '--profile', 'web']).code, 0);
+
+  // A mode sync rewrites the env block with no --profile of its own; it must
+  // not take a selection with it.
+  const settings = JSON.parse(fs.readFileSync(path.join(project, '.claude', 'settings.local.json'), 'utf8'));
+  delete settings.env.ENABLE_TOOL_SEARCH;
+  writeJson(path.join(project, '.claude', 'settings.local.json'), settings);
+  const result = spawnGatewayProcessSync(process.execPath, ['-e', `require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'commands.js'))}).writeEnv('project', false, { mode: 'default', quiet: true })`], {
+    cwd: project,
+    encoding: 'utf8',
+    timeout: 20000,
+    isolatedOverrides: { CODEX_GATEWAY_PORT: '9', CODEX_GATEWAY_WORKER_PORT: '9' },
+    env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_GATEWAY_PORT: '9' },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(customHeaders(project), `${PROFILE_HEADER}: web`);
+  assert.equal(projectEnv(project).ENABLE_TOOL_SEARCH, 'true', 'the re-wire did run');
+});

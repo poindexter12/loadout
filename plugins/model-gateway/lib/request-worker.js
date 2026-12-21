@@ -18,7 +18,8 @@ const { CodexAccountError, readCodexAccount, verifyCodexAccount } = require('./c
 const { CopilotAuthError, getCopilotSession, invalidateCopilotSession, readCopilotPin } = require('./copilot-auth.js');
 const { readCopilotCache, resolveCopilotModel } = require('./copilot-catalog.js');
 const {
-  ALIAS_LIST_COMMAND, applyProfileToRoster, bareModelId, readModelProfiles, resolveAlias,
+  ALIAS_LIST_COMMAND, aliasModelIds, applyProfileToRoster, bareModelId, readModelProfiles,
+  resolveAlias, validateProfileName,
 } = require('./model-profiles.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
 const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot } = require('./process-supervision.js');
@@ -30,7 +31,7 @@ const {
   COMPAT_PORT, DISPATCH_ROUTE_CACHE_PATH, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX, LIST_DISPATCH_MODEL,
   PLUGIN_VERSION, PREFIX, PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG,
   REQUEST_ROUTE_LOG_PATH, ROUTE_TELEMETRY_ENABLED, ROUTE_TELEMETRY_TIMEOUT_MS, SHIM_PORT, SOCKET_PATH,
-  MODEL_WINDOW_POLICY, STATE, syncGatewayDiscoveryCache, TRACE_HEADERS,
+  MODEL_PROFILE_HEADER, MODEL_WINDOW_POLICY, STATE, syncGatewayDiscoveryCache, TRACE_HEADERS,
   codexAccountSetCommand, codexContextWindow, codexContextWindowModelId, copilotTestSessionOptions, mkdirs,
   resolveGatewayModelPolicy, resolveNewestInstalledCliPath,
 } = require('./runtime.js');
@@ -367,6 +368,19 @@ function dispatchRequestIdentity(req, payload) {
     parentAgentId,
     sessionSource: headerSessionId ? 'header' : 'metadata',
   };
+}
+
+// SQ-537. The model profile this request's project selected, or null. The only
+// thing Claude Code sends that identifies a project is the project's own
+// ANTHROPIC_CUSTOM_HEADERS, so this header is read exactly where the
+// x-claude-code-* headers above are, on both /v1/models and /v1/messages.
+// A value this tree could not have written (bad shape) is treated as absent:
+// a profile only ever makes the answer shorter, so failing open is the safe
+// direction and doctor is the place that says a name is unknown.
+function requestProfileName(req) {
+  const raw = requestHeader(req, MODEL_PROFILE_HEADER);
+  const name = typeof raw === 'string' ? raw.trim() : '';
+  return name && !validateProfileName(name) ? name : null;
 }
 
 function routeMarkersInText(text, markers = []) {
@@ -1028,7 +1042,17 @@ function runWorker() {
     };
     if (logSentryPolicies) logAdvertisedSentryPolicies();
     try {
-      syncGatewayDiscoveryCache({ models: modelCache.data, baseUrl: effectiveBaseUrl().value || null });
+      // SQ-537: under an OAuth login Claude Code's /model picker reads this
+      // pre-seeded cache rather than asking /v1/models, so the shortcut rows go
+      // in too or they never reach the picker. The cache is ONE FILE PER TREE,
+      // so it carries the tree-level roster and the tree-level shortcuts and is
+      // never filtered by a project's profile.
+      const treeProfiles = readModelProfiles({ stateDir: STATE });
+      syncGatewayDiscoveryCache({
+        models: applyProfileToRoster(modelCache.data, treeProfiles),
+        shortcutIds: aliasModelIds(modelCache.data, treeProfiles),
+        baseUrl: effectiveBaseUrl().value || null,
+      });
     } catch (error) {
       console.error(`model-gateway: could not update discovery cache (${error.code || error.message})`);
     }
@@ -1742,10 +1766,13 @@ function runWorker() {
   // always wins: `alias set` refuses a name that shadows an advertised id, but
   // the file is one a user can edit and a model published later could collide,
   // and an advertised row must never be captured by a shortcut.
-  function resolveModelShortcut(model) {
+  // SQ-537: resolved against the request's own profile, so a profile shortcut
+  // beats a tree shortcut of the same name. The profile never hides a model
+  // from this path -- only from the list.
+  function resolveModelShortcut(model, profile) {
     const bare = bareModelId(model);
     if (!bare || gatewayProviderForId(bare)) return null;
-    const resolved = resolveAlias(bare, readModelProfiles({ stateDir: STATE }));
+    const resolved = resolveAlias(bare, readModelProfiles({ stateDir: STATE }), { profile });
     if (!resolved) return null;
     const row = modelCache.data.find((candidate) => bareModelId(candidate.id) === resolved.target);
     return { ...resolved, advertisedId: row ? row.id : null };
@@ -2007,7 +2034,7 @@ function runWorker() {
     // line the request carries the real target, so routing, usage logs,
     // budgets, window policy and every refusal name the model, not the
     // shortcut.
-    const shortcut = resolveModelShortcut(parsedPayload.model);
+    const shortcut = resolveModelShortcut(parsedPayload.model, requestProfileName(req));
     if (shortcut && !shortcut.advertisedId) {
       return refuseUnresolvedShortcut(req, res, pathOnly, shortcut, requestedEffort, routeTelemetry);
     }
@@ -2103,7 +2130,15 @@ function runWorker() {
         // up without restarting the shim. modelCache itself stays the roster
         // the backends actually serve, which is what catalog.json is built from
         // (board routes pin slugs, so a shortcut must never become one).
-        const data = applyProfileToRoster(modelCache.data, readModelProfiles({ stateDir: STATE }));
+        // SQ-537: the filtering is per RESPONSE, from this request's own
+        // profile header, for the same reason -- one cache per tree, one answer
+        // per project. No header, or a name this tree does not define, serves
+        // the full roster.
+        const data = applyProfileToRoster(
+          modelCache.data,
+          readModelProfiles({ stateDir: STATE }),
+          { profile: requestProfileName(req) },
+        );
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ data, has_more: false }));
       };
