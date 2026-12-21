@@ -8,6 +8,17 @@ Releases before v3.208.0 predate this file and are not backfilled; `git log` is 
 those. Entries are generated from `.release/unreleased/*.md` by `scripts/release/cut.mjs`, so
 nothing here is hand-written.
 
+## v4.34.0 (2026-12-21)
+
+### model-gateway 0.57.3 → 0.58.0
+
+#### Features
+
+- model-gateway: name your own model shortcuts and select them in /model (SQ-536)
+  A user can give any advertised gateway model a name of their own, in this config tree's new $STATE/model-profiles.json, and then use that name in Claude Code: `model-gateway alias set fast claude-gpt-6-astra[1m]` makes `/model fast` and `--model fast` run GPT-6 Astra. The shim adds one /v1/models row per shortcut whose target it advertises, labelled `fast -> <target display name>`, carrying the target's window and its `[1m]` marker only when the target's own row has one. Requests resolve by the bare name before any backend routing, because Claude Code strips `[1m]` client-side, so routing, usage logs, budgets, window policy and refusals all name the real target. `alias set` refuses a name Claude Code resolves itself (opus, sonnet, haiku, fable, best, default, opusplan), a name that shadows an advertised gateway id or the dispatch id, a name outside ^[a-z0-9][a-z0-9._-]{0,31}$, and a target the shim does not advertise now. A shortcut whose target later leaves the roster is not listed and its requests are refused by name, never sent to Anthropic; `alias list` and doctor's `model shortcuts:` line flag it. catalog.json deliberately gains no shortcut rows, because Sidequest routes pin catalog slugs.
+- model-gateway: per-project model filter (a project picks a profile that hides models and can override shortcuts) (SQ-537)
+  A project can now show a shorter /model list than the tree's full roster. A profile lives in $STATE/model-profiles.json under `profiles`: `model-gateway profile set web --allow 'copilot-*' --deny '*grok*'`, with shortcuts of its own (`profile alias web fast copilot-claude-sonnet-4.5`) that override a tree shortcut of the same name, plus `profile list` and `profile rm`. Patterns are simple `*` globs over bare ids (a trailing [1m] is stripped before matching); deny wins over allow, and no allow means everything. A project selects one with `env --write-project --profile <name>`, which merges an `x-model-gateway-profile: <name>` line into that project's ANTHROPIC_CUSTOM_HEADERS and keeps every other line; env --remove, and a --write-project without --profile, remove only that line and delete the key only when nothing else is left. An automatic re-wire never changes a selection, and an unknown profile name is refused naming `profile list`. The shim reads the header on both GET /v1/models and POST /v1/messages, filters the LIST per response (no header, or an unknown name, still gets the full roster) and resolves shortcuts against the request's profile. The filter hides rows only: a hidden id typed by hand still routes, as the SQ-521 window-floor rows do, and it is not a security boundary. doctor reports each profile, the one each wired project selects, and warns about a selection naming a profile the tree no longer defines. Also: the shim now seeds Claude Code's tree-wide discovery cache with the shortcut rows, so a shortcut reaches the OAuth /model picker and not just /v1/models, and `alias set` refuses a name equal to one of this tree's effective Claude pins, which would otherwise capture every request for that pin.
+
 ## v4.33.0 (2026-12-19)
 
 ### model-gateway 0.57.2 → 0.57.3
