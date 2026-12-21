@@ -138,12 +138,38 @@ A few names are refused, each with the reason:
 
 - Claude Code's own names (`opus`, `sonnet`, `haiku`, `fable`, `best`, `default`, `opusplan`). Claude Code resolves those against its own model list, so a request for one never reaches the gateway and the shortcut would look saved while doing nothing.
 - A name that is already an advertised gateway id, or the `claude-codex-auto` dispatch id. A shortcut never shadows a real model.
+- A name equal to one of this tree's effective Claude pins, such as `claude-opus-5` (see `model-gateway pin`). Claude Code asks for the pin by its id whenever you pick opus, sonnet or fable, so a shortcut of that name would quietly reroute every one of those requests.
 - Anything outside `^[a-z0-9][a-z0-9._-]{0,31}$`. In particular a `+` cannot be used, because Claude Code strips it in its own window lookup, and square brackets belong to the `[1m]` marker.
 - A target the gateway does not advertise right now. `alias set` checks the target against the running shim's model list, so the gateway has to be up when you add one.
 
 If a model later leaves the list, for example when a Copilot seat or a Codex model cache changes, its shortcuts stop being advertised and a request for one is refused by name, saying which shortcut, which model is missing, and to run `alias list`. It is never sent to Anthropic instead. `alias list` marks those shortcuts `MISSING`, and `doctor`'s `model shortcuts:` line warns about them.
 
 Shortcuts stay out of `catalog.json`, the file Sidequest dispatch reads. Sidequest pins catalog slugs in its route table, and a name you invented in one tree is not a route any other tree could resolve, so board tickets keep using the real model ids.
+
+### Give one project a shorter model list
+
+The shortcuts above are the whole tree's. A **profile** is the per-project half: a named filter over the roster, with shortcuts of its own, that one project selects.
+
+```bash
+model-gateway profile set web --allow 'copilot-*' --deny '*grok*'
+model-gateway profile alias web fast copilot-claude-sonnet-4.5
+model-gateway profile list
+
+cd ~/code/web-app
+model-gateway env --write-project --profile web
+```
+
+After a Claude Code restart, that project's `/model` shows the Copilot rows, no Grok row, and `fast` pointing at Copilot's Sonnet. Every other project keeps the full list and the tree's own `fast`.
+
+Patterns are simple `*` globs over bare model ids, so `copilot-*` covers a row whether or not it carries the `[1m]` marker, and you never write the marker in a pattern. `deny` wins over `allow`, and leaving `allow` out means everything, so `profile set lean --deny '*grok*'` is the short way to drop one family. A profile shortcut overrides a tree shortcut of the same name for the projects that select that profile, and leaves it alone everywhere else.
+
+Selecting a profile writes one line, `x-model-gateway-profile: web`, into that project's `ANTHROPIC_CUSTOM_HEADERS` in `.claude/settings.local.json`. That is how Claude Code tells the gateway which project a request came from; it sends nothing else that identifies one. The key is yours as well, so the write keeps every other header line in it, and removing the selection, with `model-gateway env --remove` or a plain `model-gateway env --write-project`, takes out only that one line and deletes the key only when nothing else is left in it. A profile name the tree does not define is refused and points you at `profile list`.
+
+:::caution[A profile hides rows. It does not block a model.]
+A model a profile hides is missing from `/model`, and still runs if someone types its id, exactly like a Copilot row below the window floor. It is a shorter picker, not a security boundary, and it changes nothing about accounts, quota or which backend a request reaches. If you need a model to be unreachable, do not add it to the gateway at all.
+:::
+
+One more limit worth knowing: if you are signed in to Claude Code with an OAuth login rather than an API key, the `/model` picker reads the gateway's discovery cache (`$CLAUDE_CONFIG_DIR/cache/gateway-models.json`) instead of asking the gateway each time. That cache is one file for the whole config tree, so it carries the complete roster and the tree's shortcuts and is not filtered per project; the per-project filter applies to the live model list. `model-gateway doctor` prints each profile, the profile each wired project selects, and warns when a project selects a profile the tree no longer defines, because those sessions quietly get the full list back.
 
 Reasoning effort travels on the request body as `output_config.effort`. A request naming a published gateway id already says which model it wants, so that body field is all the gateway needs: it is forwarded as the effort for the request, and leaving it out means the backend's own default rather than an error. Effort is passed through as given and never clamped. Only the virtual `claude-codex-auto` row is different — it names no model, so a Sidequest dispatch through it still has to carry Sidequest's route marker to say which one it meant. If a dispatch sends both, the marker's effort wins, so an older Sidequest pinned to the marker cannot have its effort changed silently.
 

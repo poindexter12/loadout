@@ -804,3 +804,84 @@ test('the codex signature namespace is unchanged by the refactor, and neither ba
   assert.equal(codex.decodeReasoningSignature(codexSignature, { namespace: copilot }), null, 'Codex-tagged into Copilot: dropped');
   assert.equal(codex.decodeReasoningSignature(copilotSignature, { namespace: codex.reasoningSignatureNamespace('copilot', BOB.login) }), null, 'another login: dropped');
 });
+
+// ------------------------------------------------ SQ-537 per-project profiles
+//
+// A project selects a profile by sending `x-model-gateway-profile`, which
+// Claude Code gets from its own ANTHROPIC_CUSTOM_HEADERS. The shim filters the
+// LIST per response (one model cache per tree, one answer per project) and
+// resolves shortcuts against the request's profile. Nothing is hidden from the
+// request path: an id the filter removes still routes when it is typed.
+
+function writeProfiles(state, { aliases = {}, profiles = {} }) {
+  writePrivate(path.join(state, 'model-profiles.json'), { aliases, profiles });
+}
+
+function modelIds(port, headers = {}) {
+  return request(port, 'GET', '/v1/models', undefined, headers)
+    .then(({ body }) => JSON.parse(body).data.map((row) => row.id));
+}
+
+test('a selected profile filters the /v1/models answer, keeps its shortcut rows, and leaves every other project\'s answer alone', async (t) => {
+  const gateway = await copilotGateway(t);
+  writeProfiles(gateway.state, {
+    aliases: { fast: 'copilot-gpt-5.2' },
+    profiles: {
+      web: { allow: ['copilot-claude-*'], aliases: { fast: 'copilot-claude-opus-4.9' } },
+      'no-opus': { deny: ['*opus*'] },
+    },
+  });
+
+  const unfiltered = await modelIds(gateway.port);
+  assert.ok(unfiltered.includes('copilot-gpt-5.2'), `${unfiltered}`);
+  assert.ok(unfiltered.includes('copilot-claude-opus-4.9[1m]'), `${unfiltered}`);
+
+  const web = await modelIds(gateway.port, { 'x-model-gateway-profile': 'web' });
+  assert.equal(web.includes('copilot-gpt-5.2'), false, `the allow list hides the GPT row: ${web}`);
+  assert.ok(web.includes('copilot-claude-sonnet-4.5'), `${web}`);
+  // The profile's own `fast` wins, so the shortcut row borrows the 1M row's
+  // window and its [1m] marker instead of the 400k row's.
+  assert.equal(web.includes('fast'), false, `${web}`);
+  assert.ok(web.includes('fast[1m]'), `${web}`);
+
+  const noOpus = await modelIds(gateway.port, { 'x-model-gateway-profile': 'no-opus' });
+  assert.equal(noOpus.some((id) => id.startsWith('copilot-claude-opus')), false, `${noOpus}`);
+  assert.ok(noOpus.includes('fast'), `the tree shortcut is unchanged for a profile that does not override it: ${noOpus}`);
+
+  // An unknown name, and one this tree could never have written, both answer
+  // with the full roster rather than an empty or partial one.
+  for (const header of ['nope', 'Web', 'two words', '']) {
+    assert.deepEqual(await modelIds(gateway.port, { 'x-model-gateway-profile': header }), unfiltered, `profile header ${JSON.stringify(header)}`);
+  }
+  assert.deepEqual(await modelIds(gateway.port), unfiltered, 'no header, no filtering');
+  assert.equal(gateway.anthropic.calls.length, 0, 'listing models never reaches Anthropic');
+});
+
+test('a profile shortcut wins on the request path, and a filtered-out model still routes when its id is typed', async (t) => {
+  const gateway = await copilotGateway(t);
+  writeProfiles(gateway.state, {
+    aliases: { fast: 'copilot-gpt-5.2' },
+    profiles: { web: { allow: ['copilot-claude-*'], aliases: { fast: 'copilot-claude-sonnet-4.5' } } },
+  });
+
+  const body = { model: 'fast', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] };
+  const viaProfile = await request(gateway.port, 'POST', '/v1/messages', body, { 'x-model-gateway-profile': 'web' });
+  assert.equal(viaProfile.status, 200, viaProfile.body);
+  assert.equal(gateway.copilot.calls[0].url, '/v1/messages', 'the profile target\'s own endpoint');
+  assert.equal(JSON.parse(gateway.copilot.calls[0].body).model, 'claude-sonnet-4.5');
+
+  // The same name, with no profile, still resolves to the tree shortcut.
+  const viaTree = await request(gateway.port, 'POST', '/v1/messages', body);
+  assert.equal(viaTree.status, 200, viaTree.body);
+  assert.equal(gateway.copilot.calls[1].url, '/responses');
+  assert.equal(JSON.parse(gateway.copilot.calls[1].body).model, 'gpt-5.2');
+
+  // The filter hides rows and nothing else (the SQ-521 stance): copilot-gpt-5.2
+  // is not in `web`'s list, and typing it still routes.
+  const hidden = await request(gateway.port, 'POST', '/v1/messages', {
+    model: 'copilot-gpt-5.2', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }],
+  }, { 'x-model-gateway-profile': 'web' });
+  assert.equal(hidden.status, 200, hidden.body);
+  assert.equal(JSON.parse(gateway.copilot.calls[2].body).model, 'gpt-5.2');
+  assert.equal(gateway.anthropic.calls.length, 0, 'no Anthropic fallback on any of the three');
+});

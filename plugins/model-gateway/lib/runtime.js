@@ -481,6 +481,15 @@ const STATIC_ENV_BLOCK = {
   ENABLE_TOOL_SEARCH: 'true',
   CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000',
 };
+// SQ-537. How a project tells the shim which model profile it selected. Claude
+// Code sends ANTHROPIC_CUSTOM_HEADERS on both `GET /v1/models` and
+// `POST /v1/messages`, which is the only channel that identifies a project: it
+// sends nothing native that does, and ANTHROPIC_BASE_URL cannot carry it (some
+// 25 call sites compare that URL by exact equality, and a prefixed one trips
+// SQ-307's foreign-URL guard). The env key is the user's too, one
+// `Name: value` per line, so only our own line is ever written or removed.
+const MODEL_PROFILE_HEADER = 'x-model-gateway-profile';
+const CUSTOM_HEADERS_ENV = 'ANTHROPIC_CUSTOM_HEADERS';
 const PIN_ALIASES = {
   opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
   sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
@@ -505,15 +514,27 @@ function codexAccountSetCommand({ cliPath = CLI_PATH, ...options } = {}) {
   return `node "${cliPath}" codex-account set --codex-home ${suggestedCodexHome(options) || '<dir>'}`;
 }
 
-// Claude Code's gateway discovery cache. Every `copilot-*` row is kept (US-11):
+// Claude Code's gateway discovery cache. The id filter is what keeps this cache
+// to rows Claude Code will actually route: the picker reads it under an OAuth
+// login and offers whatever it finds. Every `copilot-*` row is kept (US-11):
 // its upstream id may name no Claude model (copilot-gpt-*, copilot-gemini-*),
 // yet the gateway serves it like any other row.
-function gatewayDiscoveryModels(models) {
+//
+// SQ-537 widens it by exactly one case: `shortcutIds` are the picker ids the
+// shim is advertising for this tree's own model shortcuts (model-profiles.json,
+// SQ-536). Without them a shortcut reaches GET /v1/models and never the picker.
+// They are listed by id, not by pattern, so nothing else gets in, and their ids
+// are kept verbatim -- the shim already decided each row's picker id (and its
+// `[1m]` marker) from the target's row, and re-deriving one here would rewrite
+// a shortcut that happens to look like a `claude-` model id.
+function gatewayDiscoveryModels(models, { shortcutIds = [] } = {}) {
   if (!Array.isArray(models)) return [];
+  const shortcuts = new Set(shortcutIds);
   return models.flatMap((model) => {
     if (!model || typeof model.id !== 'string') return [];
-    if (!/(claude|anthropic)/i.test(model.id) && !model.id.startsWith(COPILOT_PREFIX)) return [];
-    const entry = { id: gatewayClientModelId(model.id) };
+    const shortcut = shortcuts.has(model.id);
+    if (!shortcut && !/(claude|anthropic)/i.test(model.id) && !model.id.startsWith(COPILOT_PREFIX)) return [];
+    const entry = { id: shortcut ? model.id : gatewayClientModelId(model.id) };
     if (typeof model.display_name === 'string') entry.display_name = model.display_name;
     return [entry];
   });
@@ -530,11 +551,11 @@ function sameGatewayDiscoveryModels(left, right) {
   ));
 }
 
-function syncGatewayDiscoveryCache({ models, baseUrl = DEFAULT_BASE_URL, cachePath = GATEWAY_MODELS_CACHE, now = Date.now } = {}) {
+function syncGatewayDiscoveryCache({ models, shortcutIds = [], baseUrl = DEFAULT_BASE_URL, cachePath = GATEWAY_MODELS_CACHE, now = Date.now } = {}) {
   if (baseUrl === COMPAT_BASE_URL) return { state: 'skipped', reason: 'rc-compatibility', cachePath, modelCount: 0 };
   if (baseUrl !== DEFAULT_BASE_URL) return { state: 'skipped', reason: 'gateway-not-wired', cachePath, modelCount: 0 };
 
-  const gatewayModels = gatewayDiscoveryModels(models);
+  const gatewayModels = gatewayDiscoveryModels(models, { shortcutIds });
   const existing = readGatewayDiscoveryCache(cachePath);
   if (existing && sameGatewayDiscoveryModels(existing.models, gatewayModels)) {
     return { state: 'unchanged', cachePath, modelCount: gatewayModels.length };
@@ -617,6 +638,7 @@ module.exports = {
   defaultGatewayPorts, derivedGatewayPorts, legacyHomeDirs, passwdHomeDir, physicalConfigDir,
   ANTIGRAVITY_ENDPOINT, DISPATCH_MODEL_ID, DISPATCH_ROUTE_CACHE_PATH, GATEWAY_MODELS_CACHE, GEMINI_PREFIX, GROK_ENDPOINT, GROK_PREFIX,
   HOSTS_BLOCK_END, HOSTS_BLOCK_LINE, HOSTS_BLOCK_START, KNOWN_GOOD_PINS, LEGACY_CODEX_PREFIX,
+  CUSTOM_HEADERS_ENV, MODEL_PROFILE_HEADER,
   LEGACY_ENV_BLOCK, LIST_DISPATCH_MODEL, LOGS, PIN_ALIASES, PIN_CACHE_PATH,
   PIN_CACHE_TTL_MS, PIN_OVERRIDE_PATH, PIN_PROBE_TIMEOUT_MS, PLUGIN_VERSION, PREFIX,
   PUBLIC_SHIM_PORT, REQUEST_ROUTE_LOG, REQUEST_ROUTE_LOG_PATH, LIFECYCLE_LOG_PATH,
