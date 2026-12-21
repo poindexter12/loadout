@@ -17,6 +17,9 @@ const copilotBackend = require('./copilot-backend.js');
 const { CodexAccountError, readCodexAccount, verifyCodexAccount } = require('./codex-auth.js');
 const { CopilotAuthError, getCopilotSession, invalidateCopilotSession, readCopilotPin } = require('./copilot-auth.js');
 const { readCopilotCache, resolveCopilotModel } = require('./copilot-catalog.js');
+const {
+  ALIAS_LIST_COMMAND, applyProfileToRoster, bareModelId, readModelProfiles, resolveAlias,
+} = require('./model-profiles.js');
 const { sanitizeToolSchemas } = require('./tool-schema.js');
 const { createWakeDetector, dropPooledSockets, fetchUrl, foreignShimOwner, foreignShimOwnerMessage, gatewayInstallRoot } = require('./process-supervision.js');
 const { effectiveBaseUrl, wiredMode } = require('./settings-wiring.js');
@@ -47,6 +50,19 @@ const {
 // advertising the row unconditionally published a guaranteed-dead picker entry.
 function grokIsAdvertisable() {
   return getGrokReadiness().ready;
+}
+
+// Which backend claims a model id, or null for everything else (native
+// Anthropic passthrough, and the user-named shortcuts resolved just before
+// this). `copilot-` sits outside the `claude-` family so no other rule can
+// claim one; it is still checked first.
+function gatewayProviderForId(model) {
+  if (copilotBaseFromId(model)) return 'copilot';
+  if (codexBaseFromId(model)) return 'codex';
+  if (typeof model !== 'string') return null;
+  if (model.startsWith(GROK_PREFIX)) return 'grok';
+  if (model.startsWith(GEMINI_PREFIX)) return 'antigravity';
+  return null;
 }
 
 const CODEX_READINESS_MESSAGES = {
@@ -1720,6 +1736,41 @@ function runWorker() {
     });
   }
 
+  // SQ-536: the shortcut a request's model field names, or null when it names
+  // none. `advertisedId` is the target's own row id (its `[1m]` marker
+  // included), or null when the target has left the roster. A real gateway id
+  // always wins: `alias set` refuses a name that shadows an advertised id, but
+  // the file is one a user can edit and a model published later could collide,
+  // and an advertised row must never be captured by a shortcut.
+  function resolveModelShortcut(model) {
+    const bare = bareModelId(model);
+    if (!bare || gatewayProviderForId(bare)) return null;
+    const resolved = resolveAlias(bare, readModelProfiles({ stateDir: STATE }));
+    if (!resolved) return null;
+    const row = modelCache.data.find((candidate) => bareModelId(candidate.id) === resolved.target);
+    return { ...resolved, advertisedId: row ? row.id : null };
+  }
+
+  // A shortcut whose target this tree no longer advertises. Refused by name,
+  // never passed through to Anthropic: the user asked for one specific model
+  // under their own name for it, and that model is gone.
+  function refuseUnresolvedShortcut(req, res, pathOnly, shortcut, effort, routeTelemetry) {
+    const message = `model-gateway: the model shortcut \`${shortcut.name}\` points at ${shortcut.target}, which this gateway no longer advertises, so it does not resolve. Run \`${ALIAS_LIST_COMMAND}\` to see this tree's shortcuts, then point it at a model \`model-gateway models\` lists. No Anthropic fallback was used.`;
+    routeTelemetry.setRoute({
+      selectedModel: shortcut.name,
+      effectiveModel: null,
+      backend: 'alias',
+      effort,
+      fallback: false,
+      via: 'alias',
+    });
+    routeTelemetry.finish(404, 'not_found_error');
+    requestRouteLog(req, 'alias', shortcut.name, pathOnly, 'alias-unresolved', effort);
+    const body = JSON.stringify({ type: 'error', error: { type: 'not_found_error', message } });
+    res.writeHead(404, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+    return res.end(body);
+  }
+
   function routeParsedPayload(req, res, pathOnly, raw, parsedPayload, requestedModel, requestedEffort, routeTelemetry) {
     const routingTable = {
       codex: {
@@ -1949,18 +2000,20 @@ function runWorker() {
         },
       },
     };
+    // SQ-536: a user-named shortcut resolves HERE, at the same point a gateway
+    // id does and before any backend rule reads the model. `[1m]` is
+    // client-side only (`--model fast[1m]` arrives as model `fast` plus the
+    // context-1m beta header), so the lookup is by the bare name. Past this
+    // line the request carries the real target, so routing, usage logs,
+    // budgets, window policy and every refusal name the model, not the
+    // shortcut.
+    const shortcut = resolveModelShortcut(parsedPayload.model);
+    if (shortcut && !shortcut.advertisedId) {
+      return refuseUnresolvedShortcut(req, res, pathOnly, shortcut, requestedEffort, routeTelemetry);
+    }
+    if (shortcut) parsedPayload.model = shortcut.advertisedId;
     const requestedBase = codexBaseFromId(parsedPayload.model);
-    // `copilot-` sits outside the `claude-` family, so no other rule can claim
-    // a Copilot id; it is still checked first.
-    const provider = copilotBaseFromId(parsedPayload.model)
-      ? 'copilot'
-      : requestedBase
-        ? 'codex'
-        : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GROK_PREFIX)
-          ? 'grok'
-          : typeof parsedPayload.model === 'string' && parsedPayload.model.startsWith(GEMINI_PREFIX)
-            ? 'antigravity'
-            : null;
+    const provider = gatewayProviderForId(parsedPayload.model);
     const route = provider ? routingTable[provider] : null;
     if (!route) {
       return forwardAnthropicPassthrough(req, res, pathOnly, raw, parsedPayload, requestedModel, requestedEffort, routeTelemetry);
@@ -2045,8 +2098,14 @@ function runWorker() {
     if (req.method === 'GET' && pathOnly === '/v1/models') {
       counters.models++;
       const serve = () => {
+        // SQ-536: the user's shortcut rows are added as the response is built,
+        // from a stat-checked read of model-profiles.json, so `alias set` shows
+        // up without restarting the shim. modelCache itself stays the roster
+        // the backends actually serve, which is what catalog.json is built from
+        // (board routes pin slugs, so a shortcut must never become one).
+        const data = applyProfileToRoster(modelCache.data, readModelProfiles({ stateDir: STATE }));
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ data: modelCache.data, has_more: false }));
+        res.end(JSON.stringify({ data, has_more: false }));
       };
       // SQ-522: `?refresh=1` re-reads the rosters before answering. The CLI's
       // catalog writer asks for it: a stale answer right after

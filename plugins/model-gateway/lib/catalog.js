@@ -157,6 +157,12 @@ function modelCatalogDetails(id) {
   }
   const copilotBase = copilotBaseFromId(id);
   if (copilotBase) return { provider: 'copilot', base: copilotBase, label: displayName(id, 'copilot') };
+  // Null is also what keeps SQ-536's user-named shortcuts OUT of catalog.json.
+  // A shortcut row (`fast`, `fast[1m]`) carries no provider prefix, so it has
+  // no catalog details, and buildCatalog drops every id whose details are null.
+  // That is deliberate and must stay true: the board's route table pins catalog
+  // slugs, and a slug for a name one tree's user invented would be a route no
+  // other tree -- and no later version of that tree -- could resolve.
   return null;
 }
 

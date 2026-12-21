@@ -51,6 +51,10 @@ const {
 const {
   describeHiddenCopilotModels, hiddenCopilotModels, listCopilotModels, readCopilotCache, refreshCopilotModels,
 } = require('./copilot-catalog.js');
+const {
+  aliasAdvertisedTargets, aliasModelIds, aliasPickerId, modelProfilesPath, prepareAlias,
+  readModelProfiles, writeModelProfiles,
+} = require('./model-profiles.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
 // for why these live there and why the write/read shells below do not.
@@ -137,6 +141,15 @@ const USAGE = `usage: model-gateway.js <command>
   catalog [--json] [--refresh] print the sidequest-readable model catalog (${path.join(STATE, 'catalog.json')})
   pin [--opus|--sonnet|--fable <model|default>]
                    show or persist Claude alias pins (${PIN_OVERRIDE_PATH})
+  alias set <name> <model-id> | alias rm <name> | alias list
+                   name a gateway model so you can select it as \`/model <name>\`. Names are
+                   this tree's own (${path.join(STATE, 'model-profiles.json')}); the shim
+                   advertises one row per name, pointing at the named model's own window.
+                   The target must be a model the shim advertises now. A name may not be
+                   one of Claude Code's own (opus, sonnet, haiku, fable, best, default,
+                   opusplan: it resolves those client-side, so the gateway never sees them)
+                   or an advertised gateway id, and must match ^[a-z0-9][a-z0-9._-]{0,31}$.
+                   Start a new Claude Code session for a new name to reach the picker.
   env [--write-project | --write-user | --remove] [--reconcile]
                    print the Claude Code env block, or merge/remove wiring
                    (--write-project writes .claude/settings.local.json; --write-user
@@ -1251,6 +1264,101 @@ function pinCommand() {
   log('Rewire this project with env --write-project, then start a new Claude Code session for the change to apply.');
 }
 
+// -------------------------------------------------- custom model shortcuts
+
+const ALIAS_USAGE = 'usage: model-gateway.js alias set <name> <model-id> | alias rm <name> | alias list';
+
+// The gateway models a shortcut may name: the shim's live roster, minus the
+// shortcut rows it already serves (those have no catalog details, which is the
+// same test catalog.json uses). The shim is the only honest source -- the
+// Antigravity rows are live-only -- so a shortcut cannot be set while it is
+// down, and the refusal says so rather than accepting a name for a roster
+// nobody has seen.
+async function advertisedGatewayIds({ fetchModels = fetchShimModels } = {}) {
+  registerCopilotWindows();
+  const models = await fetchModels();
+  return models.map((model) => model.id).filter((id) => modelCatalogDetails(id) != null);
+}
+
+function aliasTargetReport(aliases, advertisedIds) {
+  const live = new Set(aliasAdvertisedTargets(advertisedIds, { aliases }).map(({ name }) => name));
+  return Object.entries(aliases).map(([name, target]) => ({ name, target, advertised: live.has(name) }));
+}
+
+// `alias set <name> <model-id>`, `alias rm <name>`, `alias list`. fetchModels
+// is a test seam; production reads the running shim.
+async function aliasCommand({
+  argv = args,
+  stateDir = STATE,
+  fetchModels = fetchShimModels,
+  write = log,
+  fail = die,
+  setExitCode = (code) => { process.exitCode = code; },
+} = {}) {
+  const [action, ...rest] = argv;
+  const profile = readModelProfiles({ stateDir });
+  const file = modelProfilesPath(stateDir);
+  if (profile.reason === 'symlinked') {
+    return fail(`alias: ${file} is a symlink, not this tree's own shortcut file, so it was not read. Remove it and run the command again.`);
+  }
+  if (profile.reason === 'malformed' || profile.reason === 'unreadable') {
+    return fail(`alias: ${file} could not be read as this tree's shortcut file (${profile.reason}). Fix or remove it, then run the command again.`);
+  }
+
+  if (action === 'list' || action === undefined) {
+    if (rest.length) return fail(`alias list takes no arguments.\n${ALIAS_USAGE}`);
+    const names = Object.keys(profile.aliases);
+    if (!names.length) {
+      write(`model shortcuts: none (${file}); add one with \`node "${CLI_PATH}" alias set <name> <model-id>\``);
+      return { aliases: {} };
+    }
+    let advertisedIds = null;
+    try { advertisedIds = await advertisedGatewayIds({ fetchModels }); } catch { advertisedIds = null; }
+    write(`model shortcuts: ${names.length} in ${file}`);
+    for (const { name, target, advertised } of aliasTargetReport(profile.aliases, advertisedIds || [])) {
+      if (!advertisedIds) write(`  ${name} -> ${target} (the shim is not running, so this target was not checked)`);
+      else if (advertised) write(`  ${name} -> ${target}`);
+      else {
+        write(`  ${name} -> ${target} (MISSING: that model is not advertised now, so \`/model ${name}\` is refused; repoint it or run \`node "${CLI_PATH}" alias rm ${name}\`)`);
+        setExitCode(1);
+      }
+    }
+    return { aliases: profile.aliases };
+  }
+
+  if (action === 'rm') {
+    const [name, ...extra] = rest;
+    if (!name || extra.length) return fail(`alias rm takes one name.\n${ALIAS_USAGE}`);
+    if (!Object.hasOwn(profile.aliases, name)) {
+      return fail(`alias rm: this tree has no shortcut named \`${name}\`. \`node "${CLI_PATH}" alias list\` shows the ones it has.`);
+    }
+    const { [name]: removed, ...aliases } = profile.aliases;
+    writeModelProfiles({ aliases, profiles: profile.profiles }, { stateDir });
+    write(`Removed the model shortcut \`${name}\` (was ${removed}) from ${file}. It stays in an open session's picker until Claude Code restarts.`);
+    return { removed: name, target: removed };
+  }
+
+  if (action === 'set') {
+    const [name, target, ...extra] = rest;
+    if (!name || !target || extra.length) return fail(`alias set takes a name and a model id.\n${ALIAS_USAGE}`);
+    let advertisedIds;
+    try {
+      advertisedIds = await advertisedGatewayIds({ fetchModels });
+    } catch (error) {
+      return fail(`alias set: the shim is not answering (${error.message}), so the target cannot be checked against the models it advertises. Run \`node "${CLI_PATH}" ensure\`, then try again.`);
+    }
+    const prepared = prepareAlias({ name, target, advertisedIds });
+    if (prepared.message) return fail(`alias set refused: ${prepared.message}.`);
+    const aliases = { ...profile.aliases, [prepared.name]: prepared.target };
+    writeModelProfiles({ aliases, profiles: profile.profiles }, { stateDir });
+    write(`Saved the model shortcut \`${prepared.name}\` -> ${prepared.target} to ${file}.`);
+    write(`The shim advertises it as \`${aliasPickerId(prepared.name, prepared.advertisedId)}\` straight away; start a new Claude Code session to see it in /model, or type \`/model ${prepared.name}\` now.`);
+    return { name: prepared.name, target: prepared.target };
+  }
+
+  return fail(ALIAS_USAGE);
+}
+
 async function syncGatewayWiring() {
   await refreshDetectedPins();
   const current = wiredMode();
@@ -1480,9 +1588,18 @@ function modelWindowPolicyRows(liveIds = []) {
 }
 
 function expectedShimModelIds(liveIds = []) {
-  return modelWindowPolicyRows(liveIds)
+  const policyIds = modelWindowPolicyRows(liveIds)
     .filter((row) => row.backend !== 'anthropic')
     .map((row) => row.pickerId);
+  // SQ-536: the shim also advertises one row per user-named shortcut whose
+  // target is live. A shortcut has no policy row of its own -- it borrows its
+  // target's window -- so without this every shortcut would come back as an
+  // "extra" live id and fail an otherwise healthy doctor. The live list already
+  // holds those shortcut rows, so they are filtered out of the target lookup:
+  // only a real gateway row can be a target, and a hand-edited file chaining
+  // one shortcut onto another must not be reported as advertised when the shim
+  // (which resolves targets against its roster, not its response) refuses it.
+  return [...policyIds, ...aliasModelIds(liveIds.filter((id) => modelCatalogDetails(id) != null))];
 }
 
 function modelIdDifference(liveIds) {
@@ -1533,6 +1650,40 @@ async function reportLiveShimModelPolicy() {
   console.error(`model-gateway: FAIL: live shim model ids differ from policy; missing: ${missing.join(', ') || 'none'}; extra: ${extra.join(', ') || 'none'}. Restart the shim through the normal ensure/setup path, then restart Claude Code sessions so the picker re-discovers.`);
   process.exitCode = 1;
   return false;
+}
+
+// SQ-536: doctor's one shortcut line. `liveModels` is the /v1/models list
+// doctor already fetched, so nothing is fetched twice; without it the targets
+// are listed unchecked rather than silently reported as fine. A shortcut whose
+// target has left the roster is flagged, because `/model <name>` is refused
+// from then on and the picker row is gone with no other explanation.
+function reportModelShortcuts(liveModels, { stateDir = STATE } = {}) {
+  const profile = readModelProfiles({ stateDir });
+  const file = modelProfilesPath(stateDir);
+  if (profile.reason && profile.reason !== 'missing') {
+    log(`model shortcuts: ${file} was not read (${profile.reason}); this tree advertises no shortcuts until that is fixed`);
+    return;
+  }
+  const names = Object.entries(profile.aliases);
+  if (!names.length) {
+    log(`model shortcuts: none (${file})`);
+    return;
+  }
+  if (!Array.isArray(liveModels)) {
+    log(`model shortcuts: ${names.length} in ${file}, targets unchecked (the live model list is unavailable): ${names.map(([name, target]) => `${name} -> ${target}`).join(', ')}`);
+    return;
+  }
+  // The shortcut rows the shim already serves are filtered out: a target is a
+  // real gateway row, never another shortcut.
+  const advertisedIds = liveModels
+    .map((model) => model?.id)
+    .filter((id) => typeof id === 'string' && modelCatalogDetails(id) != null);
+  const rows = aliasTargetReport(profile.aliases, advertisedIds);
+  const missing = rows.filter((row) => !row.advertised);
+  log(`model shortcuts: ${rows.length} in ${file}: ${rows.map(({ name, target }) => `${name} -> ${target}`).join(', ')}`);
+  if (!missing.length) return;
+  const one = missing.length === 1;
+  console.error(`model-gateway: WARNING: ${one ? '1 model shortcut points' : `${missing.length} model shortcuts point`} at a model this gateway no longer advertises (${missing.map(({ name, target }) => `${name} -> ${target}`).join(', ')}), so \`/model <name>\` is refused for ${one ? 'it' : 'them'}. Repoint ${one ? 'it' : 'each one'} with \`node "${CLI_PATH}" alias set <name> <model-id>\` or drop it with \`alias rm <name>\`.`);
 }
 
 async function doctor({
@@ -1586,6 +1737,7 @@ async function doctor({
     ? `catalog: ${catalog.models.length} models at ${CATALOG_PATH} (writtenBy: ${catalog.writtenBy || 'unknown'})${catalogDriftNote(catalog, liveModels)}`
     : 'catalog: not written yet');
   await reportGatewayDiscoveryCache({ fetched: liveModels });
+  reportModelShortcuts(liveModels);
   for (const [alias, pin] of Object.entries(effectivePins())) {
     log(`Claude ${alias} pin: ${pin.value}${pin.override ? ` (overridden; shipped default: ${pin.default})` : ' (default)'}`);
   }
@@ -2748,6 +2900,7 @@ const commands = {
   },
   catalog: () => catalogCommand(),
   pin: () => pinCommand(),
+  alias: (options) => aliasCommand(options),
   env: () => envCommand(),
   doctor: (options) => doctor(options),
   'codex-account': (options) => codexAccountCommand(options),
@@ -2832,6 +2985,8 @@ module.exports = {
   copilotAccountCommand,
   copilotModelsCommand,
   copilotDoctorLine,
+  aliasCommand,
+  reportModelShortcuts,
   refreshCatalogAfterCopilot,
   catalogDriftNote,
   directSetupAccountLines,

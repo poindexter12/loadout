@@ -119,6 +119,32 @@ new rows appear after a full Claude Code restart. `/reload-plugins` does not rel
 
 Sidequest can select these models automatically when both plugins are installed.
 
+### Name your own shortcuts
+
+Gateway model ids are long. You can give any model the gateway advertises a short name of your own and then use that name in `/model` or on the command line:
+
+```bash
+model-gateway alias set fast claude-gpt-6-astra[1m]
+model-gateway alias set review copilot-claude-sonnet-4.5
+model-gateway alias list
+model-gateway alias rm fast
+```
+
+`/model fast` and `claude --model fast` then run GPT-6 Astra. The names belong to this Claude Code config tree, so a work tree and a personal tree keep their own; they are stored in `$CLAUDE_CONFIG_DIR/model-gateway/model-profiles.json`.
+
+Each shortcut becomes its own `/model` row, labeled `fast → GPT-6-astra (Codex)` and showing the same context window as the model it names. It carries the `[1m]` suffix only when the model it names carries it, so a shortcut can never claim a larger client window than the model behind it. Typing the name works as soon as you save it; the picker's list, like every other row, appears after a full Claude Code restart.
+
+A few names are refused, each with the reason:
+
+- Claude Code's own names (`opus`, `sonnet`, `haiku`, `fable`, `best`, `default`, `opusplan`). Claude Code resolves those against its own model list, so a request for one never reaches the gateway and the shortcut would look saved while doing nothing.
+- A name that is already an advertised gateway id, or the `claude-codex-auto` dispatch id. A shortcut never shadows a real model.
+- Anything outside `^[a-z0-9][a-z0-9._-]{0,31}$`. In particular a `+` cannot be used, because Claude Code strips it in its own window lookup, and square brackets belong to the `[1m]` marker.
+- A target the gateway does not advertise right now. `alias set` checks the target against the running shim's model list, so the gateway has to be up when you add one.
+
+If a model later leaves the list, for example when a Copilot seat or a Codex model cache changes, its shortcuts stop being advertised and a request for one is refused by name, saying which shortcut, which model is missing, and to run `alias list`. It is never sent to Anthropic instead. `alias list` marks those shortcuts `MISSING`, and `doctor`'s `model shortcuts:` line warns about them.
+
+Shortcuts stay out of `catalog.json`, the file Sidequest dispatch reads. Sidequest pins catalog slugs in its route table, and a name you invented in one tree is not a route any other tree could resolve, so board tickets keep using the real model ids.
+
 Reasoning effort travels on the request body as `output_config.effort`. A request naming a published gateway id already says which model it wants, so that body field is all the gateway needs: it is forwarded as the effort for the request, and leaving it out means the backend's own default rather than an error. Effort is passed through as given and never clamped. Only the virtual `claude-codex-auto` row is different — it names no model, so a Sidequest dispatch through it still has to carry Sidequest's route marker to say which one it meant. If a dispatch sends both, the marker's effort wins, so an older Sidequest pinned to the marker cannot have its effort changed silently.
 
 ## Daily use

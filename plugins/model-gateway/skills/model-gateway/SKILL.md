@@ -3,7 +3,8 @@ name: model-gateway
 description: >-
   Set up, update, or diagnose the local ChatGPT/Codex and GitHub Copilot gateway for Claude Code's
   /model picker. Use for gateway setup, pinning a tree's Codex account or GitHub Copilot login
-  (copilot-account login), copilot-* models, model visibility, routing, or failures.
+  (copilot-account login), copilot-* models, naming a custom model shortcut for the picker
+  (alias set/rm/list), model visibility, routing, or failures.
 ---
 
 # model-gateway
@@ -238,6 +239,22 @@ another account: a 401 `authentication_error` whose `code` is the auth code (`no
   from the pinned login's `copilot-models.json` (only policy-enabled rows with a window of at least 200k), and
   the gateway's discovery cache keeps every `copilot-*` row, so they show in `/model` after a full restart. Typing `/model copilot-gpt-5` works too.
 - Typed: `/model claude-gpt-5.6-sol[1m]` or `/model claude-grok-4.5`. The picker and Sidequest catalog emit those exact ids. A `[1m]` suffix is stripped before routing to Codex or Grok, so a saved `claude-grok-4.5[1m]` still routes; switch it to `claude-grok-4.5` to get the safe client window.
+- **Custom shortcuts (SQ-536)**: the user can name any advertised gateway model and then use that name,
+  `/model fast` or `--model fast`. Set one with `alias set <name> <model-id>`, drop it with `alias rm <name>`,
+  list them with `alias list`; they live in this tree's `$CLAUDE_CONFIG_DIR/model-gateway/model-profiles.json`.
+  The shim advertises one row per shortcut whose target is advertised, as `<name>` or `<name>[1m]` depending on
+  whether the TARGET's own row carries the marker, labelled `<name> → <target display name>`, with the target's
+  window. Resolution happens before backend routing and by the bare name, because Claude Code strips `[1m]`
+  client-side; after it, routing, usage logs, budgets, window policy and every refusal name the real target.
+  `alias set` refuses a name Claude Code resolves itself (opus, sonnet, haiku, fable, best, default, opusplan
+  — those never reach the gateway at all), a name that shadows an advertised gateway id or the dispatch id,
+  anything outside `^[a-z0-9][a-z0-9._-]{0,31}$`, and a target the shim does not advertise right now. It needs
+  the shim up to check the target. A shortcut whose target later leaves the roster stops being advertised and
+  its requests are refused by name (404 naming the shortcut, the missing target and `alias list`) rather than
+  falling through to Anthropic; `doctor`'s `model shortcuts:` line and `alias list` both flag that. Shortcuts
+  are deliberately NOT in `catalog.json`: Sidequest routes pin catalog slugs, so never tell a user to route a
+  board ticket through one. A new shortcut reaches `/v1/models` immediately (the file is re-read per response,
+  no shim restart), but `/model`'s list still needs a full Claude Code restart; typing the name works at once.
 - `lib/runtime.js`'s exported `MODEL_WINDOW_POLICY` is the sole authority for gateway backend windows, picker aliases, advertised windows, and sentry mode. GPT-5.6 Sol, Terra, Luna, and GPT-6 Astra are measured rows. GPT ids absent from the table are deliberately advertised through its explicitly unmeasured 920k default, rather than silently inheriting a window. Grok 4.5 is a 500k row with no sentry, so it is published as plain `claude-grok-4.5` without `[1m]` (SQ-524): `[1m]` would give Claude Code a 1M client window that an uncapped session fills past 500k before compacting, while the plain id gets 200k and compacts near 167k. A row other than Codex gets `[1m]` only when its backend window is at least 1M; Codex rows keep it above 200k because their synthetic-413 sentry compacts first. A Grok context-overflow error (HTTP or in-stream) is returned as `413 request_too_large` "prompt is too long", so Claude Code compacts and retries instead of failing.
 - Codex GPT-5.6 through the ChatGPT Codex product (the subscription login this gateway routes to, not the pay-per-token API) accepted 920,012 input tokens and refused 935,012 on 2026-09-05 through claude-code-proxy 0.1.35 (upstream 55bf0b58). The shim advertises `920000` by default. Its synthetic 413 trigger is the smaller of `CODEX_GATEWAY_COMPACT_TRIGGER` when set and the policy row's backend window minus 40k tokens. `CODEX_GATEWAY_COMPACT_TRIGGER` is a ceiling, never an override of that headroom. With the optional client `autoCompactWindow` cap at `325000`, Claude Code compacts around `292000`, so the sentry is a backstop that normally does not fire. `CODEX_GATEWAY_CONTEXT_WINDOW` overrides every advertised Codex window. Claude Code 2.1.261 ignores a settings-file `CLAUDE_CODE_MAX_CONTEXT_TOKENS` value for its own unrecognized-model resolver, so rows above 200k use their policy's recognized `[1m]` alias. That alias gives Claude Code a 1M client window, the closest available setting to the verified 920k backend window; it does not promise a 1M backend input limit. A lower explicit `autoCompactWindow` still wins. Use `/context` to inspect the selected model and effective cap.
 - Claude models (opus/sonnet/fable, with or without `[1m]`) keep their OWN separate native windows
@@ -321,6 +338,9 @@ reversible workaround:
 ... doctor      # Codex backend and pinned account, ports, model count, settings wiring
 ... codex-account show   # pinned Codex account and whether the live login matches
 ... copilot-account show # pinned GitHub login, token present/missing, Copilot seat
+... alias list   # this tree's custom model shortcuts, flagging any whose target is gone
+... alias set fast claude-gpt-6-astra[1m]   # name a model; stored without the [1m] marker
+... alias rm fast
 ... ensure      # start whatever is down (SessionStart runs it --quiet in a detached child)
 ... stop
 ... env --remove   # unwire Claude Code (do this BEFORE uninstalling the plugin)
