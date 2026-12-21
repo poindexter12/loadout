@@ -8,8 +8,17 @@
 //
 //   { "aliases": { "fast": "claude-gpt-6-astra" }, "profiles": {} }
 //
-// `profiles` is reserved for SQ-537 (per-project selection). This module reads
-// it and carries it through every write untouched; nothing here interprets it.
+// SQ-537 fills `profiles` in: a named allow/deny filter over the advertised
+// roster, with shortcuts of its own, that one project selects by sending
+// `x-model-gateway-profile: <name>`.
+//
+//   { "profiles": { "web": { "allow": ["copilot-*"], "deny": ["*grok*"],
+//                            "aliases": { "fast": "copilot-gpt-5.2" } } } }
+//
+// The filter HIDES ROWS and nothing more: a hidden id typed by hand still
+// routes, exactly as the window-floor rows of SQ-521 do. It is a shorter
+// picker, not a security boundary, and the request path never refuses a model
+// because a profile omits it.
 //
 // Like the rest of $STATE the file is per account tree, it is read only as this
 // tree's own regular file (never through a symlink, so another tree's shortcuts
@@ -25,10 +34,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { readOwnFile } = require('./account-pin.js');
 const { writeFileAtomically } = require('./atomic-file.js');
-const { DISPATCH_MODEL_ID, STATE } = require('./runtime.js');
+const { DISPATCH_MODEL_ID, MODEL_PROFILE_HEADER, STATE } = require('./runtime.js');
 
 const MODEL_PROFILES_FILE = 'model-profiles.json';
 const ALIAS_LIST_COMMAND = 'model-gateway alias list';
+const PROFILE_LIST_COMMAND = 'model-gateway profile list';
+// A filter pattern is a simple `*` glob over the BARE advertised id. No
+// brackets: `[1m]` is stripped before matching, so a pattern never has to spell
+// the window marker and `copilot-*` covers a row whether or not it carries one.
+const PROFILE_PATTERN_RE = /^[a-z0-9*][a-z0-9.*_-]{0,63}$/;
 // No `+`: Claude Code strips it in its own window lookup, so `fast+` would
 // never arrive here as itself. No brackets (they are the `[1m]` marker's), no
 // whitespace, no uppercase: the id travels through settings files, shell
@@ -62,8 +76,9 @@ function emptyRecord(file, reason = null) {
 }
 
 // Why this name cannot be a shortcut, or null. `advertisedIds` is the roster
-// the shim is serving now; pass it so the refusal can name the collision.
-function validateAliasName(name, { advertisedIds = [] } = {}) {
+// the shim is serving now and `pinValues` this tree's effective Claude pins
+// (pins.js effectivePins()); pass both so the refusal can name the collision.
+function validateAliasName(name, { advertisedIds = [], pinValues = [] } = {}) {
   if (typeof name !== 'string' || !name) return 'a shortcut name is required';
   if (!ALIAS_NAME_RE.test(name)) {
     return `\`${name}\` is not a usable shortcut name: use 1 to 32 characters matching ${ALIAS_NAME_RE.source} (lower-case letters, digits, dot, underscore or hyphen, starting with a letter or digit). A \`+\`, a bracket or whitespace cannot be used: Claude Code strips \`+\` in its own window lookup, and brackets belong to the \`[1m]\` window marker`;
@@ -77,6 +92,15 @@ function validateAliasName(name, { advertisedIds = [] } = {}) {
   const collision = advertisedIds.find((id) => bareModelId(id) === name);
   if (collision) {
     return `\`${name}\` is already an advertised gateway model (${collision}); a shortcut may not shadow a real model id`;
+  }
+  // SQ-537. A pinned Claude model (ANTHROPIC_DEFAULT_*_MODEL) is what Claude
+  // Code asks for when the user picks opus/sonnet/fable, and the gateway passes
+  // it through to Anthropic. It is usually NOT in the advertised roster, so the
+  // check above misses it, and a shortcut of that name would capture every
+  // pinned-model request on the shortcut's target instead.
+  const pinned = pinValues.find((value) => bareModelId(value) === name);
+  if (pinned) {
+    return `\`${name}\` is one of this tree's effective Claude pins (${pinned}); a shortcut may not shadow a pinned model id, or every request for that pin would be rerouted`;
   }
   return null;
 }
@@ -100,8 +124,8 @@ function validateAliasTarget(target, { advertisedIds = [] } = {}) {
 // {message}. Both checks run against the same roster, so a name that collides
 // with a model and a target that does not exist are never reported as the same
 // kind of mistake.
-function prepareAlias({ name, target, advertisedIds = [] } = {}) {
-  const nameRefusal = validateAliasName(name, { advertisedIds });
+function prepareAlias({ name, target, advertisedIds = [], pinValues = [] } = {}) {
+  const nameRefusal = validateAliasName(name, { advertisedIds, pinValues });
   if (nameRefusal) return { message: nameRefusal };
   const resolvedTarget = validateAliasTarget(target, { advertisedIds });
   if (resolvedTarget.message) return { message: resolvedTarget.message };
@@ -124,6 +148,91 @@ function normalizeAliases(raw) {
     aliases[name] = bare;
   }
   return aliases;
+}
+
+// -------------------------------------------------- per-project profiles
+
+// Why this name cannot be a profile, or null. A profile name travels in a
+// request header and a settings file, so it takes the shortcut name's shape.
+// It does NOT take the shortcut name's collisions: a profile is never a model
+// id, so `opus` or an advertised id is a perfectly good profile name.
+function validateProfileName(name) {
+  if (typeof name !== 'string' || !name) return 'a profile name is required';
+  if (!ALIAS_NAME_RE.test(name)) {
+    return `\`${name}\` is not a usable profile name: use 1 to 32 characters matching ${ALIAS_NAME_RE.source} (lower-case letters, digits, dot, underscore or hyphen, starting with a letter or digit). The name travels in the \`${MODEL_PROFILE_HEADER}\` request header and in a settings file, so whitespace and brackets cannot be used`;
+  }
+  return null;
+}
+
+function validateProfilePattern(pattern) {
+  if (typeof pattern !== 'string' || !pattern.trim()) return 'a pattern is required';
+  if (!PROFILE_PATTERN_RE.test(pattern.trim())) {
+    return `\`${pattern}\` is not a usable model pattern: use \`*\` globs over bare model ids, matching ${PROFILE_PATTERN_RE.source} (a trailing \`[1m]\` is stripped before matching, so it is never written in a pattern)`;
+  }
+  return null;
+}
+
+function normalizePatterns(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((pattern) => typeof pattern === 'string' && !validateProfilePattern(pattern))
+    .map((pattern) => pattern.trim());
+}
+
+// One profile, normalized, or null when this tree does not define it. Reading
+// through this (rather than into record.profiles) is what keeps a profile block
+// a later version wrote from being interpreted here, and keeps an unknown or
+// unusable name indistinguishable from an absent one: both mean "no filter".
+function profileFor(record, name) {
+  if (typeof name !== 'string' || validateProfileName(name)) return null;
+  const raw = record?.profiles?.[name];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    name,
+    allow: normalizePatterns(raw.allow),
+    deny: normalizePatterns(raw.deny),
+    aliases: normalizeAliases(raw.aliases),
+  };
+}
+
+// Every profile this tree defines, normalized, in name order.
+function profileList(record = readModelProfiles()) {
+  const raw = record?.profiles;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  return Object.keys(raw).sort().flatMap((name) => {
+    const entry = profileFor(record, name);
+    return entry ? [entry] : [];
+  });
+}
+
+function patternToRegExp(pattern) {
+  const literal = pattern.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${literal}$`, 'i');
+}
+
+// Does this pattern cover this advertised id? Matching is over the bare id, so
+// `copilot-gpt-5.2` and `copilot-gpt-5.2[1m]` are the same row to a pattern.
+function matchesModelPattern(pattern, id) {
+  if (typeof pattern !== 'string' || !pattern) return false;
+  return patternToRegExp(pattern.trim()).test(bareModelId(id));
+}
+
+// Whether a profile lists this row. deny wins over allow, and an empty or
+// missing allow means everything, so a profile that only denies is the short
+// way to drop one family.
+function profileShowsModel(entry, id) {
+  if (!entry) return true;
+  if (entry.deny.some((pattern) => matchesModelPattern(pattern, id))) return false;
+  if (!entry.allow.length) return true;
+  return entry.allow.some((pattern) => matchesModelPattern(pattern, id));
+}
+
+// The shortcuts a request carrying `profile` resolves against: this tree's,
+// with that profile's own on top. A profile shortcut of the same name wins --
+// naming a model for one project is the point of having a profile at all.
+function effectiveAliases(record = readModelProfiles(), profileName = null) {
+  const entry = profileName ? profileFor(record, profileName) : null;
+  return { ...(record?.aliases || {}), ...(entry ? entry.aliases : {}) };
 }
 
 function loadModelProfiles(file) {
@@ -183,10 +292,10 @@ function writeModelProfiles({ aliases = {}, profiles = {} }, { stateDir = STATE 
 // plus the context-1m beta header, so the bare name is the only form a request
 // can arrive under; a caller holding a suffixed id strips it with bareModelId
 // first.
-function resolveAlias(name, profile = readModelProfiles()) {
+function resolveAlias(name, record = readModelProfiles(), { profile = null } = {}) {
   const bare = bareModelId(name);
   if (!bare) return null;
-  const target = profile?.aliases?.[bare];
+  const target = effectiveAliases(record, profile)[bare];
   return target ? { name: bare, target } : null;
 }
 
@@ -219,16 +328,24 @@ function aliasModelIds(advertised, profile = readModelProfiles()) {
     .map(({ name, advertisedId }) => aliasPickerId(name, advertisedId));
 }
 
-// The /v1/models roster with one row per shortcut whose target is advertised,
-// appended. With no selected profile (every tree today, until SQ-537) that is
-// all this does: the rows the gateway serves are untouched and nothing is
-// reordered or hidden. Each shortcut row borrows its target's window, so
-// Claude Code sizes a session on `fast` exactly as it sizes one on the model
-// `fast` names.
-function applyProfileToRoster(rows, profile = readModelProfiles()) {
+// The /v1/models roster one caller is served: the gateway's own rows, then one
+// row per shortcut whose target is advertised. Each shortcut row borrows its
+// target's window, so Claude Code sizes a session on `fast` exactly as it sizes
+// one on the model `fast` names.
+//
+// With no selected profile (the CLI, and any session whose project never wired
+// one) that is all this does: nothing is reordered or hidden. With one, the
+// gateway's rows are filtered to what that profile lists -- but its shortcut
+// rows are NOT: a shortcut is an explicit choice someone made for this project,
+// so it stays listed even when the filter hides the model it points at, and it
+// keeps that model's window either way. Nothing is hidden from the request
+// path; a hidden id typed by hand still routes.
+function applyProfileToRoster(rows, record = readModelProfiles(), { profile = null } = {}) {
   const roster = (Array.isArray(rows) ? rows : []).filter((row) => row && typeof row.id === 'string');
+  const entry = profile ? profileFor(record, profile) : null;
   const byBare = new Map(roster.map((row) => [bareModelId(row.id), row]));
-  const aliasRows = aliasAdvertisedTargets(roster, profile).map(({ name, advertisedId }) => {
+  const aliases = effectiveAliases(record, profile);
+  const aliasRows = aliasAdvertisedTargets(roster, { aliases }).map(({ name, advertisedId }) => {
     const row = byBare.get(bareModelId(advertisedId));
     return {
       id: aliasPickerId(name, advertisedId),
@@ -237,7 +354,8 @@ function applyProfileToRoster(rows, profile = readModelProfiles()) {
       max_input_tokens: row.max_input_tokens,
     };
   });
-  return [...roster, ...aliasRows];
+  const visible = entry ? roster.filter((row) => profileShowsModel(entry, row.id)) : roster;
+  return [...visible, ...aliasRows];
 }
 
 module.exports = {
@@ -245,16 +363,25 @@ module.exports = {
   ALIAS_NAME_RE,
   CLAUDE_CODE_BUILT_IN_ALIASES,
   MODEL_PROFILES_FILE,
+  PROFILE_LIST_COMMAND,
+  PROFILE_PATTERN_RE,
   aliasAdvertisedTargets,
   aliasModelIds,
   aliasPickerId,
   applyProfileToRoster,
   bareModelId,
+  effectiveAliases,
+  matchesModelPattern,
   modelProfilesPath,
   prepareAlias,
+  profileFor,
+  profileList,
+  profileShowsModel,
   readModelProfiles,
   resolveAlias,
   validateAliasName,
   validateAliasTarget,
+  validateProfileName,
+  validateProfilePattern,
   writeModelProfiles,
 };

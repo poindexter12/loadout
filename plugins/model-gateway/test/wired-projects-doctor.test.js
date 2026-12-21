@@ -421,3 +421,64 @@ test('doctor says `copilot: not logged in` or `copilot: pin mismatch` without st
     assert.equal(output.includes('SENTINEL'), false);
   }
 });
+
+// -------------------------------------------------- SQ-537 per-project profiles
+//
+// A project selects a model profile through a header, and an unknown name is NOT
+// an error the shim can report (it serves the full roster), so doctor is the
+// only place it surfaces. doctor also has to say the two things a user cannot
+// see from the picker: that the filter hides rows only, and that the OAuth
+// picker list comes from the tree-wide cache.
+
+function writeProfiles(home, profiles) {
+  writeJson(path.join(home, '.claude', 'model-gateway', 'model-profiles.json'), { aliases: {}, profiles });
+}
+
+function selectProfile(project, profile, { extraHeader = null } = {}) {
+  const file = path.join(project, '.claude', 'settings.local.json');
+  const settings = JSON.parse(fs.readFileSync(file, 'utf8'));
+  settings.env = settings.env || {};
+  settings.env.ANTHROPIC_CUSTOM_HEADERS = [extraHeader, `x-model-gateway-profile: ${profile}`].filter(Boolean).join('\n');
+  writeJson(file, settings);
+}
+
+test('doctor names every profile this tree defines and the one this project selects', (t) => {
+  const { home, project } = fixture(t);
+  writeProfiles(home, { web: { allow: ['copilot-*'], deny: ['*grok*'], aliases: { fast: 'copilot-gpt-5.2' } } });
+  writeJson(path.join(project, '.claude', 'settings.local.json'), { env: { ANTHROPIC_BASE_URL: BASE_URL } });
+  selectProfile(project, 'web', { extraHeader: 'X-Corp-Trace: keep-me' });
+
+  const { output } = runDoctor(home, project);
+
+  assert.match(output, /model profiles: 1 in .*model-profiles\.json: web \(allow: copilot-\*; deny: \*grok\*; shortcuts: fast -> copilot-gpt-5\.2\)/);
+  assert.match(output, /model profiles: this project selects `web` \(x-model-gateway-profile in .*settings\.local\.json\)/);
+  assert.match(output, /model profiles: a profile hides rows from \/model; an id it hides still routes when it is typed/);
+  assert.match(output, /under an OAuth login the \/model picker reads the tree-wide discovery cache .*never filtered per project/);
+  assert.doesNotMatch(output, /UNKNOWN/);
+});
+
+test('doctor WARNs about a wired project that selects a profile this tree does not define', (t) => {
+  const { root, home, project, registry } = fixture(t);
+  writeProfiles(home, { web: {} });
+  const wired = wiredProject(root, 'wired');
+  selectProfile(wired, 'retired');
+  writeJson(registry, { projects: [wired] });
+  writeJson(path.join(project, '.claude', 'settings.local.json'), { env: { ANTHROPIC_BASE_URL: BASE_URL } });
+
+  const { output } = runDoctor(home, project);
+
+  assert.ok(output.includes(`model profiles: ${wired} selects \`retired\` (UNKNOWN)`), output);
+  assert.match(output, /model-gateway: WARNING: .* selects the model profile `retired`, which this tree does not define/);
+  assert.match(output, /so its sessions get the full model list/);
+  assert.match(output, /profile set retired/);
+  assert.match(output, /env --write-project/);
+});
+
+test('doctor reports no profiles when the tree has none', (t) => {
+  const { home, project } = fixture(t);
+  writeJson(path.join(project, '.claude', 'settings.local.json'), { env: { ANTHROPIC_BASE_URL: BASE_URL } });
+
+  const { output } = runDoctor(home, project);
+
+  assert.match(output, /model profiles: none \(.*model-profiles\.json\); every project gets this tree's full model list/);
+});

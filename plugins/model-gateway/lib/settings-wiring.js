@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { writeFileAtomically } = require('./atomic-file.js');
-const { CLAUDE_CONFIG_DIR, COMPAT_BASE_URL, DEFAULT_BASE_URL, GATEWAY_MODELS_CACHE, LEGACY_DEFAULT_BASE_URL, LEGACY_ENV_BLOCK, PIN_ALIASES, PROJECT_WIRING_REGISTRY_PATH, STATIC_ENV_BLOCK, STATE, WIRING_CONFIG_PATH } = require('./runtime.js');
+const { CLAUDE_CONFIG_DIR, COMPAT_BASE_URL, CUSTOM_HEADERS_ENV, DEFAULT_BASE_URL, GATEWAY_MODELS_CACHE, LEGACY_DEFAULT_BASE_URL, LEGACY_ENV_BLOCK, MODEL_PROFILE_HEADER, PIN_ALIASES, PROJECT_WIRING_REGISTRY_PATH, STATIC_ENV_BLOCK, STATE, WIRING_CONFIG_PATH } = require('./runtime.js');
 const { isGatewayModelId, ourBaseUrls } = require('./pins.js');
 
 // Project-local wiring is the default so each repository opts into the
@@ -116,12 +116,75 @@ function writeSettings(file, settings) {
   fs.writeFileSync(file, JSON.stringify(settings, null, 2) + '\n');
 }
 
+// SQ-537. ANTHROPIC_CUSTOM_HEADERS is only PARTLY ours: this plugin owns one
+// LINE of it (`x-model-gateway-profile: <name>`) and never the key, which the
+// user sets for their own headers too. Every caller of ownedGatewayEnvEntries
+// deletes whole keys, so the key is excluded there by name -- a future
+// STATIC_ENV_BLOCK entry cannot quietly claim it -- and removal of our line
+// goes through stripGatewayProfileHeader instead.
+const PARTIALLY_OWNED_ENV_KEYS = Object.freeze([CUSTOM_HEADERS_ENV]);
+
+// The env entries this plugin owns OUTRIGHT, which unwiring may delete whole.
 function ownedGatewayEnvEntries(env) {
   return Object.entries(env || {}).filter(([key, value]) => (
-    (key === 'ANTHROPIC_BASE_URL' && ourBaseUrls().includes(value))
-    || Object.values(PIN_ALIASES).includes(key)
-    || (Object.hasOwn(STATIC_ENV_BLOCK, key) && String(value) === String(STATIC_ENV_BLOCK[key]))
+    !PARTIALLY_OWNED_ENV_KEYS.includes(key)
+    && (
+      (key === 'ANTHROPIC_BASE_URL' && ourBaseUrls().includes(value))
+      || Object.values(PIN_ALIASES).includes(key)
+      || (Object.hasOwn(STATIC_ENV_BLOCK, key) && String(value) === String(STATIC_ENV_BLOCK[key]))
+    )
   ));
+}
+
+// ANTHROPIC_CUSTOM_HEADERS is newline-separated `Name: value` lines. Claude
+// Code sends every line it holds, so a line of the user's own must survive
+// everything this plugin does to the key.
+function customHeaderLines(value) {
+  return typeof value === 'string' ? value.split(/\r?\n/) : [];
+}
+
+function isGatewayProfileHeaderLine(line) {
+  const colon = line.indexOf(':');
+  return colon > 0 && line.slice(0, colon).trim().toLowerCase() === MODEL_PROFILE_HEADER;
+}
+
+// The value ANTHROPIC_CUSTOM_HEADERS should hold once our line names `profile`
+// (or is gone, when profile is null): every other line kept, in order, ours
+// replaced in place or appended. null means the key holds nothing of anyone's
+// and should be deleted rather than left as an empty string.
+function customHeadersWithProfile(value, profile = null) {
+  const kept = customHeaderLines(value).filter((line) => line.trim() && !isGatewayProfileHeaderLine(line));
+  const lines = profile ? [...kept, `${MODEL_PROFILE_HEADER}: ${profile}`] : kept;
+  return lines.length ? lines.join('\n') : null;
+}
+
+// The profile a settings env block selects, or null. doctor reads this to say
+// which projects select which profile, and whether the name still exists.
+function gatewayProfileHeader(env) {
+  const line = customHeaderLines(env?.[CUSTOM_HEADERS_ENV]).find(isGatewayProfileHeaderLine);
+  if (!line) return null;
+  const value = line.slice(line.indexOf(':') + 1).trim();
+  return value || null;
+}
+
+// Removes only our line from an env block, in place. The key is deleted when
+// nothing of the user's is left in it, and left entirely alone when it holds
+// no line of ours. Returns whether anything changed.
+function stripGatewayProfileHeader(env) {
+  if (!env || !Object.hasOwn(env, CUSTOM_HEADERS_ENV)) return false;
+  const current = env[CUSTOM_HEADERS_ENV];
+  if (!customHeaderLines(current).some(isGatewayProfileHeaderLine)) return false;
+  const next = customHeadersWithProfile(current, null);
+  if (next === null) delete env[CUSTOM_HEADERS_ENV];
+  else env[CUSTOM_HEADERS_ENV] = next;
+  return true;
+}
+
+// Writes our line into an env block, in place, keeping every other line.
+function setGatewayProfileHeader(env, profile) {
+  const next = customHeadersWithProfile(env[CUSTOM_HEADERS_ENV], profile);
+  if (next === null) delete env[CUSTOM_HEADERS_ENV];
+  else env[CUSTOM_HEADERS_ENV] = next;
 }
 
 function projectSettingsFile(projectDirectory) {
@@ -214,6 +277,9 @@ function removeOwnedProjectWiring(file, targetBaseUrl) {
   const entries = ownedGatewayEnvEntries(settings.env);
   if (!entries.length) return false;
   for (const [key] of entries) delete settings.env[key];
+  // The profile header rides on this project's wiring, so it goes when the
+  // wiring does -- our line only, never the user's other headers.
+  stripGatewayProfileHeader(settings.env);
   if (!Object.keys(settings.env).length) delete settings.env;
   writeSettings(file, settings);
   return true;
@@ -400,6 +466,24 @@ function projectWiringAudit() {
   return audit;
 }
 
+// SQ-537. The model profile a project's own settings select, with the file that
+// says so, or null. settings.local.json shadows the committed settings.json for
+// the whole ANTHROPIC_CUSTOM_HEADERS key, exactly as projectBaseUrl() reads
+// ANTHROPIC_BASE_URL, so the first of the two that defines the key decides.
+function projectSelectedProfile(project) {
+  for (const [source, file] of [
+    ['project-local', projectSettingsFile(project)],
+    ['project-shared', path.join(project, '.claude', 'settings.json')],
+  ]) {
+    let env;
+    try { env = JSON.parse(fs.readFileSync(file, 'utf8')).env; } catch { continue; }
+    if (!env || !Object.hasOwn(env, CUSTOM_HEADERS_ENV)) continue;
+    const profile = gatewayProfileHeader(env);
+    return profile ? { source, file, profile } : null;
+  }
+  return null;
+}
+
 // Every recorded project whose settings still route through this gateway,
 // without rewriting the registry, so a disabled plugin can report stale wiring
 // without touching any gateway state.
@@ -452,8 +536,11 @@ function wiredMode() {
 
 
 module.exports = {
-  cleanLegacyEnvSettings, cleanLegacyGatewayModelCache, effectiveBaseUrl, foreignBaseUrlForWrite,
-  gatewayPluginEnablement, gatewayPluginId, isForeignBaseUrl, isWired, projectsStillWired, projectWiringAudit, pruneProjectWiringRegistry,
+  PARTIALLY_OWNED_ENV_KEYS,
+  cleanLegacyEnvSettings, cleanLegacyGatewayModelCache, customHeadersWithProfile, effectiveBaseUrl, foreignBaseUrlForWrite,
+  gatewayPluginEnablement, gatewayPluginId, gatewayProfileHeader, isForeignBaseUrl, isWired, ownedGatewayEnvEntries,
+  projectSelectedProfile, projectsStillWired, projectWiringAudit, pruneProjectWiringRegistry,
+  setGatewayProfileHeader, stripGatewayProfileHeader,
   migrateLegacyProjectSettings, readSettingsForWrite,
   reconcileRegisteredProjectWirings, recordProjectWiring, registeredProjectWirings,
   retireWiringModeConfig, selectedWiringScope, settingsPath, wiredMode, writeSettings,

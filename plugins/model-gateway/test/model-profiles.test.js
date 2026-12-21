@@ -14,8 +14,10 @@ const test = require('node:test');
 const profiles = require('../lib/model-profiles.js');
 
 const {
-  aliasModelIds, aliasPickerId, applyProfileToRoster, bareModelId, modelProfilesPath, prepareAlias,
-  readModelProfiles, resolveAlias, validateAliasName, validateAliasTarget, writeModelProfiles,
+  aliasModelIds, aliasPickerId, applyProfileToRoster, bareModelId, effectiveAliases, matchesModelPattern,
+  modelProfilesPath, prepareAlias, profileFor, profileList, profileShowsModel,
+  readModelProfiles, resolveAlias, validateAliasName, validateAliasTarget, validateProfileName,
+  validateProfilePattern, writeModelProfiles,
 } = profiles;
 
 // What the shim advertises in these tests: a Codex row with the `[1m]` marker,
@@ -218,4 +220,128 @@ test('the roster gains one row per shortcut, borrowing the target\'s window and 
   assert.deepEqual(aliasModelIds(ADVERTISED, { aliases: {} }), []);
   assert.deepEqual(applyProfileToRoster(ROSTER, { aliases: {} }), [...ROSTER]);
   assert.deepEqual(applyProfileToRoster(null, profile), [], 'no roster, no rows');
+});
+
+// -------------------------------------------------- SQ-537 per-project profiles
+
+const GROK_ROW = Object.freeze({ id: 'claude-grok-4.5', display_name: 'Grok 4.5', type: 'model', max_input_tokens: 256000 });
+const FULL_ROSTER = Object.freeze([...ROSTER, GROK_ROW]);
+
+test('a shortcut name may not shadow one of this tree\'s effective Claude pins', () => {
+  const pinValues = ['claude-opus-5[1m]', 'claude-sonnet-5[1m]', 'claude-fable-5-1[1m]'];
+  // The pins are native Anthropic ids the gateway passes through, so they are
+  // not in the advertised roster and only this rule catches them.
+  assert.equal(ADVERTISED.includes('claude-opus-5'), false);
+  const refusal = validateAliasName('claude-opus-5', { advertisedIds: ADVERTISED, pinValues });
+  assert.match(refusal, /effective Claude pins \(claude-opus-5\[1m\]\)/, refusal);
+  assert.match(refusal, /rerouted/, refusal);
+  assert.equal(validateAliasName('claude-opus-5', { advertisedIds: ADVERTISED }), null, 'the rule is about the pins it was given');
+  assert.equal(validateAliasName('fast', { advertisedIds: ADVERTISED, pinValues }), null);
+  assert.match(prepareAlias({ name: 'claude-sonnet-5', target: 'copilot-gpt-5.2', advertisedIds: ADVERTISED, pinValues }).message, /effective Claude pins/);
+});
+
+test('a profile name takes the shortcut shape but none of its collisions, and a pattern is a bare-id glob', () => {
+  assert.equal(validateProfileName('web'), null);
+  assert.equal(validateProfileName('opus'), null, 'a profile is never a model id, so a built-in model name is fine');
+  assert.equal(validateProfileName('copilot-gpt-5.2'), null);
+  for (const bad of ['', 'Web', 'two words', 'web+', 'web[1m]', '-web', 'w'.repeat(33)]) {
+    assert.match(String(validateProfileName(bad)), /profile name/, JSON.stringify(bad));
+  }
+  assert.match(validateProfileName('Web'), /x-model-gateway-profile/, 'the refusal names the header the value travels in');
+
+  assert.equal(validateProfilePattern('copilot-*'), null);
+  assert.equal(validateProfilePattern('*'), null);
+  assert.equal(validateProfilePattern('claude-gpt-6-astra'), null);
+  for (const bad of ['', '  ', 'copilot *', 'copilot-*[1m]', 'Copilot-*']) {
+    assert.ok(validateProfilePattern(bad), JSON.stringify(bad));
+  }
+  assert.match(validateProfilePattern('copilot-*[1m]'), /stripped before matching/);
+});
+
+test('patterns are simple globs over the bare id, so the [1m] marker never has to be written', () => {
+  assert.equal(matchesModelPattern('copilot-*', 'copilot-gpt-5.2'), true);
+  assert.equal(matchesModelPattern('copilot-*', 'claude-gpt-6-astra[1m]'), false);
+  assert.equal(matchesModelPattern('claude-gpt-6-astra', 'claude-gpt-6-astra[1m]'), true, 'the marker is stripped before matching');
+  assert.equal(matchesModelPattern('*astra*', 'claude-gpt-6-astra[1m]'), true);
+  assert.equal(matchesModelPattern('*', 'anything'), true);
+  // A dot is a literal, not "any character": `copilot-gpt-5.2` must not match a
+  // pattern written for a different model.
+  assert.equal(matchesModelPattern('copilot-gpt-5.2', 'copilot-gpt-562'), false);
+  assert.equal(matchesModelPattern('', 'copilot-gpt-5.2'), false);
+});
+
+test('deny wins over allow, and an empty or missing allow means everything', () => {
+  const record = {
+    aliases: {},
+    profiles: {
+      web: { allow: ['copilot-*'], deny: ['copilot-gpt-*'] },
+      'deny-only': { deny: ['*grok*'] },
+      empty: {},
+      broken: ['copilot-*'],
+    },
+  };
+  const web = profileFor(record, 'web');
+  assert.deepEqual([web.allow, web.deny, web.aliases], [['copilot-*'], ['copilot-gpt-*'], {}]);
+  assert.equal(profileShowsModel(web, 'copilot-claude-sonnet-4.5'), true);
+  assert.equal(profileShowsModel(web, 'copilot-gpt-5.2'), false, 'deny wins over allow');
+  assert.equal(profileShowsModel(web, 'claude-grok-4.5'), false, 'an allow list hides everything it does not name');
+
+  const denyOnly = profileFor(record, 'deny-only');
+  assert.equal(profileShowsModel(denyOnly, 'copilot-gpt-5.2'), true, 'no allow means everything');
+  assert.equal(profileShowsModel(denyOnly, 'claude-grok-4.5'), false);
+
+  assert.equal(profileShowsModel(profileFor(record, 'empty'), 'claude-grok-4.5'), true);
+  assert.equal(profileShowsModel(null, 'claude-grok-4.5'), true, 'no profile, no filtering');
+  assert.equal(profileFor(record, 'broken'), null, 'a profile that is not an object is not a profile');
+  assert.equal(profileFor(record, 'missing'), null);
+  assert.equal(profileFor(record, 'Web'), null, 'an unusable name can never name a profile');
+  assert.deepEqual(profileList(record).map(({ name }) => name), ['deny-only', 'empty', 'web']);
+  assert.deepEqual(profileList({ aliases: {}, profiles: null }), []);
+});
+
+test('a profile shortcut overrides a tree shortcut of the same name, for that profile only', (t) => {
+  const dir = stateDir(t);
+  writeRaw(dir, {
+    aliases: { fast: 'claude-gpt-6-astra', big: 'copilot-gpt-5.2' },
+    profiles: { web: { aliases: { fast: 'claude-grok-4.5', opus: 'copilot-gpt-5.2' } } },
+  });
+  const record = readModelProfiles({ stateDir: dir });
+
+  assert.deepEqual(effectiveAliases(record), { fast: 'claude-gpt-6-astra', big: 'copilot-gpt-5.2' });
+  assert.deepEqual(effectiveAliases(record, 'web'), { fast: 'claude-grok-4.5', big: 'copilot-gpt-5.2' }, 'a built-in name in a profile is dropped exactly as it is at tree level');
+  assert.deepEqual(effectiveAliases(record, 'missing'), record.aliases, 'an unknown profile adds nothing');
+
+  assert.deepEqual(resolveAlias('fast', record), { name: 'fast', target: 'claude-gpt-6-astra' });
+  assert.deepEqual(resolveAlias('fast', record, { profile: 'web' }), { name: 'fast', target: 'claude-grok-4.5' });
+  assert.deepEqual(resolveAlias('fast[1m]', record, { profile: 'web' }), { name: 'fast', target: 'claude-grok-4.5' });
+  assert.deepEqual(resolveAlias('big', record, { profile: 'web' }), { name: 'big', target: 'copilot-gpt-5.2' }, 'a tree shortcut the profile does not override still resolves');
+  assert.deepEqual(resolveAlias('fast', record, { profile: 'missing' }), { name: 'fast', target: 'claude-gpt-6-astra' });
+});
+
+test('a selected profile filters the roster, keeps its shortcut rows, and an unknown name serves everything', () => {
+  const record = {
+    aliases: { fast: 'claude-gpt-6-astra' },
+    profiles: {
+      web: { allow: ['copilot-*'], aliases: { hidden: 'claude-gpt-6-astra' } },
+      nogrok: { deny: ['*grok*'] },
+    },
+  };
+
+  const web = applyProfileToRoster(FULL_ROSTER, record, { profile: 'web' });
+  assert.deepEqual(web.filter((row) => row.type === 'model' && !row.display_name.includes('→')).map((row) => row.id), ['copilot-gpt-5.2'], `allow hides the rest: ${web.map((row) => row.id)}`);
+  // Both shortcuts survive the filter: the tree's `fast` and the profile's
+  // `hidden`, each pointing at a row the filter removed. An alias is an
+  // explicit choice, so it is still offered, with its target's own window.
+  const byId = new Map(web.map((row) => [row.id, row]));
+  assert.deepEqual(byId.get('fast[1m]'), { id: 'fast[1m]', display_name: 'fast → GPT-6-astra (Codex)', type: 'model', max_input_tokens: 920000 });
+  assert.deepEqual(byId.get('hidden[1m]'), { id: 'hidden[1m]', display_name: 'hidden → GPT-6-astra (Codex)', type: 'model', max_input_tokens: 920000 });
+
+  const nogrok = applyProfileToRoster(FULL_ROSTER, record, { profile: 'nogrok' });
+  assert.deepEqual(nogrok.map((row) => row.id), ['claude-gpt-6-astra[1m]', 'copilot-gpt-5.2', 'fast[1m]']);
+
+  // No header and an unknown name are the same answer: today's full roster.
+  const full = applyProfileToRoster(FULL_ROSTER, record);
+  assert.deepEqual(applyProfileToRoster(FULL_ROSTER, record, { profile: 'nope' }), full);
+  assert.deepEqual(applyProfileToRoster(FULL_ROSTER, record, { profile: 'Nope' }), full);
+  assert.deepEqual(full.map((row) => row.id), ['claude-gpt-6-astra[1m]', 'copilot-gpt-5.2', 'claude-grok-4.5', 'fast[1m]']);
 });

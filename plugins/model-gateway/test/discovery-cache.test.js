@@ -423,3 +423,73 @@ test('SQ-534: doctor reports "matches live list" for a cache that agrees and "st
   assert.match(stale, /discovery cache: .*gateway-models\.json; \d+s old, 5 models; stale/);
   assert.doesNotMatch(stale, /matches live list/);
 });
+
+// -------------------------------------------------- SQ-537 shortcut rows in the picker cache
+//
+// The id filter above is what keeps this cache to rows Claude Code will route;
+// a shortcut name passes none of its tests, so until now a shortcut reached
+// GET /v1/models and never the OAuth picker, which reads this file. The widening
+// is by ID, for the shortcut rows the shim is advertising, and nothing else.
+
+test('SQ-537: a shortcut row named by id reaches the picker cache, verbatim, and nothing else gets in', () => {
+  const file = cachePath();
+  const models = [
+    ...shimModels(),
+    // What applyProfileToRoster appends: the shortcut's picker id, already
+    // carrying (or not carrying) its target's [1m] marker.
+    { id: 'fast[1m]', display_name: 'fast → GPT-6 Astra (Codex)' },
+    // A name the id filter would otherwise drop outright: this is the case the
+    // widening exists for.
+    { id: 'quick', display_name: 'quick → Copilot · GPT-5.2' },
+  ];
+
+  const result = runtime.syncGatewayDiscoveryCache({
+    cachePath: file,
+    models,
+    shortcutIds: ['fast[1m]', 'quick'],
+    now: () => 1,
+  });
+
+  assert.equal(result.state, 'wrote');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).models, [
+    { id: 'claude-gpt-6-astra[1m]', display_name: 'GPT-6 Astra (Codex)' },
+    { id: 'anthropic-custom', display_name: 'Anthropic Custom' },
+    { id: 'fast[1m]', display_name: 'fast → GPT-6 Astra (Codex)' },
+    { id: 'quick', display_name: 'quick → Copilot · GPT-5.2' },
+  ]);
+
+  // Without the id list the same rows are filtered exactly as before: the
+  // widening covers advertised shortcuts, never an arbitrary id. `gpt-6-astra`
+  // is dropped in every case.
+  assert.deepEqual(runtime.gatewayDiscoveryModels(models).map((model) => model.id), [
+    'claude-gpt-6-astra[1m]', 'anthropic-custom',
+  ]);
+  assert.deepEqual(runtime.gatewayDiscoveryModels(models, { shortcutIds: ['fast[1m]'] }).map((model) => model.id), [
+    'claude-gpt-6-astra[1m]', 'anthropic-custom', 'fast[1m]',
+  ], 'a row the list does not name keeps the old treatment');
+  assert.deepEqual(runtime.gatewayDiscoveryModels(models, { shortcutIds: ['gpt-6-astra'] }).map((model) => model.id), [
+    'claude-gpt-6-astra[1m]', 'anthropic-custom', 'gpt-6-astra',
+  ], 'the list is what widens the filter, so it must name only ids the shim advertises');
+});
+
+test('SQ-537: the running shim seeds the picker cache with this tree\'s shortcuts, unfiltered by any profile', async (testContext) => {
+  const baseUrl = 'http://127.0.0.1:0';
+  const environment = discoveryEnvironment(testContext, baseUrl);
+  pinAstraOnly(environment);
+  const state = path.join(environment.CLAUDE_CONFIG_DIR, 'model-gateway');
+  fs.mkdirSync(state, { recursive: true });
+  // A tree shortcut and a profile that hides its target: the cache is one file
+  // per tree, so it carries the tree roster and the tree shortcut either way.
+  fs.writeFileSync(path.join(state, 'model-profiles.json'), JSON.stringify({
+    aliases: { fast: 'claude-gpt-6-astra' },
+    profiles: { lean: { allow: ['nothing-*'] } },
+  }), { mode: 0o600 });
+  const cache = path.join(environment.CLAUDE_CONFIG_DIR, 'cache', 'gateway-models.json');
+
+  await startGateway(testContext, 'serve-shim', environment);
+  await waitUntil(() => fs.existsSync(cache), 'refreshModels did not write the discovery cache');
+
+  const ids = JSON.parse(fs.readFileSync(cache, 'utf8')).models.map((model) => model.id);
+  assert.ok(ids.includes('claude-gpt-6-astra[1m]'), `${ids}`);
+  assert.ok(ids.includes('fast[1m]'), `the shortcut reaches the picker cache, with its target's marker: ${ids}`);
+});

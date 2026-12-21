@@ -35,7 +35,7 @@ const path = require('node:path');
 const { writeFileAtomically } = require('./atomic-file.js');
 const grokBackend = require('./grok-backend.js');
 const {
-  canReplaceInstalledCliPath, CLAUDE_CONFIG_DIR, CLI_PATH, GATEWAY_MODELS_CACHE, MODEL_WINDOW_POLICY,
+  canReplaceInstalledCliPath, CLAUDE_CONFIG_DIR, CLI_PATH, GATEWAY_MODELS_CACHE, MODEL_PROFILE_HEADER, MODEL_WINDOW_POLICY,
   gatewayAdvertisedWindow, gatewayClientModelId, gatewayDiscoveryModels, readGatewayDiscoveryCache,
   resolveGatewayModelPolicy, sameGatewayDiscoveryModels, SOCKET_PATH, resolveNewestInstalledCliPath,
   syncGatewayDiscoveryCache,
@@ -53,7 +53,8 @@ const {
 } = require('./copilot-catalog.js');
 const {
   aliasAdvertisedTargets, aliasModelIds, aliasPickerId, modelProfilesPath, prepareAlias,
-  readModelProfiles, writeModelProfiles,
+  profileFor, profileList, PROFILE_LIST_COMMAND, readModelProfiles, validateProfileName,
+  validateProfilePattern, writeModelProfiles,
 } = require('./model-profiles.js');
 const { callerProvenance, latestHookWaitCutShort, latestObservedLifecycleExit, lifecycleLogPath, recordGatewayLifecycle } = require('./lifecycle-diagnostics.js');
 // Catalog row/readiness shape is shared with request-worker.js — see catalog.js
@@ -148,12 +149,26 @@ const USAGE = `usage: model-gateway.js <command>
                    The target must be a model the shim advertises now. A name may not be
                    one of Claude Code's own (opus, sonnet, haiku, fable, best, default,
                    opusplan: it resolves those client-side, so the gateway never sees them)
-                   or an advertised gateway id, and must match ^[a-z0-9][a-z0-9._-]{0,31}$.
+                   or an advertised gateway id, one of this tree's effective Claude pins,
+                   and must match ^[a-z0-9][a-z0-9._-]{0,31}$.
                    Start a new Claude Code session for a new name to reach the picker.
-  env [--write-project | --write-user | --remove] [--reconcile]
+  profile set <name> [--allow <pattern,..>] [--deny <pattern,..>]
+  profile alias <name> <shortcut> <model-id|--rm> | profile list | profile rm <name>
+                   a named model filter one project selects, so that project's /model list
+                   is shorter than this tree's roster. Patterns are \`*\` globs over bare
+                   model ids; deny wins over allow, and no allow means everything. A
+                   profile shortcut overrides a tree shortcut of the same name. The filter
+                   HIDES ROWS ONLY: an id it hides still routes when it is typed, so this
+                   is a shorter picker, not a security boundary.
+  env [--write-project [--profile <name>] | --write-user | --remove] [--reconcile]
                    print the Claude Code env block, or merge/remove wiring
                    (--write-project writes .claude/settings.local.json; --write-user
                    is an opt-in shared fallback in ~/.claude/settings.json)
+                   --profile selects a model profile for this project, as an
+                   \`${MODEL_PROFILE_HEADER}\` line merged into ANTHROPIC_CUSTOM_HEADERS;
+                   every other line of that key is kept. --remove, and a --write-project
+                   without --profile, remove only that line (and the key with it when
+                   nothing else is left)
                    these two are the only commands that replace an ANTHROPIC_BASE_URL
                    pointing somewhere other than this gateway or Anthropic; setup and
                    ensure leave such a project alone and name the URL instead
@@ -344,9 +359,9 @@ const HEALTH_RELAY_TIMEOUT_MS = 5000;
 
 const {
   cleanLegacyEnvSettings, cleanLegacyGatewayModelCache, effectiveBaseUrl, foreignBaseUrlForWrite,
-  gatewayPluginEnablement, isForeignBaseUrl, isWired, migrateLegacyProjectSettings, projectsStillWired,
-  projectWiringAudit, pruneProjectWiringRegistry, readSettingsForWrite, reconcileRegisteredProjectWirings, recordProjectWiring, registeredProjectWirings,
-  selectedWiringScope, retireWiringModeConfig, settingsPath, wiredMode, writeSettings,
+  gatewayPluginEnablement, gatewayProfileHeader, isForeignBaseUrl, isWired, migrateLegacyProjectSettings, projectsStillWired,
+  projectSelectedProfile, projectWiringAudit, pruneProjectWiringRegistry, readSettingsForWrite, reconcileRegisteredProjectWirings, recordProjectWiring, registeredProjectWirings,
+  selectedWiringScope, setGatewayProfileHeader, stripGatewayProfileHeader, retireWiringModeConfig, settingsPath, wiredMode, writeSettings,
 } = require('./settings-wiring.js');
 
 // ------------------------------------------------- RC-compatibility hosts
@@ -1347,7 +1362,7 @@ async function aliasCommand({
     } catch (error) {
       return fail(`alias set: the shim is not answering (${error.message}), so the target cannot be checked against the models it advertises. Run \`node "${CLI_PATH}" ensure\`, then try again.`);
     }
-    const prepared = prepareAlias({ name, target, advertisedIds });
+    const prepared = prepareAlias({ name, target, advertisedIds, pinValues: effectivePinValues() });
     if (prepared.message) return fail(`alias set refused: ${prepared.message}.`);
     const aliases = { ...profile.aliases, [prepared.name]: prepared.target };
     writeModelProfiles({ aliases, profiles: profile.profiles }, { stateDir });
@@ -1357,6 +1372,172 @@ async function aliasCommand({
   }
 
   return fail(ALIAS_USAGE);
+}
+
+// -------------------------------------------------- per-project model profiles
+
+const PROFILE_USAGE = 'usage: model-gateway.js profile set <name> [--allow <pattern,..>] [--deny <pattern,..>] | profile alias <name> <shortcut> <model-id|--rm> | profile list | profile rm <name>';
+
+// This tree's effective Claude pins, bare-form checked by the shortcut name
+// rules: a shortcut named after a pinned model would capture every request
+// Claude Code makes for opus/sonnet/fable (SQ-537).
+function effectivePinValues() {
+  return Object.values(effectivePins()).map((pin) => pin.value).filter(Boolean);
+}
+
+// `--allow a,b` or `--allow=a,b`. Returns the raw value (an empty string clears
+// the list) or undefined when the option is absent, plus the remaining
+// positional arguments.
+function takePatternOption(argv, option) {
+  const rest = [];
+  let value;
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === option) {
+      value = argv[index + 1] === undefined ? '' : argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (argument.startsWith(`${option}=`)) {
+      value = argument.slice(option.length + 1);
+      continue;
+    }
+    rest.push(argument);
+  }
+  return { value, rest };
+}
+
+function parsePatternList(raw) {
+  const patterns = String(raw).split(',').map((pattern) => pattern.trim()).filter(Boolean);
+  const refusal = patterns.map((pattern) => validateProfilePattern(pattern)).find(Boolean);
+  return refusal ? { message: refusal } : { patterns };
+}
+
+function describeProfile(entry) {
+  const shortcuts = Object.entries(entry.aliases);
+  return [
+    `allow: ${entry.allow.length ? entry.allow.join(', ') : 'everything'}`,
+    `deny: ${entry.deny.length ? entry.deny.join(', ') : 'nothing'}`,
+    `shortcuts: ${shortcuts.length ? shortcuts.map(([name, target]) => `${name} -> ${target}`).join(', ') : 'none'}`,
+  ].join('; ');
+}
+
+function profileSelectionHint(name) {
+  return `Select it in a project: cd <project> && node "${CLI_PATH}" env --write-project --profile ${name} (it writes \`${MODEL_PROFILE_HEADER}: ${name}\` into that project's ANTHROPIC_CUSTOM_HEADERS, keeping any header of your own), then start a new Claude Code session.`;
+}
+
+const PROFILE_HIDING_NOTE = 'A profile hides rows from the /model list only; a hidden id typed by hand still routes, exactly as a window-floor row does. It is a shorter picker, not a security boundary.';
+
+// `profile set|alias|rm|list`. fetchModels is a test seam; production reads the
+// running shim, exactly as `alias set` does, because only the shim knows the
+// roster a shortcut target has to be in.
+async function profileCommand({
+  argv = args,
+  stateDir = STATE,
+  fetchModels = fetchShimModels,
+  write = log,
+  fail = die,
+} = {}) {
+  const [action, ...rest] = argv;
+  const record = readModelProfiles({ stateDir });
+  const file = modelProfilesPath(stateDir);
+  if (record.reason === 'symlinked') {
+    return fail(`profile: ${file} is a symlink, not this tree's own profile file, so it was not read. Remove it and run the command again.`);
+  }
+  if (record.reason === 'malformed' || record.reason === 'unreadable') {
+    return fail(`profile: ${file} could not be read as this tree's profile file (${record.reason}). Fix or remove it, then run the command again.`);
+  }
+  const unknownProfile = (name) => `this tree has no model profile named \`${name}\`. \`node "${CLI_PATH}" profile list\` shows the ones it has (${PROFILE_LIST_COMMAND}).`;
+
+  if (action === 'list' || action === undefined) {
+    if (rest.length) return fail(`profile list takes no arguments.\n${PROFILE_USAGE}`);
+    const entries = profileList(record);
+    if (!entries.length) {
+      write(`model profiles: none (${file}); add one with \`node "${CLI_PATH}" profile set <name> --allow <pattern,..>\``);
+      return { profiles: [] };
+    }
+    write(`model profiles: ${entries.length} in ${file}`);
+    for (const entry of entries) write(`  ${entry.name}: ${describeProfile(entry)}`);
+    write(PROFILE_HIDING_NOTE);
+    return { profiles: entries };
+  }
+
+  if (action === 'rm') {
+    const [name, ...extra] = rest;
+    if (!name || extra.length) return fail(`profile rm takes one name.\n${PROFILE_USAGE}`);
+    if (!Object.hasOwn(record.profiles, name)) return fail(`profile rm: ${unknownProfile(name)}`);
+    const { [name]: removed, ...profiles } = record.profiles;
+    writeModelProfiles({ aliases: record.aliases, profiles }, { stateDir });
+    write(`Removed the model profile \`${name}\` from ${file}. A project that still selects it gets the full model list; unselect it with \`node "${CLI_PATH}" env --write-project\` in that project.`);
+    return { removed: name };
+  }
+
+  if (action === 'set') {
+    const allowOption = takePatternOption(rest, '--allow');
+    const denyOption = takePatternOption(allowOption.rest, '--deny');
+    const [name, ...extra] = denyOption.rest;
+    if (!name || extra.length) return fail(`profile set takes one name, plus optional --allow and --deny patterns.\n${PROFILE_USAGE}`);
+    const nameRefusal = validateProfileName(name);
+    if (nameRefusal) return fail(`profile set refused: ${nameRefusal}.`);
+    const allow = allowOption.value === undefined ? null : parsePatternList(allowOption.value);
+    const deny = denyOption.value === undefined ? null : parsePatternList(denyOption.value);
+    for (const parsed of [allow, deny]) {
+      if (parsed?.message) return fail(`profile set refused: ${parsed.message}.`);
+    }
+    const current = record.profiles[name] && typeof record.profiles[name] === 'object' && !Array.isArray(record.profiles[name])
+      ? record.profiles[name]
+      : {};
+    const next = { ...current };
+    if (allow) next.allow = allow.patterns;
+    if (deny) next.deny = deny.patterns;
+    if (!next.allow) next.allow = [];
+    if (!next.deny) next.deny = [];
+    if (!next.aliases || typeof next.aliases !== 'object' || Array.isArray(next.aliases)) next.aliases = {};
+    writeModelProfiles({ aliases: record.aliases, profiles: { ...record.profiles, [name]: next } }, { stateDir });
+    const saved = profileFor(readModelProfiles({ stateDir }), name);
+    write(`Saved the model profile \`${name}\` to ${file} (${describeProfile(saved)}).`);
+    write(profileSelectionHint(name));
+    write(PROFILE_HIDING_NOTE);
+    return { name, profile: saved };
+  }
+
+  if (action === 'alias') {
+    const [name, shortcut, target, ...extra] = rest;
+    if (!name || !shortcut || !target || extra.length) {
+      return fail(`profile alias takes a profile name, a shortcut name, and a model id or --rm.\n${PROFILE_USAGE}`);
+    }
+    const entry = profileFor(record, name);
+    if (!entry) return fail(`profile alias: ${unknownProfile(name)}`);
+    if (target === '--rm') {
+      if (!Object.hasOwn(entry.aliases, shortcut)) {
+        return fail(`profile alias: the profile \`${name}\` has no shortcut named \`${shortcut}\`. \`node "${CLI_PATH}" profile list\` shows the ones it has.`);
+      }
+      const { [shortcut]: removed, ...aliases } = entry.aliases;
+      const profiles = { ...record.profiles, [name]: { ...record.profiles[name], aliases } };
+      writeModelProfiles({ aliases: record.aliases, profiles }, { stateDir });
+      write(`Removed the shortcut \`${shortcut}\` (was ${removed}) from the model profile \`${name}\` in ${file}.`);
+      return { profile: name, removed: shortcut, target: removed };
+    }
+    let advertisedIds;
+    try {
+      advertisedIds = await advertisedGatewayIds({ fetchModels });
+    } catch (error) {
+      return fail(`profile alias: the shim is not answering (${error.message}), so the target cannot be checked against the models it advertises. Run \`node "${CLI_PATH}" ensure\`, then try again.`);
+    }
+    const prepared = prepareAlias({ name: shortcut, target, advertisedIds, pinValues: effectivePinValues() });
+    if (prepared.message) return fail(`profile alias refused: ${prepared.message}.`);
+    const aliases = { ...entry.aliases, [prepared.name]: prepared.target };
+    const profiles = { ...record.profiles, [name]: { ...record.profiles[name], aliases } };
+    writeModelProfiles({ aliases: record.aliases, profiles }, { stateDir });
+    write(`Saved the shortcut \`${prepared.name}\` -> ${prepared.target} to the model profile \`${name}\` in ${file}.`);
+    if (record.aliases[prepared.name]) {
+      write(`It overrides this tree's own \`${prepared.name}\` -> ${record.aliases[prepared.name]} for projects that select \`${name}\`; every other project keeps the tree shortcut.`);
+    }
+    write(`A project selecting \`${name}\` sees it as \`${aliasPickerId(prepared.name, prepared.advertisedId)}\` in a new Claude Code session.`);
+    return { profile: name, name: prepared.name, target: prepared.target };
+  }
+
+  return fail(PROFILE_USAGE);
 }
 
 async function syncGatewayWiring() {
@@ -1389,6 +1570,20 @@ async function envCommand() {
   const writeUser = flag('--write-user');
   if (writeProject && writeUser) die('env accepts either --write-project or --write-user, not both', 2);
   if (reconcile && !writeUser) die('env --reconcile only applies to --write-user', 2);
+  // SQ-537: the profile header belongs to ONE project, so it is written only by
+  // the project-scoped write. --remove and a re-wire without --profile both
+  // remove our line instead (writeEnv), which is how a project unselects.
+  const profileIndex = args.indexOf('--profile');
+  const profile = profileIndex >= 0 ? args[profileIndex + 1] : null;
+  if (profileIndex >= 0) {
+    if (remove) die(`env --remove removes this project's profile selection; it takes no --profile. To change the selection: node "${CLI_PATH}" env --write-project --profile <name>.`, 2);
+    if (!writeProject) die('env --profile only applies to --write-project: the profile header selects models for one project, and a user-scoped write would select it for every project.', 2);
+    if (!profile || profile.startsWith('--')) die(`env --profile takes a profile name. \`node "${CLI_PATH}" profile list\` shows this tree's profiles.`, 2);
+    const record = readModelProfiles();
+    if (!profileFor(record, profile)) {
+      die(`env --profile refused: this tree has no model profile named \`${profile}\` (${modelProfilesPath()}). \`node "${CLI_PATH}" profile list\` shows the ones it has; \`node "${CLI_PATH}" profile set ${profile}\` creates it.`, 2);
+    }
+  }
   if (!writeProject && !writeUser && !remove) {
     log('add this to the "env" block of this project\'s .claude/settings.local.json:');
     log(JSON.stringify({ env: envBlockFor('default') }, null, 2));
@@ -1405,7 +1600,7 @@ async function envCommand() {
   if (!remove) await refreshDetectedPins({ force: true });
   // explicit: this is the named command SQ-307's notice points at, so it is the
   // one path that may replace a base URL pointing at someone else's gateway.
-  writeEnv(scope, remove, { explicit: true, mode: remove ? 'default' : (await resolveIntendedMode()).mode });
+  writeEnv(scope, remove, { explicit: true, profile, mode: remove ? 'default' : (await resolveIntendedMode()).mode });
   retireWiringModeConfig();
   if (remove || !writeUser) return;
 
@@ -1429,7 +1624,7 @@ function foreignBaseUrlSentence(foreign) {
 // its own single, more specific line instead. explicit marks a write the user
 // asked for by name (env --write-project / --write-user), which is the only
 // thing allowed to replace a base URL this plugin does not own.
-function writeEnv(scope, remove, { mode = 'default', quiet = false, explicit = false } = {}) {
+function writeEnv(scope, remove, { mode = 'default', quiet = false, explicit = false, profile } = {}) {
   // SQ-307: setup reads a project pointed at a different gateway as simply "not
   // wired" and used to overwrite it here, silently. Removing only ever deletes
   // keys this plugin owns, so it stays safe; an unasked-for write does not.
@@ -1464,9 +1659,20 @@ function writeEnv(scope, remove, { mode = 'default', quiet = false, explicit = f
       const ours = ownedPins[k] ? ownedPins[k].has(String(settings.env[k])) : String(settings.env[k]) === String(v);
       if (ours) delete settings.env[k];
     }
+    // SQ-537: ANTHROPIC_CUSTOM_HEADERS is the user's key as well, so unwiring
+    // takes our one `x-model-gateway-profile` line out of it and leaves every
+    // other line alone, deleting the key only when nothing else is in it.
+    stripGatewayProfileHeader(settings.env);
     if (!Object.keys(settings.env).length) delete settings.env;
   } else {
     Object.assign(settings.env, envBlockFor(effectiveMode));
+    // A write with --profile selects it; a re-wire without one unselects,
+    // which is how a project goes back to the full roster. Either way only our
+    // line is touched.
+    // `profile` undefined means "leave the selection alone": every automatic
+    // re-wire (syncGatewayWiring, syncCompatMode, setup) passes nothing, and a
+    // project must not lose its profile to a background mode sync.
+    if (scope === 'project' && profile !== undefined) setGatewayProfileHeader(settings.env, profile);
     for (const [k, v] of Object.entries(LEGACY_ENV_BLOCK)) {
       if (String(settings.env[k]) === String(v)) delete settings.env[k];
     }
@@ -1485,6 +1691,9 @@ function writeEnv(scope, remove, { mode = 'default', quiet = false, explicit = f
   log(`${remove ? 'removed from' : 'written to'} ${file}`);
   if (!remove) {
     log('new Claude Code sessions now use this wiring. Restart Claude Code, then open /model to see the Codex rows.');
+    if (profile) {
+      log(`this project selects the model profile \`${profile}\` (${MODEL_PROFILE_HEADER} in ANTHROPIC_CUSTOM_HEADERS, merged with any header of your own). Its /model list shows that profile's models and shortcuts; a model it hides still routes when its id is typed.`);
+    }
   }
   return { changed: true, file };
 }
@@ -1686,6 +1895,56 @@ function reportModelShortcuts(liveModels, { stateDir = STATE } = {}) {
   console.error(`model-gateway: WARNING: ${one ? '1 model shortcut points' : `${missing.length} model shortcuts point`} at a model this gateway no longer advertises (${missing.map(({ name, target }) => `${name} -> ${target}`).join(', ')}), so \`/model <name>\` is refused for ${one ? 'it' : 'them'}. Repoint ${one ? 'it' : 'each one'} with \`node "${CLI_PATH}" alias set <name> <model-id>\` or drop it with \`alias rm <name>\`.`);
 }
 
+// SQ-537: doctor's model-profile block. It answers two questions a user cannot
+// answer from the picker: which profile each wired project selects, and whether
+// that name still exists (an unknown one is NOT an error for the shim -- it
+// serves the full roster -- so this report is the only place it surfaces).
+function modelProfileReportLines(record, selections, { file, cachePath = GATEWAY_MODELS_CACHE, cliPath = CLI_PATH } = {}) {
+  const lines = [];
+  const warnings = [];
+  if (record.reason && record.reason !== 'missing') {
+    return { lines: [`model profiles: ${file} was not read (${record.reason}); every project gets the full model list until that is fixed`], warnings };
+  }
+  const entries = profileList(record);
+  lines.push(entries.length
+    ? `model profiles: ${entries.length} in ${file}: ${entries.map((entry) => `${entry.name} (${describeProfile(entry)})`).join('; ')}`
+    : `model profiles: none (${file}); every project gets this tree's full model list`);
+  for (const selection of selections) {
+    const known = Boolean(profileFor(record, selection.profile));
+    lines.push(`model profiles: ${selection.label} selects \`${selection.profile}\`${known ? '' : ' (UNKNOWN)'} (${MODEL_PROFILE_HEADER} in ${selection.file})`);
+    if (!known) {
+      warnings.push(`model-gateway: WARNING: ${selection.label} selects the model profile \`${selection.profile}\`, which this tree does not define (${file}), so its sessions get the full model list. Create it with \`node "${cliPath}" profile set ${selection.profile}\`, or clear the selection with \`node "${cliPath}" env --write-project\` in that project.`);
+    }
+  }
+  if (entries.length) {
+    lines.push('model profiles: a profile hides rows from /model; an id it hides still routes when it is typed, so it is a shorter picker, not a security boundary.');
+    lines.push(`model profiles: under an OAuth login the /model picker reads the tree-wide discovery cache (${cachePath}), which carries this tree's whole roster and its shortcuts and is never filtered per project; the per-project filter applies to the live GET /v1/models answer.`);
+  }
+  return { lines, warnings };
+}
+
+// Every project whose settings name a profile: this one first, then each
+// recorded wired project, so a selection made somewhere else is still visible.
+function modelProfileSelections({ audit } = {}) {
+  const selections = [];
+  const here = process.cwd();
+  const local = projectSelectedProfile(here);
+  if (local) selections.push({ label: 'this project', file: local.file, profile: local.profile });
+  for (const wiring of audit?.wired || []) {
+    if (path.resolve(wiring.project) === path.resolve(here)) continue;
+    const selection = projectSelectedProfile(wiring.project);
+    if (selection) selections.push({ label: wiring.project, file: selection.file, profile: selection.profile });
+  }
+  return selections;
+}
+
+function reportModelProfiles({ stateDir = STATE, audit = projectWiringAudit() } = {}) {
+  const record = readModelProfiles({ stateDir });
+  const { lines, warnings } = modelProfileReportLines(record, modelProfileSelections({ audit }), { file: modelProfilesPath(stateDir) });
+  for (const line of lines) log(line);
+  for (const warning of warnings) console.error(warning);
+}
+
 async function doctor({
   readiness: suppliedReadiness = null,
   enablement = gatewayPluginEnablement(),
@@ -1738,6 +1997,7 @@ async function doctor({
     : 'catalog: not written yet');
   await reportGatewayDiscoveryCache({ fetched: liveModels });
   reportModelShortcuts(liveModels);
+  reportModelProfiles();
   for (const [alias, pin] of Object.entries(effectivePins())) {
     log(`Claude ${alias} pin: ${pin.value}${pin.override ? ` (overridden; shipped default: ${pin.default})` : ' (default)'}`);
   }
@@ -2277,9 +2537,17 @@ function registerCopilotWindows() {
   listCopilotModels();
 }
 
+// SQ-537: the shim's /v1/models answer to the CLI already carries this tree's
+// shortcut rows (no profile header, so no filtering), and those rows reach the
+// picker only through this cache under an OAuth login. aliasModelIds names them
+// by id so gatewayDiscoveryModels keeps exactly them and nothing else.
+function treeShortcutPickerIds(models, { stateDir = STATE } = {}) {
+  return aliasModelIds(models, readModelProfiles({ stateDir }));
+}
+
 function writeGatewayDiscoveryCache(models) {
   registerCopilotWindows();
-  const result = syncGatewayDiscoveryCache({ models, baseUrl: discoveryCacheBaseUrl() });
+  const result = syncGatewayDiscoveryCache({ models, shortcutIds: treeShortcutPickerIds(models), baseUrl: discoveryCacheBaseUrl() });
   if (result.state === 'wrote') log(`discovery cache: wrote ${result.modelCount} models`);
   else if (result.state === 'unchanged') log('discovery cache: unchanged');
   else if (result.reason === 'foreign-cache') log(`discovery cache: left alone; it belongs to ${result.foreignBaseUrl}, not this gateway`);
@@ -2298,9 +2566,14 @@ function cacheAgeLabel(fetchedAt) {
 async function reportGatewayDiscoveryCache({ fetched } = {}) {
   registerCopilotWindows();
   const cache = readGatewayDiscoveryCache();
-  const cachedModels = gatewayDiscoveryModels(cache?.models);
-  let liveModels = null;
-  try { liveModels = gatewayDiscoveryModels(fetched || await fetchShimModels()); } catch {}
+  let live = null;
+  try { live = fetched || await fetchShimModels(); } catch {}
+  // SQ-537: the same shortcut ids on both sides, or a cache holding a shortcut
+  // row would be filtered down to a live list that kept it and doctor would
+  // call a current cache stale for ever.
+  const shortcutIds = treeShortcutPickerIds(live || cache?.models || []);
+  const cachedModels = gatewayDiscoveryModels(cache?.models, { shortcutIds });
+  const liveModels = live ? gatewayDiscoveryModels(live, { shortcutIds }) : null;
   const expectedBaseUrl = discoveryCacheBaseUrl();
   const matchesLiveList = liveModels && cache?.baseUrl === expectedBaseUrl
     && sameGatewayDiscoveryModels(cache.models, liveModels);
@@ -2901,6 +3174,7 @@ const commands = {
   catalog: () => catalogCommand(),
   pin: () => pinCommand(),
   alias: (options) => aliasCommand(options),
+  profile: (options) => profileCommand(options),
   env: () => envCommand(),
   doctor: (options) => doctor(options),
   'codex-account': (options) => codexAccountCommand(options),

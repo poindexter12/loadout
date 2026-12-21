@@ -374,6 +374,15 @@ test('usage names the copilot commands and the policy table keeps live copilot i
   assert.ok(usage.includes('alias set <name> <model-id> | alias rm <name> | alias list'), usage);
   assert.match(usage, /opus, sonnet, haiku, fable, best, default,\s+opusplan/, usage);
   assert.ok(usage.includes('model-profiles.json'), usage);
+  // SQ-537: the profile commands, the selection flag, and the two facts an
+  // agent cannot discover elsewhere -- that the key is merged, and that the
+  // filter only hides rows.
+  assert.ok(usage.includes('profile set <name> [--allow <pattern,..>] [--deny <pattern,..>]'), usage);
+  assert.ok(usage.includes('profile alias <name> <shortcut> <model-id|--rm> | profile list | profile rm <name>'), usage);
+  assert.ok(usage.includes('env [--write-project [--profile <name>] | --write-user | --remove] [--reconcile]'), usage);
+  assert.match(usage, /HIDES ROWS ONLY/, usage);
+  assert.ok(usage.includes('x-model-gateway-profile'), usage);
+  assert.match(usage, /merged into ANTHROPIC_CUSTOM_HEADERS/, usage);
 });
 
 // -------------------------------------------------- SQ-536 model shortcuts
@@ -529,4 +538,123 @@ test('a shortcut row never enters catalog.json, but doctor expects it in the liv
   assert.equal(aliasDetails, null);
   assert.ok(expected.includes('fast'), JSON.stringify(expected));
   assert.deepEqual(difference, { missing: [], extra: [] }, 'doctor does not call a served shortcut row an extra id');
+});
+
+// -------------------------------------------------- SQ-537 per-project profiles
+
+function runProfile(tree, argv, models = ADVERTISED) {
+  const fetchModels = models === null
+    ? `async () => { throw new Error('shim /v1/models returned 503'); }`
+    : `async () => ${J(models.map((id) => ({ id })))}`;
+  return runScript(tree, [
+    `const { commands } = require(${J(COMMANDS)});`,
+    `Promise.resolve(commands.profile({ argv: ${J(argv)}, fetchModels: ${fetchModels} }))`,
+    `  .catch((error) => { console.error('model-gateway: ' + error.message); process.exit(1); });`,
+  ]);
+}
+
+test('profile set creates a filter, profile alias names a model inside it, profile list shows both, profile rm drops it', (t) => {
+  const tree = sandbox(t);
+
+  const empty = runProfile(tree, ['list']);
+  assert.equal(empty.code, 0, empty.output);
+  assert.ok(empty.stdout.includes(`model profiles: none (${tree.profilesFile})`), empty.output);
+
+  const set = runProfile(tree, ['set', 'web', '--allow', 'copilot-*,claude-gpt-*', '--deny', '*astra*']);
+  assert.equal(set.code, 0, set.output);
+  assert.match(set.stdout, /Saved the model profile `web`/);
+  assert.match(set.stdout, /allow: copilot-\*, claude-gpt-\*; deny: \*astra\*; shortcuts: none/);
+  assert.match(set.stdout, /env --write-project --profile web/, 'it says how a project selects it');
+  assert.match(set.stdout, /not a security boundary/);
+  assert.deepEqual(readJson(tree.profilesFile), {
+    aliases: {},
+    profiles: { web: { allow: ['copilot-*', 'claude-gpt-*'], deny: ['*astra*'], aliases: {} } },
+  });
+  assert.equal(fs.statSync(tree.profilesFile).mode & 0o777, 0o600);
+
+  // A second set changes only the list it names.
+  assert.equal(runProfile(tree, ['set', 'web', '--deny=']).code, 0);
+  assert.deepEqual(readJson(tree.profilesFile).profiles.web, { allow: ['copilot-*', 'claude-gpt-*'], deny: [], aliases: {} });
+
+  const alias = runProfile(tree, ['alias', 'web', 'fast', 'copilot-gpt-5.2']);
+  assert.equal(alias.code, 0, alias.output);
+  assert.match(alias.stdout, /Saved the shortcut `fast` -> copilot-gpt-5\.2 to the model profile `web`/);
+  assert.deepEqual(readJson(tree.profilesFile).profiles.web.aliases, { fast: 'copilot-gpt-5.2' });
+
+  const listed = runProfile(tree, ['list']);
+  assert.equal(listed.code, 0, listed.output);
+  assert.match(listed.stdout, /model profiles: 1 in /);
+  assert.match(listed.stdout, /web: allow: copilot-\*, claude-gpt-\*; deny: nothing; shortcuts: fast -> copilot-gpt-5\.2/);
+
+  const unaliased = runProfile(tree, ['alias', 'web', 'fast', '--rm']);
+  assert.equal(unaliased.code, 0, unaliased.output);
+  assert.match(unaliased.stdout, /Removed the shortcut `fast` \(was copilot-gpt-5\.2\)/);
+  assert.deepEqual(readJson(tree.profilesFile).profiles.web.aliases, {});
+
+  const removed = runProfile(tree, ['rm', 'web']);
+  assert.equal(removed.code, 0, removed.output);
+  assert.match(removed.stdout, /Removed the model profile `web`/);
+  assert.deepEqual(readJson(tree.profilesFile), { aliases: {}, profiles: {} });
+});
+
+test('a profile shortcut overrides a tree shortcut of the same name and says so', (t) => {
+  const tree = sandbox(t);
+  assert.equal(runAlias(tree, ['set', 'fast', 'claude-gpt-6-astra']).code, 0);
+  assert.equal(runProfile(tree, ['set', 'web']).code, 0);
+
+  const alias = runProfile(tree, ['alias', 'web', 'fast', 'copilot-gpt-5.2']);
+  assert.equal(alias.code, 0, alias.output);
+  assert.match(alias.stdout, /overrides this tree's own `fast` -> claude-gpt-6-astra for projects that select `web`/);
+  const saved = readJson(tree.profilesFile);
+  assert.deepEqual(saved.aliases, { fast: 'claude-gpt-6-astra' }, 'the tree shortcut is untouched');
+  assert.deepEqual(saved.profiles.web.aliases, { fast: 'copilot-gpt-5.2' });
+});
+
+test('profile refuses an unusable name, an unusable pattern, an unknown profile, and an unadvertised shortcut target', (t) => {
+  const tree = sandbox(t);
+
+  const badName = runProfile(tree, ['set', 'Web']);
+  assert.equal(badName.code, 1, badName.output);
+  assert.match(badName.stderr, /profile set refused: `Web` is not a usable profile name/);
+  assert.match(badName.stderr, /x-model-gateway-profile/);
+
+  const badPattern = runProfile(tree, ['set', 'web', '--allow', 'copilot *']);
+  assert.equal(badPattern.code, 1, badPattern.output);
+  assert.match(badPattern.stderr, /not a usable model pattern/);
+  assert.equal(fs.existsSync(tree.profilesFile), false, 'no refusal writes the file');
+
+  for (const argv of [['alias', 'web', 'fast', 'copilot-gpt-5.2'], ['rm', 'web']]) {
+    const unknown = runProfile(tree, argv);
+    assert.equal(unknown.code, 1, unknown.output);
+    assert.match(unknown.stderr, /this tree has no model profile named `web`/);
+    assert.match(unknown.stderr, /profile list/);
+  }
+
+  assert.equal(runProfile(tree, ['set', 'web']).code, 0);
+  const unadvertised = runProfile(tree, ['alias', 'web', 'fast', 'copilot-gpt-9']);
+  assert.equal(unadvertised.code, 1, unadvertised.output);
+  assert.match(unadvertised.stderr, /profile alias refused: `copilot-gpt-9` is not a model this gateway advertises/);
+
+  const down = runProfile(tree, ['alias', 'web', 'fast', 'copilot-gpt-5.2'], null);
+  assert.equal(down.code, 1, down.output);
+  assert.match(down.stderr, /the shim is not answering/);
+
+  const usage = runProfile(tree, ['nonsense']);
+  assert.equal(usage.code, 1, usage.output);
+  assert.match(usage.stderr, /usage: model-gateway\.js profile set <name>/);
+});
+
+test('a shortcut may not shadow one of this tree\'s effective Claude pins', (t) => {
+  const tree = sandbox(t);
+  // The shipped default opus pin; it is not an advertised gateway id, so only
+  // the pin rule catches it.
+  const refusal = runAlias(tree, ['set', 'claude-opus-5', 'copilot-gpt-5.2']);
+  assert.equal(refusal.code, 1, refusal.output);
+  assert.match(refusal.stderr, /alias set refused: `claude-opus-5` is one of this tree's effective Claude pins \(claude-opus-5\[1m\]\)/);
+  assert.equal(fs.existsSync(tree.profilesFile), false);
+
+  assert.equal(runProfile(tree, ['set', 'web']).code, 0);
+  const inProfile = runProfile(tree, ['alias', 'web', 'claude-opus-5', 'copilot-gpt-5.2']);
+  assert.equal(inProfile.code, 1, inProfile.output);
+  assert.match(inProfile.stderr, /profile alias refused: `claude-opus-5` is one of this tree's effective Claude pins/);
 });
