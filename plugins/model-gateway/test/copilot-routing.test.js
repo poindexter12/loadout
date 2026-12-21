@@ -728,6 +728,7 @@ test('a request naming a shortcut routes to the real target, and everything afte
   }, { 'anthropic-beta': 'context-1m-2025-08-07' });
 
   assert.equal(response.status, 200, response.body);
+  assert.equal(gateway.copilot.calls.length, 1, `the shortcut reached Copilot, not the Anthropic passthrough: ${response.body}`);
   const call = gateway.copilot.calls[0];
   assert.equal(call.url, '/responses', 'the target\'s endpoint, not a default');
   assert.equal(JSON.parse(call.body).model, 'gpt-5.2', 'the shortcut never reaches Copilot');
